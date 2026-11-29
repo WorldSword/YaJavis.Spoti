@@ -8,8 +8,8 @@ on:
 permissions:
   contents: write
 env:
-  CORE_VERSION: 0.10.24
-  ASSETS_BRANCH: spotify-assets-0.10.24
+  CORE_VERSION: 0.10.26
+  ASSETS_BRANCH: spotify-assets-0.10.26
 jobs:
   test:
     runs-on: ubuntu-latest

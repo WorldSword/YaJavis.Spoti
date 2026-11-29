@@ -90,6 +90,16 @@ impl Music {
         !youtube.playing && spotify.active && (spotify.playing || !youtube.active)
     }
 
+    pub fn paused_recently(&self) -> bool {
+        self.state.lock().unwrap().paused
+            || self
+                .alice
+                .lock()
+                .unwrap()
+                .paused_since()
+                .is_some_and(|at| at.elapsed() < Duration::from_secs(120))
+    }
+
     fn use_alice(&self) -> bool {
         let youtube = self.state.lock().unwrap();
         let spotify = self.spotify.lock().unwrap();

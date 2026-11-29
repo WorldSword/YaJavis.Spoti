@@ -1,5 +1,5 @@
-use super::{Callback,ChatGpt,opus,rtc_runtime::RoutedRuntime};
-use std::{sync::{Arc,Mutex,atomic::{AtomicBool,Ordering}},collections::BTreeMap,time::{Duration,Instant}};
+use super::{Callback,ChatGpt,opus,rtc_runtime::RoutedRuntime,live_stats::Meter};
+use std::{sync::{Arc,Mutex,atomic::{AtomicBool,AtomicUsize,Ordering}},collections::BTreeMap,time::{Duration,Instant}};
 use serde_json::{Value,json};
 use base64::{Engine,engine::general_purpose::STANDARD as B64};
 use webrtc::{peer_connection::{PeerConnection,PeerConnectionBuilder,PeerConnectionEventHandler,RTCIceGatheringState,RTCPeerConnectionState},data_channel::{DataChannel,DataChannelEvent},media_stream::{track_local::{TrackLocal,static_sample::TrackLocalStaticSample},track_remote::{TrackRemote,TrackRemoteEvent}}};
@@ -13,12 +13,13 @@ const REBUFFER_STEP: Duration = Duration::from_millis(40);
 const STREAM_RESET_GAP: Duration = Duration::from_millis(500);
 const MAX_SEQ_JUMP: u16 = 8;
 const AUDIO_PAYLOAD: u8 = 111;
+const AUDIO_SSRC: u32 = 0x4a415256;
 const CHATGPT_VOICES: &[&str] = &[
     "cove", "juniper", "maple", "spruce", "ember", "vale", "breeze", "arbor", "sol",
     "aube", "rivage", "bubbie", "haetsal", "hanul", "himari", "rindo", "leher", "neer",
     "miko", "sonna", "rio", "viola", "tinta",
 ];
-pub struct RtcVoice {pub id:String,pub requested_model:&'static str,pc:Arc<dyn PeerConnection>,dc:Arc<dyn DataChannel>,dc_state:tokio::sync::watch::Receiver<u8>,pending:Arc<Mutex<Vec<i16>>>,stop:tokio::sync::watch::Sender<bool>,tasks:Mutex<Vec<tokio::task::JoinHandle<()>>>}
+pub struct RtcVoice {pub id:String,pub requested_model:&'static str,meter:Arc<Meter>,pc:Arc<dyn PeerConnection>,dc:Arc<dyn DataChannel>,dc_state:tokio::sync::watch::Receiver<u8>,session_ready:tokio::sync::watch::Receiver<bool>,pending:Arc<Mutex<Vec<i16>>>,overflow_samples:AtomicUsize,stop:tokio::sync::watch::Sender<bool>,tasks:Mutex<Vec<tokio::task::JoinHandle<()>>>}
 struct Guard(Option<Arc<dyn PeerConnection>>);
 impl Drop for Guard{fn drop(&mut self){if let Some(pc)=self.0.take() && let Ok(rt)=tokio::runtime::Handle::try_current(){rt.spawn(async move{let _=pc.close().await;});}}}
 struct StandbyInner{
@@ -73,10 +74,10 @@ impl StandbyPeer{
         let (stop,stop_rx)=tokio::sync::watch::channel(false);
         let (conn_tx,conn_rx)=tokio::sync::watch::channel(0u8);
         let gathered=Arc::new(tokio::sync::Notify::new());
-        let handler=Arc::new(Handler{gathered:gathered.clone(),services:services.clone(),id:Mutex::new(None),stop:stop_rx.clone(),conn_tx,track:AtomicBool::new(false),broken:AtomicBool::new(false)});
+        let handler=Arc::new(Handler{gathered:gathered.clone(),services:services.clone(),id:Mutex::new(None),meter:Mutex::new(None),stop:stop_rx.clone(),conn_tx,track:AtomicBool::new(false),broken:AtomicBool::new(false)});
         let pc:Arc<dyn PeerConnection>=Arc::new(PeerConnectionBuilder::new().with_configuration(RTCConfigurationBuilder::new().build()).with_setting_engine(setting).with_media_engine(media).with_interceptor_registry(registry).with_runtime(runtime.clone()).with_handler(handler.clone()).with_udp_addrs(if tcp_only{vec![]}else{vec!["0.0.0.0:0".to_string()]}).with_tcp_addrs(vec!["0.0.0.0:0".to_string()]).build().await.map_err(|e|e.to_string())?);
         let mut guard=Guard(Some(pc.clone()));
-        let ssrc=0x4a415256;
+        let ssrc = AUDIO_SSRC;
         let track=Arc::new(TrackLocalStaticSample::new(Instant::now(),MediaStreamTrack::new("jarvis".into(),"audio".into(),"jarvis".into(),RtpCodecKind::Audio,vec![RTCRtpEncodingParameters{rtp_coding_parameters:RTCRtpCodingParameters{ssrc:Some(ssrc),..Default::default()},codec,..Default::default()}])).map_err(|e|e.to_string())?);
         pc.add_track(track.clone() as Arc<dyn TrackLocal>).await.map_err(|e|e.to_string())?;
         let dc=pc.create_data_channel("oai-events",None).await.map_err(|e|e.to_string())?;
@@ -105,6 +106,7 @@ impl Drop for StandbyPeer{
     }
 }
 async fn emit(services:&Callback,id:&str,kind:&str,value:Value){let _=services("voice.event".into(),json!({"id":id,"kind":kind,"value":value})).await;}
+async fn emit_user_final(services:&Callback,id:&str,text:&str){let _=services("voice.event".into(),json!({"id":id,"kind":"user","value":text,"final":true})).await;}
 fn selected_voice(value: &Value) -> Result<&str, String> {
     let voice = value.as_str().filter(|voice| !voice.is_empty()).unwrap_or("cove");
     CHATGPT_VOICES
@@ -178,7 +180,7 @@ async fn forward_audio(
         }
     }
 }
-struct Handler {gathered:Arc<tokio::sync::Notify>,services:Callback,id:Mutex<Option<String>>,stop:tokio::sync::watch::Receiver<bool>,conn_tx:tokio::sync::watch::Sender<u8>,track:AtomicBool,broken:AtomicBool}
+struct Handler {gathered:Arc<tokio::sync::Notify>,services:Callback,id:Mutex<Option<String>>,meter:Mutex<Option<Arc<Meter>>>,stop:tokio::sync::watch::Receiver<bool>,conn_tx:tokio::sync::watch::Sender<u8>,track:AtomicBool,broken:AtomicBool}
 impl Handler {
     fn claim(&self, id: String) { *self.id.lock().unwrap() = Some(id); }
     fn current_id(&self) -> Option<String> { self.id.lock().unwrap().clone() }
@@ -193,6 +195,7 @@ impl PeerConnectionEventHandler for Handler {
             }
             RTCPeerConnectionState::Failed|RTCPeerConnectionState::Closed => {
                 self.broken.store(true,Ordering::Release);
+                if let Some(m)=self.meter.lock().unwrap().as_ref(){m.finish_background();}
                 let _ = self.conn_tx.send_replace(2);
                 if let Some(id)=self.current_id(){emit(&self.services,&id,"closed",Value::Null).await;}
             }
@@ -202,7 +205,7 @@ impl PeerConnectionEventHandler for Handler {
     async fn on_track(&self,track:Arc<dyn TrackRemote>){
         if track.kind().await!=RtpCodecKind::Audio || self.track.swap(true,Ordering::SeqCst){return;}
         let Some(id)=self.current_id() else {return;};
-        let services=self.services.clone();let mut stop=self.stop.clone();
+        let services=self.services.clone();let mut stop=self.stop.clone();let meter=self.meter.lock().unwrap().clone();
         let (audio, receiver) = tokio::sync::mpsc::channel(16);
         tokio::spawn(forward_audio(services.clone(), id.clone(), stop.clone(), receiver));
         tokio::spawn(async move {
@@ -300,6 +303,7 @@ impl PeerConnectionEventHandler for Handler {
                     }
                     let input=packet.as_deref().or_else(||if fec{packets.get(&next.wrapping_add(1)).map(Vec::as_slice)}else{None});
                     let pcm=match decoder.decode(input,fec,if packet.is_some(){5760}else{frame}){Ok(p)=>p,Err(_)=>{emit(&services,&id,"error",json!("Повреждённый пакет Opus")).await;break;}};
+                    if packet.is_some(){if let Some(m)=&meter{m.received(pcm.len());}}
                     frame=pcm.len().max(120);expected=Some(next.wrapping_add(1));
                     // Keep the RTP playout clock anchored. Scheduling from `now` adds
                     // every timer's lateness to all subsequent packets and builds seconds of lag.
@@ -327,73 +331,502 @@ impl PeerConnectionEventHandler for Handler {
         });
     }
 }
-impl RtcVoice {
-    pub async fn open(provider:&ChatGpt,params:&Value)->Result<Arc<Self>,String>{
-        let t0=Instant::now();
-        let id=params["id"].as_str().filter(|s|!s.is_empty()&&s.len()<=128).ok_or("Неверный ID звонка")?.to_string();
-        let voice = selected_voice(&params["profile"]["voice"])?;
-        let network=(provider.services)("network".into(),json!({})).await?;
-        if let Some(error)=network["error"].as_str(){return Err(error.into());}
-        let (peer,peer_source,auth)=match provider.take_standby(&network){
-            Some(peer)=>(peer,"standby",provider.token().await?),
-            None=>{
-                let (peer,auth)=tokio::try_join!(StandbyPeer::build(&provider.services,network.clone()),provider.token())?;
-                (peer,"cold",auth)
-            }
-        };
-        let t_peer=t0.elapsed();
-        let mut peer=peer;
-        let StandbyInner{runtime,tcp_only,pc,track,dc,offer,handler,mut conn_rx,stop,stop_rx:receiver,..}=peer.0.take().unwrap();
-        let mut guard=Guard(Some(pc.clone()));
-        handler.claim(id.clone());
-        runtime.arm();
-        let ssrc=0x4a415256;
-        let access=auth["access"].as_str().ok_or("Нет токена")?;let account=auth["account"].as_str().ok_or("Нет аккаунта")?;
-        let instructions=params["instructions"].as_str().unwrap_or("");
-        let thread=params["profile"]["thread"].as_str().filter(|s|!s.is_empty()&&s.len()<=128).unwrap_or(&id);
-        let client = provider.client_for(&network)?;
-        let send = |model| {
-            let session=json!({"model":model,"instructions":instructions,"audio":{"output":{"voice":voice}},"delegation":{"type":"client"},"initial_items":[{"type":"message","role":"developer","content":[{"type":"input_text","text":instructions}]}]});
-            client.post(&provider.call_url).bearer_auth(access).header("ChatGPT-Account-ID",account)
-                .header("OpenAI-Alpha","quicksilver=v2").header("session-id",thread).header("thread-id",thread)
-                .header("x-session-id",&id).header("originator","codex_cli_rs")
-                .json(&json!({"sdp":offer,"session":session})).send()
-        };
-        let mut requested_model = LIVE_11;
-        let mut response = send(requested_model).await.map_err(|_| "Не создать звонок ChatGPT")?;
-        if matches!(response.status().as_u16(), 400 | 404 | 422) {
-            let status = response.status();
-            if !rejected_model(response).await {
-                return Err(format!("ChatGPT отклонил голос {voice} или параметры звонка ({status})"));
-            }
-            requested_model = LIVE_1;
-            response = send(requested_model).await.map_err(|_| "Не создать резервный звонок ChatGPT")?;
-        }
+struct ConnectedRtc {
+    requested_model: &'static str,
+    pc: Arc<dyn PeerConnection>,
+    track: Arc<TrackLocalStaticSample>,
+    dc: Arc<dyn DataChannel>,
+    bitrate: i32,
+    guard: Guard,
+    t_dtls: Duration,
+    stop: tokio::sync::watch::Sender<bool>,
+    receiver: tokio::sync::watch::Receiver<bool>,
+}
+
+async fn connect_rtc_call(
+    provider: &ChatGpt,
+    id: &str,
+    voice: &str,
+    thread: &str,
+    instructions: &str,
+    claim_call_id: Option<&str>,
+    auth: &Value,
+    meter: Option<&Arc<Meter>>,
+    t0: Instant,
+) -> Result<ConnectedRtc, String> {
+    let network = (provider.services)("network".into(), json!({})).await?;
+    if let Some(error) = network["error"].as_str() {
+        return Err(error.into());
+    }
+    let (peer, peer_source) = match provider.take_standby(&network) {
+        Some(peer) => (peer, "standby"),
+        None => (StandbyPeer::build(&provider.services, network.clone()).await?, "cold"),
+    };
+    let t_peer = t0.elapsed();
+    let mut peer = peer;
+    let StandbyInner {
+        runtime,
+        tcp_only,
+        pc,
+        track,
+        dc,
+        offer,
+        handler,
+        mut conn_rx,
+        stop,
+        stop_rx: receiver,
+        ..
+    } = peer.0.take().unwrap();
+    let guard = Guard(Some(pc.clone()));
+    if let Some(claim_id) = claim_call_id {
+        handler.claim(claim_id.to_owned());
+    } else {
+        handler.track.store(true, Ordering::SeqCst);
+    }
+    if let Some(m) = meter {
+        *handler.meter.lock().unwrap() = Some(m.clone());
+    }
+    runtime.arm();
+    let access = auth["access"].as_str().ok_or("Нет токена")?;
+    let account = auth["account"].as_str().ok_or("Нет аккаунта")?;
+    let client = provider.client_for(&network)?;
+    let send = |model| {
+        let session = json!({
+            "model": model,
+            "instructions": instructions,
+            "audio": {"output": {"voice": voice}},
+            "delegation": {"type": "client"},
+            "initial_items": [{"type": "message", "role": "developer", "content": [{"type": "input_text", "text": instructions}]}]
+        });
+        client
+            .post(&provider.call_url)
+            .bearer_auth(access)
+            .header("ChatGPT-Account-ID", account)
+            .header("OpenAI-Alpha", "quicksilver=v2")
+            .header("session-id", thread)
+            .header("thread-id", thread)
+            .header("x-session-id", id)
+            .header("originator", "codex_cli_rs")
+            .json(&json!({"sdp": offer, "session": session}))
+            .send()
+    };
+    let mut requested_model = LIVE_11;
+    let mut response = send(requested_model).await.map_err(|_| "Не создать звонок ChatGPT")?;
+    if matches!(response.status().as_u16(), 400 | 404 | 422) {
         let status = response.status();
-        if status.as_u16() == 429 {
-            let retry = response.headers().get("Retry-After").and_then(|v| v.to_str().ok())
-                .and_then(|v| v.parse::<u64>().ok()).unwrap_or(60).clamp(1, 86400);
-            emit(&provider.services, &id, "limit", json!(retry)).await;
-            return Err(format!("ChatGPT ограничил голосовые звонки аккаунта (429). Повторите через {} мин.", retry.div_ceil(60)));
+        if !rejected_model(response).await {
+            return Err(format!("ChatGPT отклонил голос {voice} или параметры звонка ({status})"));
         }
-        if !status.is_success() {
-            return Err(format!("ChatGPT не открыл звонок с голосом {voice} на модели {requested_model} ({status})"));
+        requested_model = LIVE_1;
+        response = send(requested_model).await.map_err(|_| "Не создать резервный звонок ChatGPT")?;
+    }
+    let status = response.status();
+    if !status.is_success() {
+        let error = super::account_error::rejected(response).await;
+        if let Some(m) = meter
+            && super::account_error::Failure::parse(&error).is_some_and(|f| f.reason == "limit")
+        {
+            m.limit();
+            m.finish_background();
         }
-        let answer=response.text().await.map_err(|_|"Нет ответа SDP")?;if answer.len()>1024*1024{return Err("Слишком большой SDP".into());}
-        let t_http=t0.elapsed();
-        if tcp_only && !answer.lines().any(|line|line.starts_with("a=candidate:") && line.to_ascii_lowercase().contains(" tcp ")){return Err("VPN не поддерживает UDP, а ChatGPT не предложил TCP ICE".into());}
-        let bitrate = audio_bitrate(&answer);
-        eprintln!("ChatGPT: Opus, микрофон 16 кГц моно, целевой битрейт {} кбит/с, ответ 48 кГц", bitrate / 1000);
-        pc.set_remote_description(RTCSessionDescription::answer(answer).map_err(|e|e.to_string())?).await.map_err(|e|e.to_string())?;
-        tokio::time::timeout(Duration::from_secs(12),async{
-            let state=*conn_rx.wait_for(|&s|s!=0).await.map_err(|_|"Канал ChatGPT закрылся".to_string())?;
-            if state==1{Ok(())}else{Err("Канал ChatGPT закрылся".to_string())}
-        }).await
-            .map_err(|_|format!("Звонок ChatGPT с голосом {voice} не соединился за 12 секунд"))??;
-        let t_dtls=t0.elapsed();
-        eprintln!("ChatGPT: open breakdown: peer={}ms ({peer_source}) http={}ms dtls={}ms total={}ms",t_peer.as_millis(),(t_http-t_peer).as_millis(),(t_dtls-t_http).as_millis(),t_dtls.as_millis());
+        return Err(error);
+    }
+    let answer = response.text().await.map_err(|_| "Нет ответа SDP")?;
+    if answer.len() > 1024 * 1024 {
+        return Err("Слишком большой SDP".into());
+    }
+    let t_http = t0.elapsed();
+    if tcp_only
+        && !answer
+            .lines()
+            .any(|line| line.starts_with("a=candidate:") && line.to_ascii_lowercase().contains(" tcp "))
+    {
+        return Err("VPN не поддерживает UDP, а ChatGPT не предложил TCP ICE".into());
+    }
+    let bitrate = audio_bitrate(&answer);
+    if claim_call_id.is_some() {
+        eprintln!(
+            "ChatGPT: Opus, микрофон 16 кГц моно, целевой битрейт {} кбит/с, ответ 48 кГц",
+            bitrate / 1000
+        );
+    }
+    pc.set_remote_description(RTCSessionDescription::answer(answer).map_err(|e| e.to_string())?)
+        .await
+        .map_err(|e| e.to_string())?;
+    tokio::time::timeout(Duration::from_secs(12), async {
+        let state = *conn_rx
+            .wait_for(|&s| s != 0)
+            .await
+            .map_err(|_| "Канал ChatGPT закрылся".to_string())?;
+        if state == 1 {
+            Ok(())
+        } else {
+            Err("Канал ChatGPT закрылся".to_string())
+        }
+    })
+    .await
+    .map_err(|_| format!("Звонок ChatGPT с голосом {voice} не соединился за 12 секунд"))??;
+    let t_dtls = t0.elapsed();
+    let tag = if claim_call_id.is_some() { "ChatGPT" } else { "ChatGPT (STT)" };
+    eprintln!(
+        "{tag}: open breakdown: peer={}ms ({peer_source}) http={}ms dtls={}ms total={}ms",
+        t_peer.as_millis(),
+        (t_http - t_peer).as_millis(),
+        (t_dtls - t_http).as_millis(),
+        t_dtls.as_millis()
+    );
+    Ok(ConnectedRtc {
+        requested_model,
+        pc,
+        track,
+        dc,
+        bitrate,
+        guard,
+        t_dtls,
+        stop,
+        receiver,
+    })
+}
+
+impl RtcVoice {
+    pub async fn transcribe(provider: &ChatGpt, params: &Value) -> Result<Value, String> {
+        let audio_b64 = params["audio"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or("Пустые данные аудио")?;
+        let raw = B64
+            .decode(audio_b64)
+            .map_err(|_| "Некорректные данные аудио base64".to_string())?;
+        if raw.is_empty() || raw.len() > 4 * 1024 * 1024 {
+            return Err("Размер голосового сообщения: от 1 байта до 4 МБ".into());
+        }
+        let fmt = params["format"].as_str().unwrap_or("ogg").trim().to_ascii_lowercase();
+        let pcm16k = match fmt.as_str() {
+            "ogg" | "oga" | "opus" => super::ogg::decode_ogg_opus_to_pcm16k(&raw)?,
+            "wav" => super::ogg::decode_wav_to_pcm16k(&raw)?,
+            _ => return Err("Подписка ChatGPT расшифровывает только OGG/Opus и WAV".into()),
+        };
+
+        let voice = selected_voice(&params["voice"]).unwrap_or("cove");
+        let lang = params["language"].as_str().map(str::trim).filter(|s| !s.is_empty());
+        let mut instructions =
+            String::from("Слушай аудио пользователя. Ответь одним коротким словом «ок». Ничего не делегируй.");
+        if let Some(lang) = lang {
+            instructions.push_str(&format!(" Язык речи пользователя: {lang}."));
+        }
+
+        static NEXT_TRANSCRIBE_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let t0 = Instant::now();
+        let seq = NEXT_TRANSCRIBE_ID.fetch_add(1, Ordering::Relaxed);
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis();
+        let fallback_id = format!("stt-{ts:x}-{seq}");
+        let id = params["id"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && s.len() <= 128)
+            .unwrap_or(&fallback_id);
+        let auth = provider.token_available().await?;
+        let scoped_thread = format!(
+            "{}-{}",
+            auth["_local_id"].as_str().unwrap_or("legacy"),
+            id.chars().take(90).collect::<String>()
+        );
+        let mut conn = connect_rtc_call(
+            provider,
+            id,
+            voice,
+            &scoped_thread,
+            &instructions,
+            None,
+            &auth,
+            None,
+            t0,
+        )
+        .await?;
+
+        let overall = Duration::from_secs(((pcm16k.len() / 16000) as u64 + 25).clamp(25, 85));
+        let audio_done = Arc::new(AtomicBool::new(false));
+        let audio_done_at: Arc<Mutex<Option<Instant>>> = Arc::default();
+        let mut feeder: Option<tokio::task::JoinHandle<()>> = None;
+
+        let bitrate = conn.bitrate;
+        let track = conn.track.clone();
+        let receiver = conn.receiver.clone();
+        let pcm_shared = Arc::new(pcm16k);
+
+        let start_feeder = |feeder: &mut Option<tokio::task::JoinHandle<()>>| {
+            if feeder.is_some() {
+                return;
+            }
+            let track = track.clone();
+            let mut receiver = receiver.clone();
+            let pcm = pcm_shared.clone();
+            let audio_done = audio_done.clone();
+            let audio_done_at = audio_done_at.clone();
+            *feeder = Some(tokio::spawn(async move {
+                let Ok(mut encoder) = opus::Encoder::with_bitrate(bitrate) else {
+                    audio_done.store(true, Ordering::Release);
+                    *audio_done_at.lock().unwrap() = Some(Instant::now());
+                    return;
+                };
+                let mut tick = tokio::time::interval(Duration::from_millis(20));
+                tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                let silence = [0i16; 320];
+
+                for _ in 0..10 {
+                    tokio::select! {
+                        _ = receiver.changed() => return,
+                        _ = tick.tick() => {
+                            let Ok(pkt) = encoder.encode(&silence) else { return };
+                            if track.write_sample(AUDIO_SSRC, AUDIO_PAYLOAD, &rtc::media::Sample {
+                                data: pkt.into(),
+                                duration: Duration::from_millis(20),
+                                ..rtc::media::Sample::new(Instant::now())
+                            }, &[]).await.is_err() {
+                                return;
+                            }
+                        }
+                    }
+                }
+
+                let total_chunks = pcm.len().div_ceil(320);
+                for idx in 0..total_chunks {
+                    tokio::select! {
+                        _ = receiver.changed() => return,
+                        _ = tick.tick() => {
+                            let start = idx * 320;
+                            let end = (start + 320).min(pcm.len());
+                            let mut frame = [0i16; 320];
+                            frame[..end - start].copy_from_slice(&pcm[start..end]);
+                            let Ok(pkt) = encoder.encode(&frame) else { return };
+                            if track.write_sample(AUDIO_SSRC, AUDIO_PAYLOAD, &rtc::media::Sample {
+                                data: pkt.into(),
+                                duration: Duration::from_millis(20),
+                                ..rtc::media::Sample::new(Instant::now())
+                            }, &[]).await.is_err() {
+                                return;
+                            }
+                        }
+                    }
+                }
+
+                audio_done.store(true, Ordering::Release);
+                *audio_done_at.lock().unwrap() = Some(Instant::now());
+
+                loop {
+                    tokio::select! {
+                        _ = receiver.changed() => break,
+                        _ = tick.tick() => {
+                            let Ok(pkt) = encoder.encode(&silence) else { break };
+                            if track.write_sample(AUDIO_SSRC, AUDIO_PAYLOAD, &rtc::media::Sample {
+                                data: pkt.into(),
+                                duration: Duration::from_millis(20),
+                                ..rtc::media::Sample::new(Instant::now())
+                            }, &[]).await.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }));
+        };
+
+        let work = async {
+            let mut dc_opened = false;
+            let dc_deadline = tokio::time::sleep(Duration::from_secs(10));
+            tokio::pin!(dc_deadline);
+            let mut check = tokio::time::interval(Duration::from_millis(100));
+            let mut transcript = String::new();
+            let mut transcript_completed = false;
+            let mut last_transcript_at: Option<Instant> = None;
+            let mut response_started_at: Option<Instant> = None;
+            let mut session_error: Option<String> = None;
+
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = &mut dc_deadline, if !dc_opened => {
+                        session_error = Some("Канал ChatGPT не открылся вовремя".into());
+                        break;
+                    }
+                    _ = check.tick() => {
+                        if let Some(done_at) = *audio_done_at.lock().unwrap() {
+                            let has_text = !transcript.trim().is_empty();
+                            if transcript_completed && has_text {
+                                break;
+                            }
+                            if has_text && (
+                                response_started_at.is_some_and(|t| t.elapsed() >= Duration::from_millis(600))
+                                || last_transcript_at.is_some_and(|t| t.elapsed() >= Duration::from_millis(1600))
+                            ) {
+                                break;
+                            }
+                            if done_at.elapsed() >= Duration::from_secs(9) {
+                                break;
+                            }
+                        }
+                    }
+                    event = conn.dc.poll() => match event {
+                        Some(DataChannelEvent::OnOpen) => {
+                            if !dc_opened {
+                                dc_opened = true;
+                                start_feeder(&mut feeder);
+                            }
+                        }
+                        Some(DataChannelEvent::OnMessage(message)) => {
+                            if !dc_opened {
+                                dc_opened = true;
+                                start_feeder(&mut feeder);
+                            }
+                            if message.data.len() > 4 * 1024 * 1024 {
+                                break;
+                            }
+                            let Ok(ev) = serde_json::from_slice::<Value>(&message.data) else {
+                                continue;
+                            };
+                            let kind = ev["type"].as_str().unwrap_or("");
+                            match kind {
+                                "session.input_transcript.delta"
+                                | "input_transcript.delta"
+                                | "conversation.item.input_audio_transcription.delta" => {
+                                    let part = ev["delta"].as_str().or_else(|| ev["item"]["text"].as_str()).unwrap_or("");
+                                    if !part.is_empty() {
+                                        transcript.push_str(part);
+                                        last_transcript_at = Some(Instant::now());
+                                    }
+                                }
+                                "session.input_transcript.added"
+                                | "input_transcript.added"
+                                | "conversation.item.input_audio_transcription.completed" => {
+                                    let text = ev["item"]["text"]
+                                        .as_str()
+                                        .or_else(|| ev["transcript"].as_str())
+                                        .or_else(|| ev["delta"].as_str())
+                                        .unwrap_or("")
+                                        .trim();
+                                    if !text.is_empty() {
+                                        let cur = transcript.trim();
+                                        if cur.is_empty() || text.starts_with(cur) {
+                                            transcript = text.to_string();
+                                        } else if !cur.ends_with(text) {
+                                            transcript = format!("{cur} {text}");
+                                        }
+                                        last_transcript_at = Some(Instant::now());
+                                    }
+                                    if kind.ends_with(".completed") {
+                                        transcript_completed = true;
+                                        if audio_done.load(Ordering::Acquire) && !transcript.trim().is_empty() {
+                                            break;
+                                        }
+                                    }
+                                }
+                                "session.output_transcript.delta"
+                                | "output_transcript.delta"
+                                | "session.output_transcript.added"
+                                | "output_transcript.added"
+                                | "response.done"
+                                | "response.output_item.added"
+                                | "response.created"
+                                | "response.output_audio_transcript.delta" => {
+                                    response_started_at.get_or_insert(Instant::now());
+                                }
+                                "session.closed" => break,
+                                "error" => {
+                                    let detail = ev["error"]["message"]
+                                        .as_str()
+                                        .or_else(|| ev["error"]["code"].as_str())
+                                        .unwrap_or("Ошибка расшифровки речи ChatGPT");
+                                    session_error = Some(detail.chars().take(240).collect());
+                                    break;
+                                }
+                                _ => {}
+                            }
+                        }
+                        Some(DataChannelEvent::OnClose) | None => break,
+                        _ => {}
+                    }
+                }
+            }
+
+            if let Some(err) = session_error {
+                return Err(err);
+            }
+            let clean = transcript.trim().to_string();
+            if clean.is_empty() {
+                Err("Речь не распознана (ChatGPT не вернул расшифровку)".into())
+            } else {
+                Ok(json!({"text": clean}))
+            }
+        };
+
+        let result = tokio::time::timeout(overall, work)
+            .await
+            .unwrap_or_else(|_| Err("Время расшифровки через ChatGPT истекло".into()));
+
+        let _ = conn.stop.send_replace(true);
+        if let Some(f) = feeder.take() {
+            f.abort();
+            let _ = f.await;
+        }
+        conn.guard.0.take();
+        let _ = conn.pc.close().await;
+        result
+    }
+
+    #[cfg(test)]
+    pub async fn open(provider: &ChatGpt, params: &Value) -> Result<Arc<Self>, String> {
+        Self::open_auth(provider, params, provider.token().await?).await
+    }
+
+    pub async fn open_auth(provider: &ChatGpt, params: &Value, auth: Value) -> Result<Arc<Self>, String> {
+        let t0 = Instant::now();
+        let id = params["id"]
+            .as_str()
+            .filter(|s| !s.is_empty() && s.len() <= 128)
+            .ok_or("Неверный ID звонка")?
+            .to_string();
+        let voice = selected_voice(&params["profile"]["voice"])?;
+        let instructions = params["instructions"].as_str().unwrap_or("");
+        let thread = params["profile"]["thread"]
+            .as_str()
+            .filter(|s| !s.is_empty() && s.len() <= 128)
+            .unwrap_or(&id);
+        let scoped_thread = format!(
+            "{}-{}",
+            auth["_local_id"].as_str().unwrap_or("legacy"),
+            thread.chars().take(90).collect::<String>()
+        );
+        let meter = Meter::new(provider.services.clone(), &auth, &id);
+        let mut conn = connect_rtc_call(
+            provider,
+            &id,
+            voice,
+            &scoped_thread,
+            instructions,
+            Some(&id),
+            &auth,
+            Some(&meter),
+            t0,
+        )
+        .await?;
+        meter.start();
+        meter.background();
+        let requested_model = conn.requested_model;
+        let bitrate = conn.bitrate;
+        let t_dtls = conn.t_dtls;
+        let pc = conn.pc;
+        let track = conn.track;
+        let dc = conn.dc;
+        let receiver = conn.receiver;
+        let ssrc = AUDIO_SSRC;
         let (dc_tx,dc_state)=tokio::sync::watch::channel(0u8);
+        let (ready_tx,session_ready)=tokio::sync::watch::channel(false);
         let pending=Arc::new(Mutex::new(Vec::<i16>::new()));let mut receiver_feed=receiver.clone();let feed=pending.clone();let services=provider.services.clone();let feed_id=id.clone();
+        let feed_meter=meter.clone();
         let feeder=tokio::spawn(async move{
             let mut encoder=match opus::Encoder::with_bitrate(bitrate){Ok(e)=>e,Err(e)=>{emit(&services,&feed_id,"error",e.into()).await;return;}};
             let mut mic = super::mic::MicClock::new();
@@ -402,12 +835,18 @@ impl RtcVoice {
                 let pcm = mic.take(&mut feed.lock().unwrap());
                 let packet=match encoder.encode(&pcm){Ok(p)=>p,Err(_)=>break};
                 if track.write_sample(ssrc,AUDIO_PAYLOAD,&rtc::media::Sample{data:packet.into(),duration:Duration::from_millis(20),..rtc::media::Sample::new(Instant::now())},&[]).await.is_err(){break;}
+                feed_meter.sent(20);
             }}}
+            if mic.skipped_zero_samples > 0 {
+                eprintln!("ChatGPT: при разборе очереди пропущено {} нулевых отсчётов", mic.skipped_zero_samples);
+            }
         });
-        let mut events_stop=receiver.clone();let channel=dc.clone();let services=provider.services.clone();let event_id=id.clone();
+        let mut events_stop=receiver.clone();let channel=dc.clone();let services=provider.services.clone();let event_id=id.clone();let event_auth=auth.clone();
+        let event_meter=meter.clone();
         let reader=tokio::spawn(async move{
             let mut work=tokio::task::JoinSet::new();let mut seen=std::collections::HashSet::new();
             let mut dc_opened=false;
+            let mut logged_ready=false;
             let dc_deadline=tokio::time::sleep(Duration::from_secs(10));
             tokio::pin!(dc_deadline);
             loop{tokio::select!{
@@ -427,15 +866,23 @@ impl RtcVoice {
                             dc_opened=true;
                             let _=dc_tx.send_replace(1);
                         }
-                        if message.data.len()>4*1024*1024{break;}let Ok(event)=serde_json::from_slice::<Value>(&message.data)else{continue;};let kind=event["type"].as_str().unwrap_or("");let text=event["item"]["text"].as_str().or_else(||event["delta"].as_str()).unwrap_or("");
+                        if message.data.len()>4*1024*1024{break;}let Ok(event)=serde_json::from_slice::<Value>(&message.data)else{continue;};let _=ready_tx.send_replace(true);let kind=event["type"].as_str().unwrap_or("");let text=event["item"]["text"].as_str().or_else(||event["delta"].as_str()).unwrap_or("");
                         match kind {
                             "session.started"|"session.created"|"session.updated"=>{
+                                if !logged_ready && matches!(kind, "session.started" | "session.created") {
+                                    logged_ready = true;
+                                    eprintln!("ChatGPT: сессия готова ({kind}) через {}ms", t0.elapsed().as_millis());
+                                }
                                 if let Some(model)=event["session"]["model"].as_str().filter(|model|model.starts_with("gpt-live-") && model.len()<=80 && model.bytes().all(|b|b.is_ascii_alphanumeric()||matches!(b,b'-'|b'.'|b'_'))){
                                     emit(&services,&event_id,"model",model.into()).await;
                                 }
                             },
                             "input_audio_buffer.speech_started"|"session.input_audio.speech_started"=>emit(&services,&event_id,"speech_started",Value::Null).await,
-                            "session.input_transcript.delta"|"input_transcript.delta"|"input_transcript.added"|"session.input_transcript.added"=>emit(&services,&event_id,"user",text.into()).await,
+                            "session.input_transcript.delta"|"input_transcript.delta"=>emit(&services,&event_id,"user",text.into()).await,
+                            "session.input_transcript.added"|"input_transcript.added"|"conversation.item.input_audio_transcription.completed"=>{
+                                let final_text = event["item"]["text"].as_str().or_else(||event["transcript"].as_str()).or_else(||event["delta"].as_str()).unwrap_or("");
+                                emit_user_final(&services,&event_id,final_text).await;
+                            },
                             "session.output_transcript.delta"|"output_transcript.delta"|"output_transcript.added"|"session.output_transcript.added"=>emit(&services,&event_id,"bot",text.into()).await,
                             "delegation.created"|"session.delegation.created"=>{
                                 let item=event.get("item").unwrap_or(&event);let task=item["content"].as_array().into_iter().flatten().filter_map(|v|v["text"].as_str()).collect::<String>();let delegation=item["id"].as_str().unwrap_or("").to_string();
@@ -448,19 +895,27 @@ impl RtcVoice {
                             "error"=>{
                                 let detail=event["error"]["message"].as_str().or_else(||event["error"]["code"].as_str()).unwrap_or("Ошибка голосовой сессии ChatGPT");
                                 emit(&services,&event_id,"error",json!(detail.chars().take(240).collect::<String>())).await;
-                                let lower=detail.to_ascii_lowercase();
-                                if lower.contains("quota") || lower.contains("limit"){emit(&services,&event_id,"limit",Value::Null).await;break;}
+                                if let Some(f)=super::account_error::classify(0,&event,60){
+                                    if f.reason=="limit"{event_meter.limit();}
+                                    let _=(services)("accounts.failover".into(),json!({"before":event_auth,"reason":f.reason,"retry_s":f.retry,"scope":"voice","tried":[event_auth["_local_id"]]})).await;
+                                    break;
+                                }
                             },_=>{},
                         }
                     },Some(DataChannelEvent::OnClose)|None=>break,_=>{},
                 }
-            }}let _=dc_tx.send_replace(2);emit(&services,&event_id,"closed",Value::Null).await;
+            }}event_meter.finish_background();let _=dc_tx.send_replace(2);let _=ready_tx.send_replace(true);emit(&services,&event_id,"closed",Value::Null).await;
         });
-        guard.0.take();Ok(Arc::new(Self{id,requested_model,pc,dc,dc_state,pending,stop,tasks:Mutex::new(vec![feeder,reader])}))
+        conn.guard.0.take();Ok(Arc::new(Self{id,requested_model,meter,pc,dc,dc_state,session_ready,pending,overflow_samples:AtomicUsize::default(),stop:conn.stop,tasks:Mutex::new(vec![feeder,reader])}))
     }
     pub fn feed(&self,data:&str)->Result<(),String>{
         if data.len()>256*1024{return Err("Слишком большой кадр микрофона".into());}let bytes=B64.decode(data).map_err(|_|"Неверный PCM")?;if bytes.len()%2!=0{return Err("Неверный PCM".into());}
-        let mut queue=self.pending.lock().unwrap();queue.extend(bytes.chunks_exact(2).map(|b|i16::from_le_bytes([b[0],b[1]])));if queue.len()>160000{let count=queue.len()-160000;queue.drain(..count);}Ok(())
+        let mut queue = self.pending.lock().unwrap();
+        let remaining = (20 * 16_000usize).saturating_sub(queue.len());
+        let dropped = (bytes.len() / 2).saturating_sub(remaining);
+        if dropped > 0 { self.overflow_samples.fetch_add(dropped, Ordering::Relaxed); }
+        queue.extend(bytes.chunks_exact(2).take(remaining).map(|b| i16::from_le_bytes([b[0], b[1]])));
+        Ok(())
     }
     pub async fn say(&self,text:&str)->Result<(),String>{
         let mut dc_state=self.dc_state.clone();
@@ -471,11 +926,19 @@ impl RtcVoice {
             *state
         };
         if ready!=1{return Err("Канал ChatGPT закрылся".into());}
+        let mut session_ready = self.session_ready.clone();
+        let _ = tokio::time::timeout(Duration::from_millis(800), session_ready.wait_for(|&r| r)).await;
+        if *self.dc_state.borrow() != 1 {
+            return Err("Канал ChatGPT закрылся".into());
+        }
         for part in chunks(text,500){self.dc.send_text(&json!({"type":"session.context.append","channel":"speakable","content":[{"type":"input_text","text":part}]}).to_string()).await.map_err(|e|e.to_string())?;}
         Ok(())
     }
-    pub async fn close(&self){self.stop.send_replace(true);let _=self.pc.close().await;let tasks=std::mem::take(&mut*self.tasks.lock().unwrap());for task in tasks{task.abort();let _=task.await;}}
+    pub async fn close(&self){
+        let dropped = self.overflow_samples.swap(0, Ordering::Relaxed);
+        if dropped > 0 { eprintln!("ChatGPT: переполнение очереди RTP, пропущено {dropped} отсчётов микрофона"); }
+        self.meter.finish();self.meter.flush().await;self.stop.send_replace(true);let _=self.pc.close().await;let tasks=std::mem::take(&mut*self.tasks.lock().unwrap());for task in tasks{task.abort();let _=task.await;}}
 }
-impl Drop for RtcVoice{fn drop(&mut self){self.stop.send_replace(true);for task in self.tasks.lock().unwrap().drain(..){task.abort();}let pc=self.pc.clone();if let Ok(rt)=tokio::runtime::Handle::try_current(){rt.spawn(async move{let _=pc.close().await;});}}}
+impl Drop for RtcVoice{fn drop(&mut self){self.meter.finish_background();self.stop.send_replace(true);for task in self.tasks.lock().unwrap().drain(..){task.abort();}let pc=self.pc.clone();if let Ok(rt)=tokio::runtime::Handle::try_current(){rt.spawn(async move{let _=pc.close().await;});}}}
 fn chunks(text:&str,max:usize)->Vec<&str>{let mut result=vec![];let mut rest=text;while !rest.is_empty(){let mut end=rest.len().min(max);while !rest.is_char_boundary(end){end-=1;}if end==0{end=rest.chars().next().unwrap().len_utf8();}result.push(&rest[..end]);rest=&rest[end..];}result}
 #[cfg(test)]mod tests;

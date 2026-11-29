@@ -108,6 +108,8 @@ struct Speaker {
     problems: Vec<String>,
     #[serde(skip)]
     storage: Storage,
+    #[serde(skip)]
+    mini1_pcm: bool,
 }
 
 #[derive(Default)]
@@ -124,10 +126,13 @@ struct Footprint {
 }
 
 impl Footprint {
-    fn from_files(files: &BTreeMap<&str, u64>, userland: &str, present_models: &[bool; MODELS.len()]) -> Self {
+    fn from_files(files: &BTreeMap<&str, u64>, userland: &str, present_models: &[bool; MODELS.len()], mini1_pcm: bool) -> Self {
         let tap = format!("vqe_tap-{userland}.so");
         let mut result = Self { flash_kib: INSTALL_RESERVE_KIB, temp_kib: INSTALL_RESERVE_KIB };
         for (&name, &bytes) in files {
+            if name == "mini1-pcm" && !mini1_pcm {
+                continue;
+            }
             let kib = bytes.div_ceil(4096) * 4;
             result.temp_kib += kib;
             let kept = MODELS.iter().position(|model| *model == name).is_some_and(|i| present_models[i]);
@@ -142,7 +147,10 @@ impl Footprint {
 
 impl Speaker {
     fn check_space(&mut self, files: &BTreeMap<&str, u64>) -> Result<(), String> {
-        let needed = Footprint::from_files(files, &self.userland, &self.storage.present_models);
+        if self.mini1_pcm && !files.contains_key("mini1-pcm") {
+            return Err("Для этой Мини 1 нужен пакет с проигрывателем mini1-pcm".into());
+        }
+        let needed = Footprint::from_files(files, &self.userland, &self.storage.present_models, self.mini1_pcm);
         self.need_mb = Some(needed.flash_kib.div_ceil(1024));
         let flash_ok = self.storage.flash_kib + self.storage.previous_kib >= needed.flash_kib;
         let temp_ok = self.storage.temp_kib >= needed.temp_kib;
@@ -381,11 +389,15 @@ impl Setup {
             return Err("Нужен IP вашей колонки в домашней сети".into());
         }
         self.adb(&["connect", &target.to_string()], 10).await?;
-        let info = self.shell(target, r#"id -u; uname -m; head -c 160 /proc/device-tree/model 2>/dev/null | tr -d '\000\n'; printf '\n'; df -k /data 2>/dev/null | awk 'END{print $4}'; awk '/MemTotal/{print $2}' /proc/meminfo; od -An -tu1 -N20 /system/vendor/quasar/maind 2>/dev/null | tr '\n' ' '; printf '\n'; if test -d /etc/init.d && command -v aplay >/dev/null && command -v start-stop-daemon >/dev/null; then echo ready; else echo missing; fi
+        let info = self.shell(target, r#"PATH="/usr/sbin:/usr/bin:/sbin:/bin:$PATH"; export PATH; id -u; uname -m; head -c 160 /proc/device-tree/model 2>/dev/null | tr -d '\000\n'; printf '\n'; df -k /data 2>/dev/null | awk 'END{print $4}'; awk '/MemTotal/{print $2}' /proc/meminfo; b=$({ dd if=/system/vendor/quasar/maind bs=1 count=20 2>/dev/null | od -An -tu1 2>/dev/null || od -An -tu1 -N20 /system/vendor/quasar/maind 2>/dev/null || hexdump -v -n 20 -e '1/1 "%u "' /system/vendor/quasar/maind 2>/dev/null || dd if=/system/vendor/quasar/maind bs=1 count=20 2>/dev/null | od -t u1 2>/dev/null; } | tr '\n' ' '); if [ -z "$(printf '%s' "$b" | tr -d ' \t')" ] && [ -f /system/vendor/quasar/maind ]; then if [ -r /lib/ld-linux-aarch64.so.1 ] && [ ! -r /lib/ld-linux-armhf.so.3 ]; then b=elf_arm64; elif [ -r /lib/ld-linux-armhf.so.3 ] && [ ! -r /lib/ld-linux-aarch64.so.1 ]; then b=elf_armhf; fi; fi; printf '%s\n' "$b"; m=""; test -d /etc/init.d || m="${m}init.d,"; command -v start-stop-daemon >/dev/null || m="${m}start-stop-daemon,"; if [ -z "$m" ]; then echo ready; else echo "missing:${m%,}"; fi
 d=/data/opt/jarvisd
 if [ -f "$d/jarvisd.prev-rust" ]; then du -k "$d/jarvisd.prev-rust" 2>/dev/null | awk '{print $1}'; else echo 0; fi
 df -k /tmp 2>/dev/null | awk 'END{print $4}'
-for model in wake.bin oww.bin wake_oww.bin; do if [ -e "$d/$model" ]; then echo 1; else echo 0; fi; done"#).await?;
+for model in wake.bin oww.bin wake_oww.bin; do if [ -e "$d/$model" ]; then echo 1; else echo 0; fi; done
+if command -v aplay >/dev/null; then echo aplay; else echo missing; fi
+if [ -r /lib/ld-linux-armhf.so.3 ] && [ -r /system/vendor/quasar/libs/libasound.so.2 ]; then
+    tr -d '\000' 2>/dev/null </proc/device-tree/amlogic-dt-id || true
+fi"#).await?;
         let fields: Vec<_> = info.lines().collect();
         let field = |i: usize| fields.get(i).map_or("", |s| s.trim());
         let root = field(0) == "0";
@@ -394,19 +406,7 @@ for model in wake.bin oww.bin wake_oww.bin; do if [ -e "$d/$model" ]; then echo 
             "armv7l" | "armv8l" => "armv7",
             _ => "",
         };
-        let bytes: Vec<_> = field(5)
-            .split_whitespace()
-            .map_while(|n| n.parse::<u8>().ok())
-            .collect();
-        let userland = if bytes.len() >= 20 && &bytes[..4] == b"\x7fELF" && bytes[5] == 1 {
-            match (bytes[4], u16::from_le_bytes([bytes[18], bytes[19]])) {
-                (1, 40) => "armhf",
-                (2, 183) => "arm64",
-                _ => "",
-            }
-        } else {
-            ""
-        };
+        let userland = parse_elf_userland(field(5));
         let installed = self
             .shell(
                 target,
@@ -424,6 +424,7 @@ for model in wake.bin oww.bin wake_oww.bin; do if [ -e "$d/$model" ]; then echo 
             userland: userland.into(),
             installed,
             root,
+            mini1_pcm: userland == "armhf" && field(13) == "axg_s420_v03",
             free_mb: free_kb / 1024,
             staging_mb: (free_kb + rollback_kb) / 1024,
             ram_mb: field(4).parse::<u64>().unwrap_or(0) / 1024,
@@ -443,14 +444,10 @@ for model in wake.bin oww.bin wake_oww.bin; do if [ -e "$d/$model" ]; then echo 
             sp.problems
                 .push("На выбранной колонке нужны разрешённый ADB и root".into());
         }
-        if arch.is_empty()
-            || userland.is_empty()
-            || field(6) != "ready"
-            || !profile.contains("--platformd")
-        {
-            sp.problems.push(
-                "Не подтверждены Linux-прошивка, профиль maind или аудиоинтерфейс колонки".into(),
-            );
+        sp.problems
+            .extend(detect_compat_problems(field(1), arch, userland, field(6), &profile));
+        if field(12) != "aplay" && !sp.mini1_pcm {
+            sp.problems.push("На колонке не найден проигрыватель aplay".into());
         }
         if sp.problems.is_empty()
             && let Some(dir) = payload_dir().0
@@ -940,8 +937,8 @@ mod payload_tests {
             ("jarvisd.sh", 2_750),
             ("S98jarvisd", 355),
         ]);
-        let clean = Footprint::from_files(&files, "armhf", &[false; 3]);
-        let update = Footprint::from_files(&files, "armhf", &[true; 3]);
+        let clean = Footprint::from_files(&files, "armhf", &[false; 3], false);
+        let update = Footprint::from_files(&files, "armhf", &[true; 3], false);
         assert_eq!(clean.flash_kib.div_ceil(1024), 10);
         assert_eq!(update.flash_kib.div_ceil(1024), 8);
         assert_eq!(clean.temp_kib, update.temp_kib);
@@ -953,6 +950,13 @@ mod payload_tests {
         assert!(speaker.check_space(&files).unwrap_err().contains("/tmp"));
         speaker.storage.temp_kib = clean.temp_kib;
         assert!(speaker.check_space(&files).is_ok());
+        speaker.mini1_pcm = true;
+        assert!(speaker.check_space(&files).unwrap_err().contains("mini1-pcm"));
+        let mut files = files;
+        files.insert("mini1-pcm", 1024);
+        speaker.storage.flash_kib += 4;
+        speaker.storage.temp_kib += 4;
+        assert!(speaker.check_space(&files).is_ok());
     }
 }
 
@@ -961,10 +965,10 @@ fn package_entries<R: Read + Seek>(
     mut visit: impl FnMut(&'static str, zip::read::ZipFile<'_, R>) -> Result<(), String>,
 ) -> Result<(), String> {
     let mut zip = zip::ZipArchive::new(reader).map_err(|e| e.to_string())?;
-    for name in REQUIRED.iter().copied().chain(std::iter::once("spotcmd")) {
+    for name in REQUIRED.iter().copied().chain(["spotcmd", "mini1-pcm"]) {
         let entry = match zip.by_name(name) {
             Ok(e) => e,
-            Err(zip::result::ZipError::FileNotFound) if name == "spotcmd" => continue,
+            Err(zip::result::ZipError::FileNotFound) if matches!(name, "spotcmd" | "mini1-pcm") => continue,
             Err(_) => return Err(format!("В пакете отсутствует {name}")),
         };
         if !entry.is_file() || entry.is_symlink() || entry.size() > jarvis_station::MAX_BINARY {
@@ -1182,6 +1186,9 @@ async fn stage_install(
 ) -> Result<String, String> {
     let target = input.adb_address;
     for (name, digest) in sums {
+        if name == "mini1-pcm" && !sp.mini1_pcm {
+            continue;
+        }
         app.log(&format!("Копирую {name}"));
         app.push(target, &temp.join(name), &format!("{stage}/{name}"))
             .await?;
@@ -1444,6 +1451,11 @@ if [ "$new_tap" != "$old_tap" ]; then
     cp "$s/vqe_tap-{userland}.so" "$d/vqe_tap.so.new"
 fi
 if [ -f "$s/spotcmd" ]; then cp "$s/spotcmd" "$d/spotcmd"; chmod 755 "$d/spotcmd"; fi
+if [ -f "$s/mini1-pcm" ]; then
+    cp "$s/mini1-pcm" "$d/mini1-pcm.new"
+    chmod 755 "$d/mini1-pcm.new"
+    mv -f "$d/mini1-pcm.new" "$d/mini1-pcm"
+fi
 init=/etc/init.d/S98jarvisd
 manual=0
 if [ ! -f "$init" ]; then
@@ -1496,6 +1508,72 @@ fi"#
     ))
 }
 
+fn parse_elf_userland(raw: &str) -> &'static str {
+    let trimmed = raw.trim();
+    if trimmed == "elf_armhf" {
+        return "armhf";
+    }
+    if trimmed == "elf_arm64" {
+        return "arm64";
+    }
+    // POSIX `od -t u1` prints octal offsets like `0000000` before decimal bytes; skip tokens > 3 chars.
+    let bytes: Vec<u8> = trimmed
+        .split_whitespace()
+        .filter(|t| t.len() <= 3 && t.bytes().all(|b| b.is_ascii_digit()))
+        .filter_map(|n| n.parse::<u8>().ok())
+        .collect();
+    if let Some(pos) = bytes.windows(4).position(|w| w == b"\x7fELF")
+        && let Some(hdr) = bytes.get(pos..pos + 20)
+        && hdr[5] == 1
+    {
+        match (hdr[4], u16::from_le_bytes([hdr[18], hdr[19]])) {
+            (1, 40) => "armhf",
+            (2, 183) => "arm64",
+            _ => "",
+        }
+    } else {
+        ""
+    }
+}
+
+fn detect_compat_problems(
+    arch_raw: &str,
+    arch: &str,
+    userland: &str,
+    sys_check: &str,
+    profile: &str,
+) -> Vec<String> {
+    let mut problems = Vec::new();
+    if arch.is_empty() {
+        if arch_raw.is_empty() {
+            problems.push("Не удалось определить архитектуру процессора колонки".into());
+        } else {
+            problems.push(format!(
+                "Неподдерживаемая архитектура процессора ({arch_raw}) — нужны armv7 или arm64"
+            ));
+        }
+    }
+    if userland.is_empty() {
+        problems.push(
+            "Не удалось определить ELF-архитектуру /system/vendor/quasar/maind (нужен оригинальный бинарник Алисы и утилита od/hexdump)".into(),
+        );
+    }
+    if sys_check != "ready" {
+        match sys_check.strip_prefix("missing:").filter(|s| !s.is_empty()) {
+            Some(missing) => problems.push(format!(
+                "На колонке не найдены системные компоненты Linux: {missing} (нужны /etc/init.d и start-stop-daemon)"
+            )),
+            None => problems.push(
+                "На колонке не подтверждены системные компоненты Linux (/etc/init.d, start-stop-daemon)".into(),
+            ),
+        }
+    }
+    if !profile.contains("--platformd") {
+        problems.push("В /system/vendor/quasar/launch.json не найден профиль maind --platformd".into());
+    }
+    problems
+}
+
 #[cfg(test)]
 mod mic_and_script_tests {
     use super::*;
@@ -1521,5 +1599,45 @@ mod mic_and_script_tests {
         assert!(reboot_reason_for_mic(false, "loaded", Some(false)).is_some());
         assert!(reboot_reason_for_mic(false, "loaded", Some(true)).is_none());
         assert!(reboot_reason_for_mic(false, "loaded", None).is_none());
+    }
+
+    #[test]
+    fn parse_elf_userland_handles_valid_and_invalid_headers() {
+        let armhf = "127 69 76 70 1 1 1 0 0 0 0 0 0 0 0 0 3 0 40 0";
+        let arm64 = "127 69 76 70 2 1 1 0 0 0 0 0 0 0 0 0 3 0 183 0";
+        let od_armhf = "0000000 127 69 76 70 1 1 1 0 0 0 0 0 0 0 0 0 0000020 3 0 40 0";
+        let od_arm64 = "0000000 127 69 76 70 2 1 1 0 0 0 0 0 0 0 0 0 0000020 3 0 183 0";
+        let od_script = "0000000 35 33 47 98 105 110 47 115 104 10";
+        let script = "35 33 47 98 105 110 47 115 104 10";
+        assert_eq!(parse_elf_userland(armhf), "armhf");
+        assert_eq!(parse_elf_userland(arm64), "arm64");
+        assert_eq!(parse_elf_userland(od_armhf), "armhf");
+        assert_eq!(parse_elf_userland(od_arm64), "arm64");
+        assert_eq!(parse_elf_userland("elf_armhf"), "armhf");
+        assert_eq!(parse_elf_userland("elf_arm64"), "arm64");
+        assert_eq!(parse_elf_userland(od_script), "");
+        assert_eq!(parse_elf_userland(script), "");
+        assert_eq!(parse_elf_userland(""), "");
+    }
+
+    #[test]
+    fn detect_compat_problems_separates_causes() {
+        assert!(detect_compat_problems("armv7l", "armv7", "armhf", "ready", "--platformd").is_empty());
+
+        let only_maind = detect_compat_problems("aarch64", "arm64", "", "ready", "--platformd");
+        assert_eq!(only_maind.len(), 1);
+        assert!(only_maind[0].contains("maind"));
+
+        let missing_tools = detect_compat_problems("armv7l", "armv7", "armhf", "missing:init.d,aplay", "--platformd");
+        assert_eq!(missing_tools.len(), 1);
+        assert!(missing_tools[0].contains("init.d,aplay"));
+
+        let no_profile = detect_compat_problems("aarch64", "arm64", "arm64", "ready", "--mediad");
+        assert_eq!(no_profile.len(), 1);
+        assert!(no_profile[0].contains("launch.json"));
+
+        let bad_arch = detect_compat_problems("mips", "", "armhf", "ready", "--platformd");
+        assert_eq!(bad_arch.len(), 1);
+        assert!(bad_arch[0].contains("mips"));
     }
 }

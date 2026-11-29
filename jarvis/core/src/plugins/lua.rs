@@ -19,6 +19,7 @@ type Reply = oneshot::Sender<Result<Value, String>>;
 enum Request {
     Call(String, Value, Reply),
     Configure(Map<String, Value>),
+    Event(Value),
     Stop,
 }
 pub struct Script {
@@ -30,6 +31,7 @@ pub struct Script {
     tts: bool,
     tts_voices: bool,
     service: bool,
+    events: bool,
     status: Arc<Mutex<String>>,
     stopped: Arc<AtomicBool>,
     /// Закрывается, когда поток плагина завершился: после stop() таймеры уже ничего не пишут.
@@ -44,6 +46,7 @@ struct Capabilities {
     tts: bool,
     tts_voices: bool,
     service: bool,
+    events: bool,
 }
 
 struct Vm {
@@ -211,6 +214,10 @@ impl Vm {
         if commands && !m.permissions.iter().any(|p| p == "commands") {
             return Err(mlua::Error::external("нужно право commands"));
         }
+        let events = exports.get::<Option<Function>>("on_event")?.is_some();
+        if events && !m.permissions.iter().any(|p| p == "events") {
+            return Err(mlua::Error::external("нужно право events"));
+        }
         let chat = exports.get::<Option<Function>>("chat")?.is_some();
         if chat != m.provides("llm") {
             return Err(mlua::Error::external("Для текстового провайдера нужны provides: [\"llm\"] и функция chat"));
@@ -251,6 +258,7 @@ impl Vm {
                 tts,
                 tts_voices,
                 service,
+                events,
             },
         ))
     }
@@ -324,6 +332,14 @@ impl Vm {
         }
         Ok(())
     }
+    fn event(&self, payload: Value) -> mlua::Result<()> {
+        let Some(f) = self.exports.get::<Option<Function>>("on_event")? else {
+            return Ok(());
+        };
+        *self.deadline.lock().unwrap() = Instant::now() + Duration::from_millis(500);
+        *self.wall.lock().unwrap() = Instant::now() + Duration::from_secs(3);
+        f.call::<()>(self.lua.to_value(&payload)?)
+    }
 }
 
 impl Script {
@@ -389,6 +405,11 @@ impl Script {
                                 *st.lock().unwrap() = super::clip(&e.to_string(), 200);
                             }
                         }
+                        Request::Event(ev) => {
+                            if let Err(e) = vm.event(ev) {
+                                log::debug!("on_event Lua: {}", super::clip(&e.to_string(), 200));
+                            }
+                        }
                         Request::Call(name, args, reply) => {
                             if !reply.is_closed() {
                                 let _ = reply.send(vm.call(&name, args).map_err(|e| e.to_string()));
@@ -410,6 +431,7 @@ impl Script {
             tts: caps.tts,
             tts_voices: caps.tts_voices,
             service: caps.service,
+            events: caps.events,
             status,
             stopped,
             exited: Mutex::new(Some(exited)),
@@ -512,22 +534,26 @@ impl Script {
         })
     }
     pub async fn command(&self, text: &str) -> Option<String> {
+        self.command_outcome(text).await.into_option()
+    }
+    pub async fn command_outcome(&self, text: &str) -> super::CommandOutcome {
         if !self.commands {
-            return None;
+            return super::CommandOutcome::None;
         }
         match self
             .request("command", Value::String(super::command_text(text)))
             .await
         {
-            Ok(Value::String(s)) => Some(s),
+            Ok(Value::String(s)) => super::CommandOutcome::Handled(s),
             Ok(v) if v["handled"].as_bool() == Some(true) => {
-                Some(v["answer"].as_str().unwrap_or("").into())
+                super::CommandOutcome::Handled(v["answer"].as_str().unwrap_or("").into())
             }
+            Ok(v) if v["passthrough"].as_bool() == Some(true) => super::CommandOutcome::Passthrough,
             Err(e) => {
                 log::info!("команда Lua: {e}");
-                None
+                super::CommandOutcome::None
             }
-            _ => None,
+            _ => super::CommandOutcome::None,
         }
     }
     pub fn status(&self) -> String {
@@ -536,6 +562,15 @@ impl Script {
     pub fn configure(&self, s: Map<String, Value>) {
         if let Err(e) = self.tx.try_send(Request::Configure(s)) {
             *self.status.lock().unwrap() = format!("настройки не применены: {e}");
+        }
+    }
+    /// Отправить событие диалога в `on_event` без ожидания ответа.
+    pub fn emit_event(&self, payload: Value) {
+        if !self.events || self.stopped.load(Ordering::Relaxed) {
+            return;
+        }
+        if let Err(e) = self.tx.try_send(Request::Event(payload)) {
+            log::debug!("on_event Lua: пропущено: {e}");
         }
     }
     pub async fn stop(&self) {
@@ -653,6 +688,7 @@ mod tests {
     async fn rejects_missing_permissions_and_core_tool_names() {
         for (src, perms) in [
             ("return {command=function() return 'yes' end}", vec![]),
+            ("return {on_event=function() end}", vec![]),
             (
                 "return {tools={{name='smart_home',description='x',parameters={},handler=function() end}}}",
                 vec!["tools"],
@@ -1178,6 +1214,311 @@ mod tests {
 
         host.stop_all().await;
         server.abort();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn ask_and_transcribe_respect_permissions() {
+        let (host_none, dir_none) = fixture("jarvis.ask('x'); return {}", vec![]).await;
+        assert_eq!(host_none.list()[0]["running"], false);
+        std::fs::remove_dir_all(dir_none).unwrap();
+
+        let (host_tr_only, dir_tr_only) = fixture(
+            r#"return { tools = {{
+                name = 'probe', description = 'p', parameters = {type = 'object'},
+                handler = function()
+                    assert(jarvis.ask == nil)
+                    local r = jarvis.transcribe('AAAA', {format='ogg'})
+                    return tostring(r.ok) .. ':' .. tostring(r.error or r.text)
+                end
+            }} }"#,
+            vec!["tools", "transcribe"],
+        )
+        .await;
+        let out = host_tr_only.call_tool("probe", "{}").await.unwrap();
+        assert!(out.starts_with("false:"), "{out}");
+        host_tr_only.stop_all().await;
+        std::fs::remove_dir_all(dir_tr_only).unwrap();
+
+        let hooks = Hooks {
+            ask: Box::new(|id, text, speak| {
+                Box::pin(async move {
+                    if text == "fail" {
+                        Err("нет ключа".into())
+                    } else {
+                        Ok(format!("{id}:{text}:{speak}"))
+                    }
+                })
+            }),
+            transcribe: Box::new(|b64, fmt, _lang| {
+                Box::pin(async move { Ok(format!("{fmt}:{b64}")) })
+            }),
+            ..Default::default()
+        };
+        let (host_ask, dir_ask) = fixture_hooks(
+            r#"return { tools = {{
+                name = 'probe', description = 'p', parameters = {type = 'object'},
+                handler = function(a)
+                    local t = jarvis.transcribe('T0dH', {format='ogg'})
+                    local q = jarvis.ask(a.q or 'hi', {speak=true})
+                    local e = jarvis.ask('fail')
+                    return t.text .. '|' .. q.answer .. '|' .. tostring(e.ok) .. ':' .. tostring(e.error)
+                end
+            }} }"#,
+            vec!["tools", "ask"],
+            hooks,
+        )
+        .await;
+        let res = host_ask.call_tool("probe", r#"{"q":"привет"}"#).await.unwrap();
+        assert_eq!(res, "ogg:T0dH|demo:привет:true|false:нет ключа");
+        host_ask.stop_all().await;
+        std::fs::remove_dir_all(dir_ask).unwrap();
+    }
+
+    #[tokio::test]
+    async fn telegram_lua_handles_text_voice_auth_and_send_tool() {
+        use axum::{
+            Json, Router,
+            extract::State as AxumState,
+            routing::{get, post},
+        };
+        use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
+
+        #[derive(Clone, Default)]
+        struct TgState {
+            updates: Arc<Mutex<Vec<Value>>>,
+            sent: Arc<Mutex<Vec<(String, String)>>>,
+        }
+
+        let tg_state = TgState::default();
+        let app = Router::new()
+            .route(
+                "/botTEST_TOKEN/getUpdates",
+                get(|AxumState(st): AxumState<TgState>| async move {
+                    let batch: Vec<Value> = st.updates.lock().unwrap().drain(..).collect();
+                    Json(json!({"ok": true, "result": batch}))
+                }),
+            )
+            .route(
+                "/botTEST_TOKEN/getFile",
+                get(|| async move {
+                    Json(json!({"ok": true, "result": {"file_path": "voice/clip.ogg"}}))
+                }),
+            )
+            .route(
+                "/file/botTEST_TOKEN/voice/clip.ogg",
+                get(|| async move { b"OggS-fake-opus".to_vec() }),
+            )
+            .route(
+                "/botTEST_TOKEN/sendChatAction",
+                post(|| async move { Json(json!({"ok": true, "result": true})) }),
+            )
+            .route(
+                "/botTEST_TOKEN/sendMessage",
+                post(|AxumState(st): AxumState<TgState>, Json(body): Json<Value>| async move {
+                    let cid = body["chat_id"]
+                        .as_str()
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| body["chat_id"].to_string());
+                    let txt = body["text"].as_str().unwrap_or("").to_string();
+                    st.sent.lock().unwrap().push((cid, txt));
+                    Json(json!({"ok": true, "result": {"message_id": 1}}))
+                }),
+            )
+            .with_state(tg_state.clone());
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap(); });
+
+        let asked: Arc<Mutex<Vec<(String, String, bool)>>> = Arc::default();
+        let transcribed: Arc<Mutex<Vec<(String, String)>>> = Arc::default();
+        let asked_ref = asked.clone();
+        let tr_ref = transcribed.clone();
+        let hooks = Hooks {
+            info: Box::new(|| json!({"assistant":"Джарвис","model":"Мини 2","city":"Москва"})),
+            ask: Box::new(move |id, text, speak| {
+                let asked_ref = asked_ref.clone();
+                Box::pin(async move {
+                    asked_ref.lock().unwrap().push((id, text.clone(), speak));
+                    Ok(format!("Выполнено: {text}"))
+                })
+            }),
+            transcribe: Box::new(move |b64, fmt, _lang| {
+                let tr_ref = tr_ref.clone();
+                Box::pin(async move {
+                    tr_ref.lock().unwrap().push((b64, fmt));
+                    Ok("включи свет".into())
+                })
+            }),
+            ..Default::default()
+        };
+
+        let dir = std::env::temp_dir().join(format!("jarvis-lua-tg-{}", crate::settings::rand_hex(6)));
+        let pdir = dir.join("plugins/telegram");
+        std::fs::create_dir_all(&pdir).unwrap();
+        let mut manifest: Value =
+            serde_json::from_str(include_str!("../../../../plugins/telegram/plugin.json")).unwrap();
+        manifest["network_allow"] = json!(["127.0.0.1", "api.telegram.org"]);
+        std::fs::write(pdir.join("plugin.json"), manifest.to_string()).unwrap();
+        let source = format!(
+            "jarvis.telegram_api_base = \"http://{addr}\"\njarvis.telegram_poll_timeout = 0\n{}",
+            include_str!("../../../../plugins/telegram/main.lua")
+        );
+        std::fs::write(pdir.join("main.lua"), source).unwrap();
+
+        let now_s = jiff::Timestamp::now().as_second();
+        tg_state.updates.lock().unwrap().push(json!({
+            "update_id": 1,
+            "message": { "chat": {"id": 777}, "from": {"id": 777}, "date": now_s, "text": "/start" }
+        }));
+
+        let host = Host::new(dir.clone(), hooks);
+        host.load().await;
+        host.set_settings(
+            "telegram",
+            json!({"bot_token":"  TEST_TOKEN \n","allowed_users":"","speak_on_speaker":true,"poll_interval_s":1})
+                .as_object()
+                .unwrap(),
+        )
+        .unwrap();
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if !tg_state.sent.lock().unwrap().is_empty() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        {
+            let sent = tg_state.sent.lock().unwrap();
+            assert_eq!(sent[0].0, "777");
+            assert!(sent[0].1.contains("777"), "{}", sent[0].1);
+            assert!(asked.lock().unwrap().is_empty());
+        }
+        tg_state.sent.lock().unwrap().clear();
+
+        // Enable allowlist 777 with blank/whitespace password (must keep stored TEST_TOKEN) and enqueue unauthorized + allowed messages.
+        host.set_settings(
+            "telegram",
+            json!({"bot_token":"   ","allowed_users":"777","speak_on_speaker":true,"poll_interval_s":1})
+                .as_object()
+                .unwrap(),
+        )
+        .unwrap();
+        tg_state.updates.lock().unwrap().extend([
+            json!({
+                "update_id": 2,
+                "message": { "chat": {"id": 999}, "from": {"id": 999}, "date": now_s, "text": "выключи всё" }
+            }),
+            json!({
+                "update_id": 3,
+                "message": { "chat": {"id": 777}, "from": {"id": 777}, "date": now_s, "text": "сколько времени" }
+            }),
+            json!({
+                "update_id": 4,
+                "message": {
+                    "chat": {"id": 777}, "from": {"id": 777}, "date": now_s,
+                    "voice": {"file_id": "v1", "file_size": 14}
+                }
+            }),
+        ]);
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if tg_state.sent.lock().unwrap().len() >= 2 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        {
+            let ask_calls = asked.lock().unwrap();
+            assert_eq!(ask_calls.len(), 2, "{ask_calls:?}");
+            assert_eq!(ask_calls[0], ("telegram".into(), "сколько времени".into(), true));
+            assert_eq!(ask_calls[1], ("telegram".into(), "включи свет".into(), true));
+
+            let tr_calls = transcribed.lock().unwrap();
+            assert_eq!(tr_calls.len(), 1);
+            assert_eq!(tr_calls[0].1, "ogg");
+            assert_eq!(B64.decode(&tr_calls[0].0).unwrap(), b"OggS-fake-opus");
+
+            let sent = tg_state.sent.lock().unwrap();
+            assert_eq!(sent[0], ("777".into(), "Выполнено: сколько времени".into()));
+            assert!(sent[1].1.contains("включи свет") && sent[1].1.contains("Выполнено: включи свет"), "{}", sent[1].1);
+        }
+
+        // Speaker-to-Telegram tool & self-exclusion when asking from Telegram.
+        assert!(host.tools().iter().any(|t| t["name"] == "telegram_send"));
+        assert!(!host.tools_except(Some("telegram")).iter().any(|t| t["name"] == "telegram_send"));
+        let tool_res = host
+            .call_tool("telegram_send", r#"{"text":"Привет с колонки"}"#)
+            .await
+            .unwrap();
+        assert_eq!(tool_res, "Сообщение отправлено в Telegram.");
+        assert_eq!(tg_state.sent.lock().unwrap().last().unwrap(), &("777".into(), "Привет с колонки".into()));
+
+        host.stop_all().await;
+        // Non-ASCII password > 8 bytes must mask safely by chars, not bytes.
+        host.set_settings(
+            "telegram",
+            json!({"bot_token":"секрет_абвг"})
+                .as_object()
+                .unwrap(),
+        )
+        .unwrap();
+        let listed = host.list();
+        let tg_item = listed.iter().find(|p| p["id"] == "telegram").unwrap();
+        assert_eq!(tg_item["values"]["bot_token"], json!("•••абвг"));
+
+        server.abort();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn passthrough_command_outcome_works() {
+        let src = r#"return {
+            command = function(text)
+                if text == 'pass me' then return { passthrough = true } end
+            end
+        }"#;
+        let (host, dir) = fixture(src, vec!["commands"]).await;
+        assert_eq!(host.command_outcome("pass me", None).await, super::super::CommandOutcome::Passthrough);
+        assert_eq!(host.command("pass me").await, None);
+        host.stop_all().await;
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn delivers_dialog_events_with_permission() {
+        let src = r#"
+            local log = {}
+            return {
+                on_event = function(ev)
+                    table.insert(log, ev.type .. ':' .. tostring(ev.reason or ev.source or ''))
+                    jarvis.status(table.concat(log, ','))
+                end,
+                tools = {{
+                    name = 'get_log',
+                    description = 'read',
+                    parameters = {type='object', properties={}},
+                    handler = function() return table.concat(log, ',') end,
+                }}
+            }
+        "#;
+        let (host, dir) = fixture(src, vec!["tools", "events"]).await;
+        host.emit_event(json!({"type": "dialog.listening", "ts": 1, "profile": "p1", "engine": "classic", "source": "слово"}));
+        host.emit_event(json!({"type": "dialog.ended", "ts": 2, "profile": "p1", "engine": "classic", "reason": "stop"}));
+        let got = host.call_tool("get_log", "{}").await.unwrap();
+        assert_eq!(got, "dialog.listening:слово,dialog.ended:stop");
+        host.stop_all().await;
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

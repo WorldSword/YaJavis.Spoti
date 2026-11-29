@@ -130,6 +130,11 @@ fn collect_secrets(s: &crate::settings::Settings) -> Vec<String> {
         if let Some(val) = s.chatgpt.get(field).and_then(Value::as_str) {
             push_secret(&mut set, val);
         }
+        for account in &s.chatgpt_accounts {
+            if let Some(val) = account.auth.get(field).and_then(Value::as_str) {
+                push_secret(&mut set, val);
+            }
+        }
     }
     for field in ["ssecurity", "service_token", "passToken"] {
         if let Some(val) = s.xiaomi.get(field).and_then(Value::as_str) {
@@ -305,6 +310,11 @@ pub(crate) struct ReportData {
     pub active_engine: String,
     pub active_model: String,
     pub active_classic: bool,
+    pub active_idle_s: f64,
+    pub active_stt_silence_s: f64,
+    pub active_stt_engine: String,
+    pub active_llm_engine: String,
+    pub active_tts_engine: String,
     pub wake_enabled: bool,
     pub wake_sensitivity: i64,
     pub wake_check: bool,
@@ -365,6 +375,13 @@ pub(crate) fn render_report(data: &ReportData, extra_secrets: &[String]) -> Stri
     let _ = writeln!(out, "active_profile_engine: {}", data.active_engine);
     let _ = writeln!(out, "active_profile_model: {}", data.active_model);
     let _ = writeln!(out, "active_profile_classic: {}", data.active_classic);
+    let _ = writeln!(out, "active_profile_idle_s: {}", data.active_idle_s);
+    if data.active_classic {
+        let _ = writeln!(out, "active_profile_stt_engine: {}", data.active_stt_engine);
+        let _ = writeln!(out, "active_profile_llm_engine: {}", data.active_llm_engine);
+        let _ = writeln!(out, "active_profile_tts_engine: {}", data.active_tts_engine);
+        let _ = writeln!(out, "active_profile_stt_silence_s: {}", data.active_stt_silence_s);
+    }
     let _ = writeln!(out, "wake_enabled: {}", data.wake_enabled);
     let _ = writeln!(out, "wake_sensitivity: {}", data.wake_sensitivity);
     let _ = writeln!(out, "wake_check: {}", data.wake_check);
@@ -524,6 +541,11 @@ pub async fn report(State(app): State<App>) -> Response {
         active_engine: active.engine.clone(),
         active_model,
         active_classic: active.is_classic(),
+        active_idle_s: active.effective_idle_s(),
+        active_stt_silence_s: active.effective_stt_silence_s(),
+        active_stt_engine: active.effective_stt_engine().to_string(),
+        active_llm_engine: active.effective_llm_engine().to_string(),
+        active_tts_engine: active.effective_tts_engine().to_string(),
         wake_enabled: s.wake_enabled,
         wake_sensitivity: s.wake_sensitivity,
         wake_check: s.wake_check,
@@ -599,6 +621,19 @@ mod tests {
         s.password_hash = "$2b$12$verysecrethashvalue".into();
         s.home_assistant = json!({"url": "http://192.168.1.10:8123", "token": "ha-long-token-987654"});
         s.chatgpt = json!({"email": "user@example.com", "refresh": "rt_secret_refresh_123"});
+        s.chatgpt_accounts.push(crate::chatgpt_accounts::Account {
+            id: "acc2".into(),
+            auth: json!({
+                "email": "backup@example.com",
+                "refresh": "rt_inactive_secret_456",
+                "access": "at_inactive_789",
+                "id_token": "idt_inactive_000"
+            }),
+            live: Default::default(),
+            status: String::new(),
+            retry_after: 0,
+            services: Default::default(),
+        });
         let extras = collect_secrets(&s);
 
         let sample = concat!(
@@ -608,6 +643,7 @@ mod tests {
             "Cookie: sid=topsecret; theme=dark\n",
             "openai sk-proj-secret123 grok xai-secret999 ",
             "ha=ha-long-token-987654 email=user@example.com ",
+            "inactive=backup@example.com tok=rt_inactive_secret_456 acc=at_inactive_789 idt=idt_inactive_000 ",
             "hash=$2b$12$verysecrethashvalue refresh_token=tok_xyz777"
         );
         let red = redact_secrets(sample, &extras);
@@ -621,6 +657,10 @@ mod tests {
             "xai-secret999",
             "ha-long-token-987654",
             "user@example.com",
+            "backup@example.com",
+            "rt_inactive_secret_456",
+            "at_inactive_789",
+            "idt_inactive_000",
             "verysecrethashvalue",
             "tok_xyz777",
         ] {
@@ -656,6 +696,11 @@ mod tests {
             active_engine: "gemini".into(),
             active_model: "gemini-3.8-live".into(),
             active_classic: false,
+            active_idle_s: 8.0,
+            active_stt_silence_s: 0.7,
+            active_stt_engine: String::new(),
+            active_llm_engine: String::new(),
+            active_tts_engine: String::new(),
             wake_enabled: true,
             wake_sensitivity: 5,
             wake_check: false,

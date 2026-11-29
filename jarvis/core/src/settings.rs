@@ -107,6 +107,8 @@ pub struct Profile {
     pub priority: bool,
     pub web_search: bool,
     pub idle_s: f64,
+    #[serde(default)]
+    pub stt_silence_s: f64,
     pub prompt: String,
     pub llm_model: String,
     #[serde(skip_serializing_if = "String::is_empty")]
@@ -136,6 +138,24 @@ impl Profile {
     pub fn is_classic(&self) -> bool {
         self.engine != "eleven_realtime"
             && (self.mode == "classic" || self.engine == "elevenlabs" || self.engine == "classic")
+    }
+
+    /// Пауза тишины после фразы в классическом режиме (с) перед отправкой в STT.
+    pub fn effective_stt_silence_s(&self) -> f64 {
+        if self.stt_silence_s <= 0.0 {
+            0.7
+        } else {
+            self.stt_silence_s.clamp(0.4, 5.0)
+        }
+    }
+
+    /// Таймаут молчания после ответа до закрытия диалога (с).
+    pub fn effective_idle_s(&self) -> f64 {
+        if self.idle_s < 2.0 {
+            8.0
+        } else {
+            self.idle_s.clamp(2.0, 60.0)
+        }
     }
 
     pub fn effective_stt_engine(&self) -> &str {
@@ -221,6 +241,9 @@ impl Profile {
         if self.volume <= 0 {
             self.volume = if volume > 0 { volume } else { 40 };
         }
+        if self.stt_silence_s <= 0.0 {
+            self.stt_silence_s = 0.7;
+        }
         self.city = city.into();
         self.timezone = tz.into();
         if self.led.is_none() {
@@ -284,6 +307,9 @@ pub struct Settings {
     pub gemini_keys: Vec<String>,
     pub grok_key: String,
     pub chatgpt: Value,
+    pub chatgpt_accounts: Vec<crate::chatgpt_accounts::Account>,
+    pub chatgpt_active: String,
+    pub chatgpt_auto_switch: bool,
     pub xiaomi: Value,
     pub tuya: Value,
     pub elevenlabs_key: String,
@@ -317,6 +343,7 @@ pub struct Settings {
     pub wake_sensitivity: i64,
     pub mic_boost_db: i64,
     pub mic_gain_db: i64,
+    pub smart_volume: bool,
     pub follow_up_s: f64,
     pub memory: MemorySettings,
     pub city: String,
@@ -330,6 +357,13 @@ pub struct Settings {
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     #[serde(deserialize_with = "nd")]
     pub home_use: BTreeMap<String, bool>,
+    pub standalone_no_alice: bool,
+    #[serde(default = "default_true")]
+    pub native_timers: bool,
+    pub offline_home_commands: bool,
+    pub standalone_clock: bool,
+    pub bio_enabled: bool,
+    pub counteractivation_enabled: bool,
 
     pub led: LedSettings,
     pub dev_mode: bool,
@@ -371,6 +405,7 @@ impl Default for Settings {
             gemini_keys: vec![],
             grok_key: String::new(),
             chatgpt: Value::Object(Map::new()),
+            chatgpt_accounts: vec![], chatgpt_active: String::new(), chatgpt_auto_switch: false,
             xiaomi: Value::Object(Map::new()),
             tuya: Value::Object(Map::new()),
             elevenlabs_key: String::new(),
@@ -388,6 +423,7 @@ impl Default for Settings {
                 priority: true,
                 web_search: true,
                 idle_s: 8.0,
+                stt_silence_s: 0.7,
                 prompt: "jarvis".into(),
                 ..Default::default()
             }],
@@ -406,6 +442,7 @@ impl Default for Settings {
             wake_sensitivity: 5,
             mic_boost_db: 0,
             mic_gain_db: 0,
+            smart_volume: true,
             follow_up_s: 6.0,
             memory: MemorySettings::default(),
             city: String::new(),
@@ -417,6 +454,12 @@ impl Default for Settings {
             lan_only: true,
             home_via: "alice".into(),
             home_use: BTreeMap::new(),
+            standalone_no_alice: false,
+            native_timers: true,
+            offline_home_commands: false,
+            standalone_clock: false,
+            bio_enabled: false,
+            counteractivation_enabled: false,
             led: default_led(),
             dev_mode: false,
             onboarded: false,
@@ -554,6 +597,9 @@ impl Settings {
     }
 
     pub fn use_home(&self, ch: &str) -> bool {
+        if ch == "alice" && self.standalone_no_alice {
+            return false;
+        }
         if !self.home_connected(ch) {
             return false;
         }
@@ -752,8 +798,11 @@ impl Store {
     /// Начальные настройки от установщика (seed.json рядом с settings.json): один раз, потом файл удаляется.
     fn apply_seed(&self) -> io::Result<()> {
         let path = self.path.with_file_name("seed.json");
-        let Ok(data) = fs::read(&path) else { return Ok(()) };
-        let _ = fs::remove_file(&path);
+        let data = match fs::read(&path) {
+            Ok(data) => data,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e),
+        };
         #[derive(Deserialize, Default)]
         #[serde(default)]
         struct Seed {
@@ -768,9 +817,10 @@ impl Store {
             active_prompt: String,
             profile: Option<Profile>,
         }
-        let Ok(seed) = serde_json::from_slice::<Seed>(&data) else { return Ok(()) };
+        let seed: Seed = serde_json::from_slice(&data)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "Некорректный seed.json"))?;
         self.update(|s| {
-            if !seed.password_hash.is_empty() {
+            if !seed.password_hash.is_empty() && seed.password_hash != s.password_hash {
                 s.password_hash = seed.password_hash.clone();
                 s.session_key = rand_hex(32);
             }
@@ -817,7 +867,9 @@ impl Store {
                 }
             }
             Ok::<(), io::Error>(())
-        })
+        })?;
+        jarvis_station::sync_dir(path.parent().unwrap_or(Path::new(".")))?;
+        fs::remove_file(path)
     }
 }
 
@@ -827,7 +879,7 @@ fn contains(hay: &[u8], needle: &[u8]) -> bool {
 
 /// Переносы старых форматов. true — файл надо переписать.
 fn migrate(s: &mut Settings) -> bool {
-    let mut dirty = false;
+    let mut dirty = crate::chatgpt_accounts::ensure(s);
     if s.session_key.is_empty() {
         s.session_key = rand_hex(32);
     }
@@ -896,6 +948,34 @@ pub fn write_atomic(path: &Path, data: &[u8], mode: u32) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn seed_survives_parse_and_write_errors_and_replays_idempotently() {
+        let dir = std::env::temp_dir().join(format!("jarvis-seed-{}", rand_hex(6)));
+        let settings = dir.join("settings.json");
+        let seed = dir.join("seed.json");
+        let store = Store::open(&settings).unwrap();
+        fs::write(&seed, b"{").unwrap();
+        assert_eq!(store.apply_seed().unwrap_err().kind(), io::ErrorKind::InvalidData);
+        assert_eq!(fs::read(&seed).unwrap(), b"{");
+
+        let bytes = br#"{"city":"Test City","password_hash":"test-hash"}"#;
+        fs::write(&seed, bytes).unwrap();
+        let blocked = dir.join("settings.json.tmp");
+        fs::create_dir(&blocked).unwrap();
+        assert!(store.apply_seed().is_err());
+        assert_eq!(fs::read(&seed).unwrap(), bytes);
+        fs::remove_dir(blocked).unwrap();
+        store.apply_seed().unwrap();
+        assert!(!seed.exists());
+        let key = store.get().session_key;
+        fs::write(&seed, bytes).unwrap();
+        let restored = Store::open(settings).unwrap().get();
+        assert_eq!(restored.city, "Test City");
+        assert_eq!(restored.session_key, key);
+        assert!(!seed.exists());
+        fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn keeps_unknown_fields() {

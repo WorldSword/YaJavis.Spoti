@@ -53,8 +53,11 @@ async fn vpn_call_carries_signaling_ice_dtls_opus_and_delegations(){
 async fn call(network:Value, fallback: bool){
     tokio::time::timeout(Duration::from_secs(25),async{
         let (events,event_rx)=tokio::sync::mpsc::channel(128);let mut event_rx=event_rx;
-        let services:Callback=Arc::new(move|method,params|{let events=events.clone();let network=network.clone();Box::pin(async move{match method.as_str(){
-            "network"=>Ok(network),"auth.get"=>Ok(json!({"access":"test-access","account":"test-account","refresh":"test-refresh","expires":super::super::now()+3600})),
+        let reports=Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));let stats=reports.clone();
+        let services:Callback=Arc::new(move|method,params|{let stats=stats.clone();let events=events.clone();let network=network.clone();Box::pin(async move{match method.as_str(){
+            "voice.stats"=>{stats.lock().unwrap().push(params);Ok(Value::Null)},
+            "network"=>Ok(network),"auth.get"|"accounts.prepare"=>Ok(json!({"_local_id":"test-account-id","access":"test-access","account":"test-account","refresh":"test-refresh","expires":super::super::now()+3600})),
+            "accounts.ok"=>Ok(Value::Null),
             "voice.event"=>{events.send(params).await.map_err(|e|e.to_string())?;Ok(json!(true))},"voice.brain"=>{assert_eq!(params["task"],"test task");Ok(json!("done"))},_=>Err("unexpected service".into()),
         }})});
         let mut provider=ChatGpt::new(services);let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();provider.call_url=format!("http://{}/call",listener.local_addr().unwrap());
@@ -72,7 +75,7 @@ async fn call(network:Value, fallback: bool){
             for &model in models {
             let (mut socket,_)=listener.accept().await.unwrap();let mut request=Vec::new();let mut chunk=[0;4096];
             let header_end=loop{let n=socket.read(&mut chunk).await.unwrap();assert!(n>0);request.extend(&chunk[..n]);if let Some(at)=request.windows(4).position(|v|v==b"\r\n\r\n"){break at+4;}assert!(request.len()<65536);};
-            let headers=String::from_utf8_lossy(&request[..header_end]).to_lowercase();assert!(headers.contains("thread-id: thread-stable"));assert!(headers.contains("session-id: thread-stable"));
+            let headers=String::from_utf8_lossy(&request[..header_end]).to_lowercase();assert!(headers.contains("thread-id: test-account-id-thread-stable"));assert!(headers.contains("session-id: test-account-id-thread-stable"));
             let length:usize=headers.lines().find_map(|line|line.strip_prefix("content-length:").map(str::trim)).unwrap().parse().unwrap();while request.len()<header_end+length{let n=socket.read(&mut chunk).await.unwrap();assert!(n>0);request.extend(&chunk[..n]);}
             let body:Value=serde_json::from_slice(&request[header_end..header_end+length]).unwrap();assert_eq!(body["session"]["initial_items"][0]["role"],"developer");
             assert_eq!(body["session"]["model"], model);
@@ -98,7 +101,7 @@ async fn call(network:Value, fallback: bool){
         let mut confirmed = false;
         let mut heard=false;while let Some(event)=event_rx.recv().await{
             if event["kind"]=="model" { assert_eq!(event["value"], actual); confirmed = true; }
-            if event["kind"]=="user" && event["value"]=="hello"{heard=true;break;}
+            if event["kind"]=="user" && event["value"]=="hello"{assert_eq!(event["final"], true);heard=true;break;}
         }assert!(heard && confirmed);
         provider.request("voice.feed",json!({"id":"local-call","pcm":B64.encode(vec![0;6400])})).await.unwrap();let packet=audio_rx.recv().await.unwrap();assert_eq!(opus::Decoder::new().unwrap().decode(Some(&packet),false,5760).unwrap().len(),960);
         let text="Проверка голоса. ".repeat(40);provider.request("voice.say",json!({"id":"local-call","text":text})).await.unwrap();
@@ -145,7 +148,13 @@ async fn call(network:Value, fallback: bool){
         };
         tokio::join!(send,receive);
         assert!(started.elapsed()<Duration::from_millis(frames*20+400),"RTP playout drifted: {:?}",started.elapsed());
-        provider.request("voice.close",json!({"id":"local-call"})).await.unwrap();assert!(provider.request("voice.feed",json!({"id":"local-call","pcm":""})).await.is_err());remote.close().await.unwrap();
+        provider.request("voice.close",json!({"id":"local-call"})).await.unwrap();
+        {let reports=reports.lock().unwrap();let report=reports.iter().rev().find(|r|r["report"]["closed"]==true).expect("final stats");
+        assert_eq!(report["id"],"test-account-id");assert_eq!(report["report"]["opened"],true);
+        assert!(report["report"]["sent_ms"].as_u64().unwrap()>=20);
+        assert_eq!(report["report"]["received_ms"],frames*20);
+        assert!(report["report"]["connected_ms"].as_u64().unwrap()>=1500);assert!(!report.to_string().contains("test-access"));}
+        assert!(provider.request("voice.feed",json!({"id":"local-call","pcm":""})).await.is_err());remote.close().await.unwrap();
     }).await.unwrap();
 }
 
@@ -168,7 +177,8 @@ async fn voice_warm_builds_standby_without_socks_traffic_and_open_consumes_it() 
             Box::pin(async move {
                 match method.as_str() {
                     "network" => Ok(json!({})),
-                    "auth.get" => Ok(json!({"access":"test-access","account":"test-account","refresh":"test-refresh","expires":super::super::now()+3600})),
+                    "auth.get" | "accounts.prepare" => Ok(json!({"access":"test-access","account":"test-account","refresh":"test-refresh","expires":super::super::now()+3600})),
+                    "accounts.ok" => Ok(Value::Null),
                     "voice.event" => { events.send(params).await.map_err(|e| e.to_string())?; Ok(json!(true)) }
                     _ => Err("unexpected service".into()),
                 }
@@ -247,7 +257,8 @@ async fn voice_say_waits_for_data_channel_open_after_dtls_connect() {
             Box::pin(async move {
                 match method.as_str() {
                     "network" => Ok(json!({})),
-                    "auth.get" => Ok(json!({"access":"test-access","account":"test-account","refresh":"test-refresh","expires":super::super::now()+3600})),
+                    "auth.get" | "accounts.prepare" => Ok(json!({"access":"test-access","account":"test-account","refresh":"test-refresh","expires":super::super::now()+3600})),
+                    "accounts.ok" => Ok(Value::Null),
                     "voice.event" => Ok(json!(true)),
                     _ => Err("unexpected service".into()),
                 }
@@ -298,8 +309,14 @@ async fn voice_say_waits_for_data_channel_open_after_dtls_connect() {
 
         provider.request("voice.open", json!({"id":"say-race","profile":{"voice":"cove"},"instructions":"hi"})).await.unwrap();
         server.await.unwrap();
-        provider.request("voice.say", json!({"id":"say-race","text":"сразу после dtls"})).await.unwrap();
         let channel = channel_rx.recv().await.unwrap();
+        let say_fut = provider.request("voice.say", json!({"id":"say-race","text":"сразу после dtls"}));
+        let send_started = async {
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            channel.send_text(&json!({"type":"session.started","session":{"model":"gpt-live-1.1-codex"}}).to_string()).await.unwrap();
+        };
+        let (say_res, ()) = tokio::join!(say_fut, send_started);
+        say_res.unwrap();
         loop {
             if let Some(DataChannelEvent::OnMessage(message)) = channel.poll().await {
                 let event: Value = serde_json::from_slice(&message.data).unwrap();
@@ -322,7 +339,8 @@ async fn rtp_playout_recovers_from_150ms_stall_without_dropping_packets() {
             Box::pin(async move {
                 match method.as_str() {
                     "network" => Ok(json!({})),
-                    "auth.get" => Ok(json!({"access":"test-access","account":"test-account","refresh":"test-refresh","expires":super::super::now()+3600})),
+                    "auth.get" | "accounts.prepare" => Ok(json!({"access":"test-access","account":"test-account","refresh":"test-refresh","expires":super::super::now()+3600})),
+                    "accounts.ok" => Ok(Value::Null),
                     "voice.event" => { events.send(params).await.map_err(|e| e.to_string())?; Ok(json!(true)) }
                     _ => Err("unexpected service".into()),
                 }
@@ -431,6 +449,95 @@ async fn rtp_playout_recovers_from_150ms_stall_without_dropping_packets() {
         let (_, received) = tokio::join!(send, receive);
         assert_eq!(received, frames);
         assert!(started.elapsed() < Duration::from_millis(frames as u64 * 20 + 600), "stalled playout drifted: {:?}", started.elapsed());
+        provider.shutdown().await;
+        remote.close().await.unwrap();
+    }).await.unwrap();
+}
+
+#[tokio::test]
+async fn voice_transcribe_streams_ogg_opus_and_returns_input_transcript() {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        let services: Callback = Arc::new(|method, _params| {
+            Box::pin(async move {
+                match method.as_str() {
+                    "network" => Ok(json!({})),
+                    "auth.get" | "accounts.prepare" => Ok(json!({"access":"test-access","account":"test-account","refresh":"test-refresh","expires":super::super::now()+3600})),
+                    "accounts.ok" => Ok(Value::Null),
+                    _ => Err("unexpected service".into()),
+                }
+            })
+        });
+        let mut provider = ChatGpt::new(services);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        provider.call_url = format!("http://{}/call", listener.local_addr().unwrap());
+
+        let (channels, mut channel_rx) = tokio::sync::mpsc::channel(1);
+        let (audio, mut audio_rx) = tokio::sync::mpsc::channel(32);
+        let gathered = Arc::new(tokio::sync::Notify::new());
+        let handler = Arc::new(PeerHandler { gathered: gathered.clone(), channel: channels, audio });
+        let mut media = MediaEngine::default();
+        media.register_codec(RTCRtpCodecParameters {
+            rtp_codec: RTCRtpCodec { mime_type: "audio/opus".into(), clock_rate: 48000, channels: 2, sdp_fmtp_line: "minptime=10;useinbandfec=1".into(), rtcp_feedback: vec![] },
+            payload_type: 111,
+            ..Default::default()
+        }, RtpCodecKind::Audio).unwrap();
+        let remote: Arc<dyn PeerConnection> = Arc::new(
+            PeerConnectionBuilder::new()
+                .with_media_engine(media)
+                .with_handler(handler)
+                .with_runtime(Arc::new(webrtc::runtime::TokioRuntime))
+                .with_udp_addrs(vec!["0.0.0.0:0".into()])
+                .with_tcp_addrs(Vec::<String>::new())
+                .build()
+                .await
+                .unwrap(),
+        );
+        let _guard = Guard(Some(remote.clone()));
+        let pc = remote.clone();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            let mut chunk = [0; 4096];
+            let header_end = loop {
+                let n = socket.read(&mut chunk).await.unwrap();
+                assert!(n > 0);
+                request.extend(&chunk[..n]);
+                if let Some(at) = request.windows(4).position(|v| v == b"\r\n\r\n") { break at + 4; }
+            };
+            let headers = String::from_utf8_lossy(&request[..header_end]).to_lowercase();
+            let length: usize = headers.lines().find_map(|line| line.strip_prefix("content-length:").map(str::trim)).unwrap().parse().unwrap();
+            while request.len() < header_end + length {
+                let n = socket.read(&mut chunk).await.unwrap();
+                assert!(n > 0);
+                request.extend(&chunk[..n]);
+            }
+            let body: Value = serde_json::from_slice(&request[header_end..header_end + length]).unwrap();
+            pc.set_remote_description(RTCSessionDescription::offer(body["sdp"].as_str().unwrap().to_string()).unwrap()).await.unwrap();
+            let answer = pc.create_answer(None).await.unwrap();
+            pc.set_local_description(answer).await.unwrap();
+            let _ = tokio::time::timeout(Duration::from_secs(3), gathered.notified()).await;
+            let answer = pc.local_description().await.unwrap().sdp;
+            socket.write_all(format!("HTTP/1.1 201 Created\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", answer.len(), answer).as_bytes()).await.unwrap();
+        });
+
+        let ogg = crate::ogg::tests::make_test_ogg(15);
+        let peer_responder = tokio::spawn(async move {
+            let channel = channel_rx.recv().await.unwrap();
+            for _ in 0..20 {
+                assert!(audio_rx.recv().await.is_some());
+            }
+            channel.send_text(&json!({"type":"session.input_transcript.added","item":{"text":"включи свет в спальне"}}).to_string()).await.unwrap();
+            channel.send_text(&json!({"type":"session.output_transcript.delta","delta":"ок"}).to_string()).await.unwrap();
+            channel
+        });
+
+        let res = provider
+            .request("voice.transcribe", json!({"audio": B64.encode(ogg), "format": "ogg", "language": "ru", "voice": "cove"}))
+            .await
+            .unwrap();
+        assert_eq!(res["text"], "включи свет в спальне");
+        server.await.unwrap();
+        let _ch = peer_responder.await.unwrap();
         provider.shutdown().await;
         remote.close().await.unwrap();
     }).await.unwrap();

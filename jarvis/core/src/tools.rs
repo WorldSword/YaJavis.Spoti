@@ -57,6 +57,8 @@ pub struct Tools {
     pub on_profile_switch: Option<Arc<dyn Fn() + Send + Sync>>,
     /// Общая память: «вспомни», «забудь/запомни».
     pub memory: Option<Arc<crate::memory::Memory>>,
+    /// Локальные таймеры, будильники и напоминания.
+    pub timers: Option<Arc<crate::timers::Timers>>,
     session_ctx: Arc<Mutex<Option<VoiceSessionContext>>>,
 }
 
@@ -181,6 +183,7 @@ impl Tools {
             music_cancel: None,
             on_profile_switch: None,
             memory: None,
+            timers: None,
             session_ctx: Arc::default(),
         }
     }
@@ -246,9 +249,13 @@ impl Tools {
     }
     /// Каталог из контекста определяет доступность инструментов уже в первой реплике.
     pub async fn prepare(&self)->(String,Vec<Value>) {
-        let context=self.context().await;
-        let definitions=self.definitions().await;
-        (context,definitions)
+        self.prepare_except(None).await
+    }
+
+    pub async fn prepare_except(&self, skip_plugin: Option<&str>) -> (String, Vec<Value>) {
+        let context = self.context().await;
+        let definitions = self.definitions_except(skip_plugin).await;
+        (context, definitions)
     }
 
     /// Запрос к плагину, который даёт возможность cap.
@@ -322,6 +329,41 @@ impl Tools {
             Err(e) => Some(e),
             Ok(v) => v.get("handled").and_then(Value::as_bool).unwrap_or(false).then(|| as_str(&v["answer"])),
         }
+    }
+
+    /// Home Assistant без модели.
+    pub async fn ha_fast(&self, text: &str) -> Option<String> {
+        if !self.ready("homeassistant") || !self.use_ch("homeassistant") {
+            return None;
+        }
+        let v = self.vendor("homeassistant", "fast", text.into(), Duration::from_secs(6)).await.ok()?;
+        v.get("handled").and_then(Value::as_bool).unwrap_or(false).then(|| as_str(&v["answer"]))
+    }
+
+    /// Xiaomi Home без модели.
+    pub async fn xiaomi_fast(&self, text: &str) -> Option<String> {
+        if !self.ready("xiaomi") || !self.use_ch("xiaomi") {
+            return None;
+        }
+        let v = self.vendor("xiaomi", "fast", text.into(), Duration::from_secs(6)).await.ok()?;
+        v.get("handled").and_then(Value::as_bool).unwrap_or(false).then(|| as_str(&v["answer"]))
+    }
+
+    /// Последовательный локальный быстрый путь умного дома без LLM: HA -> Smart Life -> Xiaomi -> Яндекс.
+    pub async fn fast_smart_home(&self, text: &str) -> Option<(&'static str, String)> {
+        if let Some(a) = self.ha_fast(text).await {
+            return Some(("Home Assistant", a));
+        }
+        if let Some(a) = self.smartlife_fast(text).await {
+            return Some(("Smart Life", a));
+        }
+        if let Some(a) = self.xiaomi_fast(text).await {
+            return Some(("Xiaomi Home", a));
+        }
+        if let Some(a) = self.fast(text).await {
+            return Some(("Яндекс Умный дом", a));
+        }
+        None
     }
 
     pub async fn ha_alive(&self) -> bool {
@@ -427,6 +469,10 @@ impl Tools {
     }
 
     pub async fn definitions(&self) -> Vec<Value> {
+        self.definitions_except(None).await
+    }
+
+    pub async fn definitions_except(&self, skip_plugin: Option<&str>) -> Vec<Value> {
         let mut defs = vec![];
         let available=|ch|async move {self.ready(ch) && self.use_ch(ch) && self.vendor(ch,"devices",Value::Null,Duration::from_secs(5)).await.ok().and_then(|v|v.as_array().map(Vec::len)).unwrap_or(0)>0};
         let (ha,xiaomi,smartlife)=tokio::join!(async{self.use_ch("homeassistant") && self.ha_alive().await},available("xiaomi"),available("smartlife"));
@@ -458,7 +504,13 @@ impl Tools {
                     "command": {"type": "string", "description": "команда по-русски, например «пауза», «продолжи», «перемотай вперёд на 2 минуты», «назад на 30 секунд», «сначала», «следующее», «включи похожее», «включи повтор», «выключи повтор», «поставь лайк», «убери лайк», «выключи музыку», «что играет»"}},
                     "required": ["command"]}}));
         }
-        if self.use_ch("alice") {
+        if self.timers.is_some() && self.store.with(|s| s.native_timers || s.standalone_no_alice) {
+            defs.push(def("schedule"));
+        }
+        if cfg!(unix) || self.store.with(|s| s.standalone_no_alice) {
+            defs.push(def("bluetooth"));
+        }
+        if !self.store.with(|s| s.standalone_no_alice) && self.use_ch("alice") {
             let mut alice_tool = def("alice_command");
             if self.music.is_some()
                 && self.host.provider("youtube").is_ok()
@@ -480,7 +532,7 @@ impl Tools {
         if self.has_active_wake_review() {
             defs.push(def("review_current_wake"));
         }
-        defs.extend(self.host.tools());
+        defs.extend(self.host.tools_except(skip_plugin));
         if self.has_token() && self.use_ch("yandex") && self.has_catalog().await {
             defs.push(def("smart_home"));
         }
@@ -606,7 +658,22 @@ impl Tools {
                 ),
             };
         }
-        if name == "alice_command" && self.use_ch("alice") {
+        if name == "schedule"
+            && let Some(tm) = &self.timers
+        {
+            let now = self.store.with(|s| s.now());
+            return tm.handle_tool(&a, &now);
+        }
+        if name == "bluetooth" {
+            return match field("action").as_str() {
+                "pair" => crate::bluetooth::enable_pairing(a.get("name").and_then(Value::as_str))
+                    .unwrap_or_else(|e| format!("Bluetooth: {e}")),
+                "off" => crate::bluetooth::disable().unwrap_or_else(|e| format!("Bluetooth: {e}")),
+                "status" => serde_json::to_string(&crate::bluetooth::status()).unwrap_or_default(),
+                _ => "Неизвестное действие bluetooth.".into(),
+            };
+        }
+        if name == "alice_command" && self.use_ch("alice") && !self.store.with(|s| s.standalone_no_alice) {
             let cmd = field("command");
             if cmd.is_empty() {
                 return "Не понял команду для Алисы.".into();
@@ -740,7 +807,7 @@ mod tests {
 
     #[test]
     fn defs_load() {
-        for n in ["home_assistant", "xiaomi_home", "smart_life", "alice_command", "smart_home", "recall_conversation", "edit_memory", "switch_profile", "review_current_wake"] {
+        for n in ["home_assistant", "xiaomi_home", "smart_life", "alice_command", "smart_home", "recall_conversation", "edit_memory", "switch_profile", "review_current_wake", "schedule", "bluetooth"] {
             assert_eq!(super::def(n)["name"], n, "{n}");
         }
     }
