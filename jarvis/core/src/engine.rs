@@ -2163,10 +2163,9 @@ impl Engine {
             note("Spotify", &answer);
             if answer.starts_with("Включаю") {
                 self.earcon(true);
-            } else {
-                (self.say_hook())(answer);
+                return HandleResult::Done;
             }
-            return true;
+            return HandleResult::DoneSay(answer);
         }
         if fastcmd::youtube_request(&cmd)
             || (crate::music::parse_play_intent(&cmd).is_some()
