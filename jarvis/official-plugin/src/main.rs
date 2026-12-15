@@ -43,6 +43,8 @@ enum Provider {
     Xiaomi(Arc<jarvis_xiaomi::Xiaomi>),
     #[cfg(feature = "training")]
     Training(training::Training),
+    #[cfg(feature = "vosk")]
+    Vosk(jarvis_vosk::Vosk),
 }
 
 impl Provider {
@@ -85,7 +87,7 @@ impl Provider {
             }
             #[cfg(feature = "homeassistant")]
             "homeassistant" => Ok(Self::HomeAssistant(
-                jarvis_homeassistant::HomeAssistant::new()?,
+                jarvis_homeassistant::HomeAssistant::with_rules_dir(std::env::current_dir().map_err(|e| e.to_string())?)?,
             )),
             #[cfg(feature = "yandexhome")]
             "yandexhome" => Ok(Self::YandexHome(jarvis_yandexhome::YandexHome::new())),
@@ -99,6 +101,10 @@ impl Provider {
             "xiaomi" => Ok(Self::Xiaomi(Arc::new(jarvis_xiaomi::Xiaomi::new(home()?)?))),
             #[cfg(feature = "training")]
             "training" => Ok(Self::Training(training::Training::new(params)?)),
+            #[cfg(feature = "vosk")]
+            "vosk" => Ok(Self::Vosk(jarvis_vosk::Vosk::new(
+                std::env::current_dir().map_err(|error| error.to_string())?,
+            ))),
             _ => Err(format!("Этот исполняемый файл не содержит плагин {id}")),
         }
     }
@@ -114,6 +120,8 @@ impl Provider {
             (Self::Vpn(plugin), "vpn") => plugin.request(params).await,
             #[cfg(feature = "vpn")]
             (Self::Vpn(_), "vpn.validate") => jarvis_vpn::Vpn::validate(params),
+            #[cfg(feature = "vpn")]
+            (Self::Vpn(_), "vpn.probe") => jarvis_vpn::Vpn::probe(params).await,
             #[cfg(feature = "youtube")]
             (Self::Youtube(plugin), "music") => plugin.music(params).await,
             #[cfg(feature = "youtube")]
@@ -142,6 +150,8 @@ impl Provider {
             (Self::Xiaomi(plugin), "xiaomi") => plugin.request(params).await,
             #[cfg(feature = "training")]
             (Self::Training(plugin), method) => plugin.request(method, params).await,
+            #[cfg(feature = "vosk")]
+            (Self::Vosk(plugin), "vosk") => plugin.request(params).await,
             #[allow(unreachable_patterns)]
             _ => Err(format!("Плагин не поддерживает метод {method}")),
         }
@@ -159,12 +169,16 @@ impl Provider {
             Self::Youtube(plugin) => plugin.stop().await,
             #[cfg(feature = "spotify")]
             Self::Spotify(plugin) => plugin.stop(),
+            #[cfg(feature = "homeassistant")]
+            Self::HomeAssistant(plugin) => plugin.stop(),
             #[cfg(feature = "smartlife")]
             Self::SmartLife(plugin) => plugin.stop(),
             #[cfg(feature = "xiaomi")]
             Self::Xiaomi(plugin) => plugin.stop(),
             #[cfg(feature = "training")]
             Self::Training(plugin) => plugin.stop(),
+            #[cfg(feature = "vosk")]
+            Self::Vosk(plugin) => plugin.stop(),
             #[allow(unreachable_patterns)]
             _ => {}
         }

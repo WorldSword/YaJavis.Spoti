@@ -13,17 +13,41 @@ use serde_json::{Value, json};
 use std::{
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         mpsc::{Receiver, SyncSender, TrySendError, sync_channel},
     },
     time::Duration,
 };
+
+/// Пока разговор жив, «включи музыку» ждёт ответа плагина. Если разговор оборвался посреди
+/// загрузки (стрим упал, сессию закрыли), вызов инструмента прерывается, но плагин уже грузит
+/// трек и сам его запустит. Этот страж отменяет такую загрузку: музыка не должна включаться
+/// после ошибки без подтверждения.
+struct MusicLoadGuard {
+    tools: Option<Arc<Tools>>,
+    pending: Arc<AtomicUsize>,
+    who: String,
+}
+
+impl Drop for MusicLoadGuard {
+    fn drop(&mut self) {
+        if self.pending.load(Ordering::SeqCst) == 0 {
+            return;
+        }
+        let Some(tools) = self.tools.clone() else { return };
+        log::warn!("{}: разговор закончился, пока грузилась музыка — отменяю запуск", self.who);
+        if let Ok(rt) = tokio::runtime::Handle::try_current() {
+            rt.spawn(async move { tools.cancel_loading_music().await });
+        }
+    }
+}
 
 pub struct VoiceOptions {
     pub gemini_pool: Option<Arc<GeminiPool>>,
     pub store: Option<Store>,
     pub proxy: Option<Arc<Proxy>>,
     pub allow_failover: bool,
+    pub eleven_fallbacks: Vec<(String, String)>,
 }
 
 impl Default for VoiceOptions {
@@ -33,7 +57,17 @@ impl Default for VoiceOptions {
             store: None,
             proxy: None,
             allow_failover: true,
+            eleven_fallbacks: Vec::new(),
         }
+    }
+}
+
+fn max_samples_per_tick(provider_id: &str, samples_per_tick: usize) -> usize {
+    if provider_id == "openai" {
+        // OpenAI Realtime rejects append bursts faster than 1.2x real time.
+        samples_per_tick + samples_per_tick / 6
+    } else {
+        samples_per_tick * 4
     }
 }
 
@@ -165,11 +199,25 @@ impl Voice {
                 )
                 .await;
         }
+        if self.id == "elevenlabs" {
+            return self
+                .run_elevenlabs(
+                    provider,
+                    tools,
+                    settings,
+                    p,
+                    instructions,
+                    ready,
+                    &mut commands,
+                    opts,
+                    &tz,
+                )
+                .await;
+        }
 
         let key = match self.id.as_str() {
             "openai" => settings.openai_key.clone(),
             "grok" => settings.grok_key.clone(),
-            "elevenlabs" => settings.elevenlabs_key.clone(),
             _ => return Err("Этот движок требует классический режим".into()),
         };
         let prepare = async {
@@ -178,27 +226,14 @@ impl Voice {
                 None => (String::new(), vec![]),
             }
         };
-        let ((context, defs), socket) = if self.id == "elevenlabs" {
-            let (context, defs) = prepare.await;
-            let session = eleven_session(&p, &settings.language, &format!("{instructions}\n{context}"), &defs);
-            let socket = match Link::open(provider, &key, session).await {
-                Ok(s) => s,
-                Err(err) => {
-                    self.set_failure(classify(&self.id, Stage::Connect, &err, None, vpn_blocked()));
-                    return Err(err);
-                }
-            };
-            ((context, defs), socket)
-        } else {
-            match tokio::try_join!(
-                async { Ok::<_, String>(prepare.await) },
-                Link::open(provider, &key, Value::Null)
-            ) {
-                Ok(pair) => pair,
-                Err(err) => {
-                    self.set_failure(classify(&self.id, Stage::Connect, &err, None, vpn_blocked()));
-                    return Err(err);
-                }
+        let ((context, defs), socket) = match tokio::try_join!(
+            async { Ok::<_, String>(prepare.await) },
+            Link::open(provider, &key, Value::Null)
+        ) {
+            Ok(pair) => pair,
+            Err(err) => {
+                self.set_failure(classify(&self.id, Stage::Connect, &err, None, vpn_blocked()));
+                return Err(err);
             }
         };
 
@@ -232,17 +267,153 @@ impl Voice {
             socket,
             &key,
             model,
-            Some(start).filter(|_| self.id != "elevenlabs"),
+            Some(start),
             tools,
             defs,
             ready,
             &mut commands,
             None,
             None,
+            None,
             &tz,
             &vpn_blocked,
         )
         .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn run_elevenlabs(
+        &self,
+        provider: Runtime,
+        tools: Option<Arc<Tools>>,
+        settings: Settings,
+        p: Profile,
+        instructions: String,
+        ready: SyncSender<Result<(), String>>,
+        commands: &mut tokio::sync::mpsc::Receiver<String>,
+        opts: VoiceOptions,
+        tz: &jiff::tz::TimeZone,
+    ) -> Result<(), String> {
+        let vpn_blocked = || {
+            opts.proxy
+                .as_ref()
+                .is_some_and(|proxy| matches!(proxy.route("elevenlabs"), Route::Blocked(_)))
+        };
+        let key = if !settings.elevenlabs_key.trim().is_empty() {
+            settings.elevenlabs_key.trim().to_string()
+        } else {
+            settings
+                .eleven_keys
+                .iter()
+                .map(|k| k.key.trim())
+                .find(|k| !k.is_empty())
+                .unwrap_or("")
+                .to_string()
+        };
+        if key.is_empty() {
+            let failure = classify(
+                "elevenlabs",
+                Stage::Config,
+                "Добавьте ключ ElevenLabs в «Подключениях»",
+                None,
+                false,
+            );
+            self.set_failure(failure.clone());
+            return Err(failure.detail);
+        }
+
+        let (context, defs) = match &tools {
+            Some(tools) => tools.prepare().await,
+            None => (String::new(), vec![]),
+        };
+        let mut candidates: Vec<(String, String)> = Vec::new();
+        let mut push_candidate = |label: String, text: String| {
+            if !candidates.iter().any(|(_, existing)| existing == &text) {
+                candidates.push((label, text));
+            }
+        };
+        push_candidate("полный промпт".into(), format!("{instructions}\n{context}"));
+        for (label, alt) in &opts.eleven_fallbacks {
+            push_candidate(label.clone(), format!("{alt}\n{context}"));
+        }
+        if !context.trim().is_empty() {
+            if let Some((_, last_alt)) = opts.eleven_fallbacks.last() {
+                push_candidate("базовый промпт без контекста".into(), last_alt.clone());
+            } else {
+                push_candidate("промпт без контекста".into(), instructions);
+            }
+        }
+
+        let model = match p.live_model.as_str() {
+            "eleven_realtime_v1_max" => "eleven_realtime_v1_max",
+            _ => "eleven_realtime_v1_mini",
+        };
+        let total = candidates.len();
+        for (attempt_idx, (label, cand_instructions)) in candidates.iter().enumerate() {
+            if self.cancelled.load(Ordering::SeqCst) {
+                return Ok(());
+            }
+            let next_label = candidates.get(attempt_idx + 1).map(|(lbl, _)| lbl.as_str());
+            let session = eleven_session(&p, &settings.language, cand_instructions, &defs);
+            let mut socket = match Link::open(provider.clone(), &key, session).await {
+                Ok(s) => s,
+                Err(err) => {
+                    if is_eleven_policy_error(&err)
+                        && let Some(next_lbl) = next_label
+                    {
+                        log::warn!(
+                            "ElevenLabs: фильтр Prohibited Uses Policy отклонил {label} — пробую {next_lbl}"
+                        );
+                        continue;
+                    }
+                    self.set_failure(classify("elevenlabs", Stage::Connect, &err, None, vpn_blocked()));
+                    return Err(err);
+                }
+            };
+            match wait_eleven_setup(&mut socket, &key).await {
+                Ok(negotiated_rate) => {
+                    self.dialog.set_model(model);
+                    if attempt_idx > 0 {
+                        log::info!("ElevenLabs: разговор открыт после упрощения промпта ({label})");
+                    }
+                    let _ = ready.try_send(Ok(()));
+                    return self
+                        .drive_socket(
+                            socket,
+                            &key,
+                            model,
+                            None,
+                            tools,
+                            defs,
+                            ready,
+                            commands,
+                            None,
+                            Some(true),
+                            negotiated_rate,
+                            tz,
+                            &vpn_blocked,
+                        )
+                        .await;
+                }
+                Err((ws_code, err_msg)) => {
+                    if is_eleven_policy_error(&err_msg)
+                        && let Some(next_lbl) = next_label
+                    {
+                        log::warn!(
+                            "ElevenLabs: фильтр Prohibited Uses Policy отклонил {label} — пробую {next_lbl}"
+                        );
+                        continue;
+                    }
+                    let failure = classify("elevenlabs", Stage::Connect, &err_msg, ws_code, vpn_blocked());
+                    self.set_failure(failure);
+                    return Err(err_msg);
+                }
+            }
+        }
+        debug_assert!(total > 0);
+        let err = "ElevenLabs отклонил голосовую сессию".to_string();
+        self.set_failure(classify("elevenlabs", Stage::Connect, &err, None, vpn_blocked()));
+        Err(err)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -302,11 +473,13 @@ impl Voice {
         }
 
         let total = candidates.len();
-        for (attempt_idx, cand) in candidates.iter().enumerate() {
+        'cand: for (attempt_idx, cand) in candidates.iter().enumerate() {
             if self.cancelled.load(Ordering::SeqCst) {
                 return Ok(());
             }
             let next_cand = candidates.get(attempt_idx + 1);
+            let mut search = tools.is_some() && p.web_search && !crate::gemini::search_blocked(&cand.model);
+            loop {
             let socket = match Link::open(provider.clone(), &cand.key, Value::Null).await {
                 Ok(s) => s,
                 Err(err) => {
@@ -323,7 +496,7 @@ impl Voice {
                     {
                         log_gemini_switch(&ev.summary, &cand.model, next_cand, opts.allow_failover);
                         if opts.allow_failover && next_cand.is_some() {
-                            continue;
+                            continue 'cand;
                         }
                         let final_failure = if attempt_idx + 1 >= total {
                             pool.all_exhausted_failure(&all_keys, &models, now_unix(), tz)
@@ -342,10 +515,11 @@ impl Voice {
             let start = crate::gemini::live_setup(
                 &cand.model,
                 voice,
+                &p.voice_fallback,
                 &format!("{instructions}\n{context}"),
                 &settings.language,
                 &defs,
-                tools.is_some() && p.web_search,
+                search,
             );
             let mut socket = socket;
             if let Err(err) = send(&mut socket, start).await {
@@ -393,12 +567,19 @@ impl Voice {
                             commands,
                             opts.gemini_pool.as_ref().map(|p| (p.clone(), cand.key_index)),
                             Some(true),
+                            None,
                             tz,
                             &vpn_blocked,
                         )
                         .await;
                 }
                 Err((ws_code, err_msg)) => {
+                    // квоту съел поиск Google, а не модель: тот же ключ и модель, но без поиска
+                    if search && crate::gemini::is_quota_error(&err_msg) {
+                        crate::gemini::block_search(&cand.model);
+                        search = false;
+                        continue;
+                    }
                     let failure = classify("gemini", Stage::Connect, &err_msg, ws_code, vpn_blocked());
                     if let Some(pool) = &opts.gemini_pool
                         && let Some(ev) = pool.record_failure(
@@ -412,7 +593,7 @@ impl Voice {
                     {
                         log_gemini_switch(&ev.summary, &cand.model, next_cand, opts.allow_failover);
                         if opts.allow_failover && next_cand.is_some() {
-                            continue;
+                            continue 'cand;
                         }
                         let final_failure = if attempt_idx + 1 >= total {
                             pool.all_exhausted_failure(&all_keys, &models, now_unix(), tz)
@@ -426,6 +607,7 @@ impl Voice {
                     self.set_failure(failure);
                     return Err(err_msg);
                 }
+            }
             }
         }
 
@@ -451,6 +633,7 @@ impl Voice {
         commands: &mut tokio::sync::mpsc::Receiver<String>,
         gemini_ctx: Option<(Arc<GeminiPool>, usize)>,
         already_started: Option<bool>,
+        initial_input_rate: Option<u64>,
         tz: &jiff::tz::TimeZone,
         vpn_blocked: &impl Fn() -> bool,
     ) -> Result<(), String> {
@@ -465,9 +648,11 @@ impl Voice {
         // while catching up with speech captured during setup.
         const TICK_MS: u64 = 40;
         const SAMPLES_PER_TICK: usize = crate::audio::MIC_RATE as usize * TICK_MS as usize / 1000;
-        const MAX_SAMPLES_PER_TICK: usize = SAMPLES_PER_TICK * 4;
+        let max_samples_per_tick = max_samples_per_tick(&self.id, SAMPLES_PER_TICK);
         let mut started = already_started.unwrap_or(false);
         let mut tasks = tokio::task::JoinSet::<(String, String, String, Value)>::new();
+        let music_loading = Arc::new(AtomicUsize::new(0));
+        let _music_guard = MusicLoadGuard { tools: tools.clone(), pending: music_loading.clone(), who: self.id.clone() };
         let mut interval = tokio::time::interval(Duration::from_millis(TICK_MS));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut handles = std::collections::HashMap::<String, tokio::task::AbortHandle>::new();
@@ -478,13 +663,17 @@ impl Voice {
         let mut up = jarvis_dsp::audio::Upsampler::new(3);
         let mut phase = 0;
         let mut speaking = false;
+        let mut gemini_turn_id = 0i64;
+        let mut gemini_turn_grounded = false;
+        let mut gemini_turn_interrupted = false;
+        let mut gemini_nudged_turn = 0i64;
         let mut diag = SessionDiag::new(
             &self.id,
-            if matches!(self.id.as_str(), "grok" | "elevenlabs") {
+            initial_input_rate.unwrap_or(if matches!(self.id.as_str(), "grok" | "elevenlabs") {
                 24_000
             } else {
                 16_000
-            },
+            }),
         );
         loop {
             tokio::select! {
@@ -500,22 +689,33 @@ impl Voice {
                         .pointer("/toolResponse/functionResponses/0/id")
                         .or_else(|| value.pointer("/item/call_id"))
                         .and_then(Value::as_str)
-                        .unwrap_or("");
-                    handles.remove(id);
+                        .unwrap_or("")
+                        .to_owned();
+                    handles.remove(&id);
                     let turn_id = self.dialog.utterance().0;
                     if turn_id != music_turn_id {
                         music_turn = crate::music::MusicTurnTracker::default();
                         music_turn_id = turn_id;
                     }
                     music_turn.observe_tool(&name, &args, &outcome);
+                    if self.dialog.stop_requested() {
+                        return Ok(());
+                    }
+                    let mut value = value;
                     if tasks.is_empty()
                         && music_turn.should_close(&outcome)
                         && !crate::music::wants_keep_talking(&self.dialog.utterance().1)
                     {
                         self.dialog.on_bot_note(&outcome);
-                        self.dialog.mute();
-                        self.dialog.request_close();
-                        return Ok(());
+                        self.dialog.request_close_after_reply();
+                        let short_hint = format!(
+                            "{outcome} Музыка уже играет, разговор сразу закроется после твоего ответа. Если перед запуском ты уже сказал, что включаешь, не повторяйся — подтверди 1–2 словами (например: «Включил», «Готово», «Всё, сделал»), без повтора плейлиста, источника и названия трека и без вопросов."
+                        );
+                        if let Some(res_slot) = value.pointer_mut("/toolResponse/functionResponses/0/response/result") {
+                            *res_slot = Value::String(short_hint);
+                        } else if let Some(out_slot) = value.pointer_mut("/item/output") {
+                            *out_slot = Value::String(short_hint);
+                        }
                     }
                     send(&mut socket, value).await?;
                     if self.id != "gemini" && (self.id != "elevenlabs" || tasks.is_empty()) {
@@ -534,7 +734,7 @@ impl Voice {
                     }
                 },
                 _ = interval.tick(), if started && (!gemini || tools.is_some()) => {
-                    let mut pcm = take_mic(&mut self.pending.lock().unwrap(), MAX_SAMPLES_PER_TICK);
+                    let mut pcm = take_mic(&mut self.pending.lock().unwrap(), max_samples_per_tick);
                     if pcm.is_empty() {
                         pcm.resize(SAMPLES_PER_TICK, 0);
                     }
@@ -602,6 +802,14 @@ impl Voice {
                         }
                         if !started {
                             started = true;
+                            if self.id == "openai" {
+                                let max_buf = 4 * crate::audio::MIC_RATE as usize;
+                                let mut pending = self.pending.lock().unwrap();
+                                if pending.len() > max_buf {
+                                    let drop_n = pending.len() - max_buf;
+                                    pending.drain(..drop_n);
+                                }
+                            }
                             let _ = ready.try_send(Ok(()));
                         }
                         continue;
@@ -625,14 +833,22 @@ impl Voice {
                     if ["session.closed"].contains(&kind) {
                         return Ok(());
                     }
+                    let cur_turn = self.dialog.bot_turn_snapshot().0;
+                    if cur_turn != 0 && cur_turn != gemini_turn_id {
+                        gemini_turn_id = cur_turn;
+                        gemini_turn_grounded = false;
+                        gemini_turn_interrupted = false;
+                    }
                     if kind == "input_audio_buffer.speech_started" {
                         diag.speech_started += 1;
                         self.dialog.heard_input(std::time::Instant::now());
                     }
                     if should_interrupt_on_event(kind, speaking, &event) {
+                        log::info!("{}: сервер оборвал ответ ({})", self.id, if kind.is_empty() { "interrupted" } else { kind });
                         self.dialog.mute();
                         self.interrupted.store(true, Ordering::SeqCst);
                         speaking = false;
+                        gemini_turn_interrupted = true;
                     }
                     if kind == "response.created" {
                         self.dialog.unmute();
@@ -660,20 +876,27 @@ impl Voice {
                         speaking = true;
                     }
                     if let Some(content) = event.get("serverContent") {
+                        if let Some(text) = content.pointer("/inputTranscription/text").and_then(Value::as_str) {
+                            self.dialog.on_user(text);
+                        }
+                        if let Some(text) = content.pointer("/outputTranscription/text").and_then(Value::as_str) {
+                            self.dialog.on_bot(text);
+                        }
+                        let (turn_id, bot_text) = self.dialog.bot_turn_snapshot();
+                        if turn_id != 0 && turn_id != gemini_turn_id {
+                            gemini_turn_id = turn_id;
+                            gemini_turn_grounded = false;
+                            gemini_turn_interrupted = false;
+                        }
                         if content.get("groundingMetadata").is_some() {
                             log::debug!("Gemini Live: получены результаты поиска");
+                            gemini_turn_grounded = true;
                             let turn_id = self.dialog.utterance().0;
                             if turn_id != music_turn_id {
                                 music_turn = crate::music::MusicTurnTracker::default();
                                 music_turn_id = turn_id;
                             }
                             music_turn.note_other();
-                        }
-                        if let Some(text) = content.pointer("/inputTranscription/text").and_then(Value::as_str) {
-                            self.dialog.on_user(text);
-                        }
-                        if let Some(text) = content.pointer("/outputTranscription/text").and_then(Value::as_str) {
-                            self.dialog.on_bot(text);
                         }
                         for part in content.pointer("/modelTurn/parts").and_then(Value::as_array).into_iter().flatten() {
                             if let Some(data) = part.pointer("/inlineData/data").and_then(Value::as_str) {
@@ -682,11 +905,52 @@ impl Voice {
                             }
                         }
                         if content["turnComplete"].as_bool() == Some(true) {
-                            self.dialog.provider_turn_complete();
+                            let has_wire_tool_calls = event
+                                .pointer("/toolCall/functionCalls")
+                                .and_then(Value::as_array)
+                                .is_some_and(|calls| !calls.is_empty());
+                            let nudge = self.id == "gemini"
+                                && tasks.is_empty()
+                                && !has_wire_tool_calls
+                                && !gemini_turn_interrupted
+                                && !gemini_turn_grounded
+                                && !self.dialog.close_after_reply_requested()
+                                && !self.dialog.close_requested()
+                                && self.dialog.user_turns() > 0
+                                && turn_id != 0
+                                && turn_id != gemini_nudged_turn
+                                && !self.dialog.tool_called_on_turn(turn_id)
+                                && is_empty_promise_reply(&bot_text);
+                            if nudge {
+                                gemini_nudged_turn = turn_id;
+                                log::info!(
+                                    "gemini: пустое обещание без вызова инструмента («{}») — дожимаю ответ",
+                                    bot_text.chars().take(80).collect::<String>()
+                                );
+                                self.dialog.touch();
+                                send(
+                                    &mut socket,
+                                    json!({
+                                        "clientContent": {
+                                            "turns": [{
+                                                "role": "user",
+                                                "parts": [{
+                                                    "text": "Ты пообещал сейчас проверить или выполнить запрос, но не вызвал ни одного инструмента и не дал ответ. Если нужные показатели уже есть в списке Home Assistant или контексте — сразу назови их без новых вступлений. Если нужен инструмент (home_assistant, play_music, pc_control и др.) — вызови его прямо сейчас молча, не повторяя «секунду»."
+                                                }]
+                                            }],
+                                            "turnComplete": true
+                                        }
+                                    }),
+                                )
+                                .await?;
+                            } else {
+                                self.dialog.provider_turn_complete();
+                            }
                         }
                     }
                     if kind == "session.delegation.created" {
                         self.dialog.working(1);
+                        self.dialog.note_tool_call();
                     }
                     if kind == "response.event" {
                         let inner = event["event"]["type"].as_str().unwrap_or("");
@@ -731,11 +995,20 @@ impl Voice {
                         let Some(tools) = tools.clone() else { continue };
                         let id = self.id.clone();
                         let declared = defs.iter().any(|d| d["name"] == call["name"]);
+                        if declared {
+                            self.dialog.note_tool_call();
+                        }
                         self.dialog.working(1);
+                        let music_loading = music_loading.clone();
                         let handle = tasks.spawn(async move {
                             let name = call["name"].as_str().unwrap_or("").to_owned();
                             let arguments = call["arguments"].as_str().map(str::to_string).unwrap_or_else(|| call["args"].to_string());
+                            log::info!("{id}: модель вызвала инструмент {name} {}", arguments.chars().take(160).collect::<String>());
                             let limit = if name == "play_music" { 35 } else { 15 };
+                            let music = declared && name == "play_music";
+                            if music {
+                                music_loading.fetch_add(1, Ordering::SeqCst);
+                            }
                             let result = if declared {
                                 match tokio::time::timeout(Duration::from_secs(limit), tools.call(&name, &arguments)).await {
                                     Ok(result) => result,
@@ -749,6 +1022,10 @@ impl Voice {
                             } else {
                                 "Этот инструмент не был объявлен".into()
                             };
+                            if music {
+                                music_loading.fetch_sub(1, Ordering::SeqCst);
+                            }
+                            log::info!("{id}: инструмент {name} → {}", result.chars().take(160).collect::<String>());
                             let payload = match id.as_str() {
                                 "gemini" => json!({"toolResponse":{"functionResponses":[{"id":call["id"],"name":name,"response":{"result":result}}]}}),
                                 _ => json!({"type":"conversation.item.create","item":{"type":"function_call_output","call_id":call["call_id"],"output":result}}),
@@ -769,8 +1046,8 @@ impl Voice {
         if self.cancelled.load(Ordering::SeqCst) {
             return Ok(());
         }
-        if data.len() > 128000 {
-            return Err("Слишком большой кусок PCM".into());
+        if data.len() > MAX_PCM_B64 {
+            return Err(format!("Слишком большой кусок PCM ({} КБ)", data.len() / 1024));
         }
         let bytes = B64.decode(data).map_err(|_| "Неверный голосовой PCM")?;
         if bytes.len() % 2 != 0 {
@@ -803,6 +1080,58 @@ impl Voice {
             }
         }
         Ok(())
+    }
+}
+
+/// Предел одного аудиособытия в base64. Grok после вызова инструмента присылает
+/// ответ одним куском на несколько секунд, а прежние 128 000 символов (~2 с при 24 кГц)
+/// обрывали фразу. Дальше кусок всё равно режется по 2400 байт, так что ~3 минуты звука
+/// здесь только защита от мусора, а не от памяти динамика.
+const MAX_PCM_B64: usize = 8 * 1024 * 1024;
+
+fn is_eleven_policy_error(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    lower.contains("prohibited uses policy")
+        || lower.contains("submit a request to appeal")
+        || lower.contains("content policy")
+        || (lower.contains("violate") && lower.contains("policy"))
+}
+
+async fn wait_eleven_setup(socket: &mut Link, key: &str) -> Result<Option<u64>, (Option<u16>, String)> {
+    loop {
+        let msg = tokio::time::timeout(Duration::from_secs(10), socket.events.recv())
+            .await
+            .map_err(|_| (None, "ElevenLabs не ответил на setup вовремя".to_string()))?;
+        let Some(msg) = msg else {
+            return Err((None, "ElevenLabs закрыл соединение до начала разговора".into()));
+        };
+        let mut msg = msg.map_err(|e| (None, e))?;
+        if let Some(close) = msg["close"].as_str() {
+            let code = msg["code"].as_u64().map(|c| c as u16);
+            let detail: String = close.replace(key, "***").chars().take(220).collect();
+            let text = if detail.is_empty() {
+                format!(
+                    "elevenlabs закрыл голосовое соединение до начала разговора (код {})",
+                    code.unwrap_or(1006)
+                )
+            } else {
+                format!("elevenlabs: {detail}")
+            };
+            return Err((code, text));
+        }
+        let event = msg["event"].take();
+        let kind = event["type"].as_str().unwrap_or("");
+        if ["session.created", "session.started", "session.updated"].contains(&kind) {
+            return Ok(negotiated_input_rate(&event));
+        }
+        if kind == "error" || event.get("error").is_some() {
+            let message = event
+                .pointer("/error/message")
+                .and_then(Value::as_str)
+                .unwrap_or("ElevenLabs отклонил голосовую сессию");
+            let text: String = message.replace(key, "***").chars().take(240).collect();
+            return Err((None, format!("elevenlabs: {text}")));
+        }
     }
 }
 
@@ -958,6 +1287,37 @@ fn should_interrupt_on_event(kind: &str, speaking: bool, event: &Value) -> bool 
         || event.pointer("/serverContent/interrupted").and_then(Value::as_bool) == Some(true)
 }
 
+fn is_empty_promise_reply(text: &str) -> bool {
+    let trimmed = text.trim();
+    if trimmed.is_empty()
+        || trimmed.chars().count() > 140
+        || trimmed.contains('?')
+        || trimmed.chars().any(|c| c.is_ascii_digit())
+    {
+        return false;
+    }
+    let norm = trimmed.to_lowercase().replace('ё', "е");
+    const DONE_OR_ANSWER: &[&str] = &[
+        "включил", "выключил", "сделал", "готово", "открыл", "закрыл", "поставил", "запустил",
+        "остановил", "нашел", "проверил", "посмотрел", "глянул", "не нашел", "не получ", "не могу",
+        "не удал", "ошибк", "недоступ", "нет данных", "нет инф", "онлайн", "офлайн", "оффлайн",
+        "в сети", "не в сети", "градус", "процент", "мегабит", "гигабайт", "слушаю", "на связи",
+        "тут", "че хотел", "чего хотел",
+    ];
+    if DONE_OR_ANSWER.iter().any(|m| norm.contains(m)) {
+        return false;
+    }
+    const PROMISE_VERBS: &[&str] = &[
+        "гляну", "проверю", "посмотрю", "поищу", "проверяю", "смотрю", "ищу", "узнаю", "уточню",
+        "чекну", "подберу", "найду", "врублю", "врубаю", "включу", "включаю", "поставлю", "запущу",
+    ];
+    if PROMISE_VERBS.iter().any(|v| norm.contains(v)) {
+        return true;
+    }
+    const SHORT_STALL: &[&str] = &["секунд", "минутк", "момент", "подожди", "погоди"];
+    trimmed.chars().count() <= 32 && SHORT_STALL.iter().any(|w| norm.contains(w))
+}
+
 fn eleven_session(profile: &Profile, language: &str, instructions: &str, tools: &[Value]) -> Value {
     let model = match profile.live_model.as_str() {
         "eleven_realtime_v1_max" => "eleven_realtime_v1_max",
@@ -1006,6 +1366,50 @@ mod tests {
             negotiated_input_rate(&json!({"type":"session.created","session":{"audio":{"input":{"format":{"type":"audio/pcm","rate":24000}}}}})),
             Some(24_000)
         );
+    }
+
+    #[test]
+    fn openai_pacing_stays_within_realtime_limit() {
+        let per_tick = 16_000 * 40 / 1000;
+        let openai = max_samples_per_tick("openai", per_tick);
+        assert!(openai > per_tick && openai * 10 <= per_tick * 12, "openai={openai}");
+        assert_eq!(max_samples_per_tick("gemini", per_tick), per_tick * 4);
+    }
+
+    #[test]
+    fn empty_promise_detection_catches_stalled_fillers_only() {
+        assert!(is_empty_promise_reply("Секунду, сейчас проверю показатели сети и твоего сервака."));
+        assert!(is_empty_promise_reply("Секунду, гляну показатели твоих железок."));
+        assert!(is_empty_promise_reply("Секунду, гляну показатели сети."));
+        assert!(is_empty_promise_reply("Секунду, сейчас гляну показатели твоих железок."));
+        assert!(is_empty_promise_reply("Секунду."));
+
+        assert!(!is_empty_promise_reply(""));
+        assert!(!is_empty_promise_reply("На роутере 0.16 мегабита, сервак 76 градусов."));
+        assert!(!is_empty_promise_reply("Включил."));
+        assert!(!is_empty_promise_reply("Готово."));
+        assert!(!is_empty_promise_reply("На связи. Чё хотел?"));
+        assert!(!is_empty_promise_reply("Проверил, всё чисто."));
+        assert!(!is_empty_promise_reply("Не нашёл."));
+        assert!(!is_empty_promise_reply("Какой именно сервер проверить?"));
+    }
+
+    #[test]
+    fn grok_tool_reply_chunk_fits_pcm_limit() {
+        // 10 с PCM16 24 кГц после get_weather, как в отчёте со Станции 2.
+        let ten_seconds_b64 = (24_000 * 2 * 10usize).div_ceil(3) * 4;
+        assert!(ten_seconds_b64 > 128_000);
+        assert!(ten_seconds_b64 <= MAX_PCM_B64);
+    }
+
+    #[test]
+    fn eleven_policy_error_detection_matches_only_policy_rejections() {
+        assert!(is_eleven_policy_error(
+            "elevenlabs: Agent prompt and/or first message seems to violate Prohibited Uses Policy. Agent owner can submit a request to appeal."
+        ));
+        assert!(is_eleven_policy_error("Request rejected due to content policy"));
+        assert!(!is_eleven_policy_error("Нет соединения с провайдером: ошибка TLS-соединения"));
+        assert!(!is_eleven_policy_error("elevenlabs ответил 401: invalid api key"));
     }
 }
 

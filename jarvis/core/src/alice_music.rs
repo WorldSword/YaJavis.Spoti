@@ -217,6 +217,9 @@ impl AliceMusic {
             "next" | "related" => "следующий трек",
             "prev" => "предыдущий трек",
             "stop" => "стоп",
+            "like" if args["liked"].as_bool() == Some(false) => "убери лайк",
+            "like" => "поставь лайк",
+            "dislike" => "поставь дизлайк",
             "seek" => {
                 let delta = args["delta"]
                     .as_f64()
@@ -314,6 +317,14 @@ pub async fn lookup(id: &str) -> Option<Track> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn like_goes_to_alice_as_voice_command() {
+        let music = AliceMusic::default();
+        assert_eq!(music.command("like", &serde_json::json!({"liked": true})).unwrap(), "поставь лайк");
+        assert_eq!(music.command("like", &serde_json::json!({"liked": false})).unwrap(), "убери лайк");
+        assert_eq!(music.command("dislike", &Value::Null).unwrap(), "поставь дизлайк");
+    }
 
     #[test]
     fn station_logs_preserve_pause_position_and_ignore_unrelated_streams() {

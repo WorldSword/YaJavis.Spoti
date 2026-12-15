@@ -16,7 +16,7 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-pub const DEFAULT_LIVE_MODEL: &str = "gemini-3.8-live";
+pub const DEFAULT_LIVE_MODEL: &str = "gemini-4-live";
 const SUSPECTED_COOLDOWN_S: i64 = 90;
 const SUSPECTED_ESCALATION_WINDOW_S: i64 = 15 * 60;
 const MODEL_UNAVAILABLE_COOLDOWN_S: i64 = 10 * 60;
@@ -155,6 +155,38 @@ pub fn selected_live_models(profile: &Profile) -> Vec<String> {
     out
 }
 
+/// Текстовая модель (generateContent) для живой модели: чат, Telegram и мост HA работают
+/// текстом, а живые модели умеют только голос.
+pub fn text_model_for(live: &str) -> &'static str {
+    if live.starts_with("gemini-3.8") {
+        "gemini-3.8-flash"
+    } else if live.starts_with("gemini-3.1") {
+        "gemini-3.1-flash-lite"
+    } else if live.starts_with("gemini-2.5") {
+        "gemini-2.5-flash"
+    } else {
+        crate::llm::GEMINI_TEXT_MODEL
+    }
+}
+
+/// Живая модель (bidi) или текстовая: у первых в имени live или native-audio.
+pub fn is_live_model(model: &str) -> bool {
+    model.contains("-live") || model.contains("native-audio")
+}
+
+/// Текстовые модели по галочкам профиля, по порядку и без повторов. Снятая галочка —
+/// модель не используется и в текстовом чате.
+pub fn text_models(profile: &Profile) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for live in selected_live_models(profile) {
+        let text = text_model_for(&live).to_string();
+        if !out.contains(&text) {
+            out.push(text);
+        }
+    }
+    out
+}
+
 /// Ключи Gemini из настроек (если `gemini_keys` пуст, используем одиночный `gemini_key`).
 pub fn effective_keys(keys: &[String], active_key: &str) -> Vec<String> {
     let mut out: Vec<String> = keys
@@ -172,14 +204,35 @@ pub fn effective_keys(keys: &[String], active_key: &str) -> Vec<String> {
 
 impl GeminiPool {
     pub fn load(path: PathBuf) -> Arc<Self> {
-        let data = fs::read(&path)
+        let mut data = fs::read(&path)
             .ok()
             .and_then(|b| serde_json::from_slice::<StoreData>(&b).ok())
             .unwrap_or_default();
-        Arc::new(Self {
+        let pool = Self {
             path,
-            data: Mutex::new(data),
-        })
+            data: Mutex::new(StoreData::default()),
+        };
+        if Self::purge_region_errors_in(&mut data) {
+            pool.save_locked(&data);
+        }
+        *pool.data.lock().unwrap() = data;
+        Arc::new(pool)
+    }
+
+    fn purge_region_errors_in(data: &mut StoreData) -> bool {
+        let mut changed = false;
+        data.keys.retain(|_, kq| {
+            if kq
+                .key_error
+                .as_ref()
+                .is_some_and(|e| e.kind == LimitKind::KeyInvalid && e.why.contains("регион"))
+            {
+                kq.key_error = None;
+                changed = true;
+            }
+            !kq.key_error.is_none() || !kq.models.is_empty()
+        });
+        changed
     }
 
     fn save_locked(&self, data: &StoreData) {
@@ -423,9 +476,13 @@ impl GeminiPool {
                 );
                 (false, cd, msg)
             }
-            // Сетевые/VPN/потоковые сбои не должны портить квоту ключа!
+            // Сетевые/VPN/региональные/потоковые сбои не должны портить квоту ключа!
             FailureKind::MissingConfig
+            | FailureKind::PolicyBlocked
+            | FailureKind::ChatGptVoiceLimit
             | FailureKind::VpnBlocked
+            | FailureKind::RegionBlocked
+            | FailureKind::RtcConnect
             | FailureKind::NetworkError
             | FailureKind::StreamDropped
             | FailureKind::AudioError => return None,
@@ -457,6 +514,14 @@ impl GeminiPool {
         let mut data = self.data.lock().unwrap();
         if !data.keys.is_empty() {
             data.keys.clear();
+            self.save_locked(&data);
+        }
+    }
+
+    /// Снять устаревшие или ошибочные блокировки ключей из-за геоблокировки региона (например, после включения VPN).
+    pub fn clear_region_errors(&self) {
+        let mut data = self.data.lock().unwrap();
+        if Self::purge_region_errors_in(&mut data) {
             self.save_locked(&data);
         }
     }
@@ -923,5 +988,100 @@ mod tests {
         assert_eq!(selected_live_models(&p), vec!["gemini-3.8-live"]);
         p.gemini_models = vec!["gemini-3.8-live".into(), "gemini-3.1-flash-live-preview".into()];
         assert_eq!(selected_live_models(&p), vec!["gemini-3.8-live", "gemini-3.1-flash-live-preview"]);
+    }
+
+    #[test]
+    fn region_blocked_does_not_ban_keys_in_pool() {
+        let dir = std::env::temp_dir().join(format!("jarvis-gpool-region-{}", crate::settings::rand_hex(6)));
+        let pool = GeminiPool::load(dir.join("gemini-quota.json"));
+        let tz = TimeZone::get("Europe/Moscow").unwrap();
+        let keys: Vec<String> = vec!["AQ.Ab8RegionKeyOne111111".into(), "AQ.Ab8RegionKeyTwo222222".into()];
+        let models: Vec<String> = vec!["gemini-3.8-live".into()];
+        let now = 1_795_440_000i64;
+
+        let region = classify("gemini", Stage::Connect, "gemini ответил 403: User location is not supported for the API use", None, false);
+        assert_eq!(region.kind, FailureKind::RegionBlocked);
+        assert!(pool.record_failure(&keys[0], 0, &models[0], &region, now, &tz).is_none());
+
+        let cands = pool.candidates(&keys, &keys[0], &models, now);
+        assert_eq!(cands.len(), 2);
+        assert_eq!(cands[0].key_index, 0);
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn clear_region_errors_removes_legacy_region_bans_only() {
+        let dir = std::env::temp_dir().join(format!("jarvis-gpool-legacy-{}", crate::settings::rand_hex(6)));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("gemini-quota.json");
+        let keys: Vec<String> = vec!["AQ.Ab8LegacyGeoKey111111".into(), "AIzaReallyBadKey222222".into()];
+        let now = 1_795_440_000i64;
+        let legacy = json!({
+            "keys": {
+                key_id(&keys[0]): {
+                    "key_error": {
+                        "kind": "key_invalid",
+                        "until": 0,
+                        "why": "доступ запрещён (регион или права ключа)",
+                        "hits": 1,
+                        "updated_at": now
+                    }
+                },
+                key_id(&keys[1]): {
+                    "key_error": {
+                        "kind": "key_invalid",
+                        "until": 0,
+                        "why": "ключ отклонён (неверный или отозван)",
+                        "hits": 1,
+                        "updated_at": now
+                    }
+                }
+            }
+        });
+        fs::write(&path, serde_json::to_vec_pretty(&legacy).unwrap()).unwrap();
+
+        let pool = GeminiPool::load(path.clone());
+        let cands = pool.candidates(&keys, &keys[0], &["gemini-3.8-live".into()], now);
+        assert_eq!(cands.len(), 1);
+        assert_eq!(cands[0].key_index, 0);
+
+        // Also test clear_region_errors directly on runtime pool state.
+        pool.data.lock().unwrap().keys.insert(
+            key_id(&keys[0]),
+            KeyQuota {
+                key_error: Some(Cooldown {
+                    kind: LimitKind::KeyInvalid,
+                    until: 0,
+                    why: "доступ запрещён (регион или права ключа)".into(),
+                    hits: 1,
+                    updated_at: now,
+                }),
+                models: BTreeMap::new(),
+            },
+        );
+        assert!(pool.candidates(&keys, &keys[0], &["gemini-3.8-live".into()], now).is_empty());
+        pool.clear_region_errors();
+        let recovered = pool.candidates(&keys, &keys[0], &["gemini-3.8-live".into()], now);
+        assert_eq!(recovered.len(), 1);
+        assert_eq!(recovered[0].key_index, 0);
+
+        let _ = fs::remove_dir_all(dir);
+    }
+}
+
+#[cfg(test)]
+mod text_model_tests {
+    use super::*;
+
+    #[test]
+    fn text_chat_uses_only_checked_models() {
+        let mut p = Profile::default();
+        p.gemini_models = vec!["gemini-3.1-flash-live-preview".into(), "gemini-2.5-flash-native-audio-preview-12-2025".into()];
+        assert_eq!(text_models(&p), ["gemini-3.1-flash-lite", "gemini-2.5-flash"]);
+        p.gemini_models = vec!["gemini-3.8-live".into(), "gemini-3.8-live-extended-thinking".into()];
+        assert_eq!(text_models(&p), ["gemini-3.8-flash"]);
+        assert!(is_live_model("gemini-3.8-live") && is_live_model("gemini-2.5-flash-native-audio-latest"));
+        assert!(!is_live_model("gemini-3.8-flash"));
     }
 }

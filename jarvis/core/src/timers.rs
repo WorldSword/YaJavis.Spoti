@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, OnceLock},
     time::{Duration, Instant},
 };
 
@@ -15,6 +15,45 @@ pub enum Kind {
     Timer,
     Alarm,
     Reminder,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DismissMode {
+    #[default]
+    Both,
+    Button,
+    Voice,
+}
+
+impl DismissMode {
+    pub fn allows_voice(self) -> bool {
+        matches!(self, Self::Both | Self::Voice)
+    }
+
+    pub fn allows_button(self) -> bool {
+        matches!(self, Self::Both | Self::Button)
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim() {
+            "both" => Some(Self::Both),
+            "button" => Some(Self::Button),
+            "voice" => Some(Self::Voice),
+            _ => None,
+        }
+    }
+}
+
+pub const DEFAULT_ALARM_FADE_IN_S: u16 = 30;
+pub const MAX_ALARM_FADE_IN_S: u16 = 300;
+pub const MIN_ALARM_VOLUME: u8 = 1;
+pub const MAX_ALARM_VOLUME: u8 = 10;
+pub const DEFAULT_ALARM_VOLUME: u8 = 10;
+pub const ALARM_VOICE_ONLY_REPLY: &str = "Этот будильник выключается только голосом.";
+
+fn default_alarm_volume() -> u8 {
+    DEFAULT_ALARM_VOLUME
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -28,6 +67,18 @@ pub struct Item {
     /// Дни недели 0=Пн..6=Вс (пусто = одноразовый).
     pub repeat_days: Vec<u8>,
     pub enabled: bool,
+    pub dismiss_mode: DismissMode,
+    pub fade_in_s: u16,
+    pub stream_url: String,
+    #[serde(default = "default_alarm_volume")]
+    pub volume: u8,
+}
+
+impl Item {
+    /// Целевая громкость будильника (1..=10).
+    pub fn effective_volume(&self) -> u8 {
+        self.volume.clamp(MIN_ALARM_VOLUME, MAX_ALARM_VOLUME)
+    }
 }
 
 impl Default for Item {
@@ -40,6 +91,10 @@ impl Default for Item {
             label: String::new(),
             repeat_days: vec![],
             enabled: true,
+            dismiss_mode: DismissMode::Both,
+            fade_in_s: 0,
+            stream_url: String::new(),
+            volume: DEFAULT_ALARM_VOLUME,
         }
     }
 }
@@ -59,22 +114,53 @@ struct State {
     ringing: Option<(Item, Instant)>,
 }
 
+pub type OnReminder = Box<dyn Fn(Item) + Send + Sync>;
+
 pub struct Timers {
     path: PathBuf,
     st: Mutex<State>,
+    on_reminder: OnceLock<OnReminder>,
 }
+
+/// Что Джарвис скажет, когда придёт время напоминания.
+pub fn reminder_speech(label: &str) -> String {
+    let label = label.trim().trim_end_matches(['.', '!']);
+    if label.is_empty() {
+        "Напоминаю: пора, вы просили напомнить.".into()
+    } else {
+        let mut chars = label.chars();
+        let first = chars.next().map(|c| c.to_lowercase().collect::<String>()).unwrap_or_default();
+        format!("Напоминаю: {first}{}.", chars.as_str())
+    }
+}
+
+pub const ALARM_BUTTON_ONLY_REPLY: &str = "Будильник выключается только кнопкой паузы на колонке.";
 
 impl Timers {
     pub fn open(path: impl AsRef<Path>) -> Arc<Self> {
         let path = path.as_ref().to_path_buf();
-        let items: Vec<Item> = std::fs::read(&path)
+        let mut items: Vec<Item> = std::fs::read(&path)
             .ok()
             .and_then(|b| serde_json::from_slice(&b).ok())
             .unwrap_or_default();
+        for item in &mut items {
+            item.volume = item.effective_volume();
+        }
         Arc::new(Self {
             path,
             st: Mutex::new(State { items, ringing: None }),
+            on_reminder: OnceLock::new(),
         })
+    }
+
+    /// Новое напоминание: ядро заранее озвучивает его текст, чтобы в срок сказать сразу.
+    pub fn set_on_reminder(&self, f: OnReminder) {
+        let _ = self.on_reminder.set(f);
+    }
+
+    /// Напоминание ещё ждёт своего времени (не удалено и не сработало).
+    pub fn is_pending(&self, id: &str) -> bool {
+        self.st.lock().unwrap().items.iter().any(|i| i.id == id)
     }
 
     fn save_items(&self, items: &[Item]) {
@@ -94,8 +180,28 @@ impl Timers {
         self.st.lock().unwrap().ringing.is_some()
     }
 
+    pub fn ringing_is_alarm(&self) -> bool {
+        self.st
+            .lock()
+            .unwrap()
+            .ringing
+            .as_ref()
+            .is_some_and(|(i, _)| i.kind == Kind::Alarm)
+    }
+
+    pub fn ringing_dismiss_mode(&self) -> Option<DismissMode> {
+        self.st.lock().unwrap().ringing.as_ref().map(|(i, _)| match i.kind {
+            Kind::Alarm => i.dismiss_mode,
+            Kind::Timer | Kind::Reminder => DismissMode::Both,
+        })
+    }
+
     pub fn ringing_item(&self) -> Option<Item> {
         self.st.lock().unwrap().ringing.as_ref().map(|(i, _)| i.clone())
+    }
+
+    pub fn get(&self, id: &str) -> Option<Item> {
+        self.st.lock().unwrap().items.iter().find(|i| i.id == id).cloned()
     }
 
     pub fn dismiss(&self) -> bool {
@@ -104,7 +210,8 @@ impl Timers {
     }
 
     pub fn add(&self, kind: Kind, fire_at: i64, duration_s: i64, label: String, repeat_days: Vec<u8>) -> Item {
-        let item = Item {
+        let fade_in_s = if kind == Kind::Alarm { DEFAULT_ALARM_FADE_IN_S } else { 0 };
+        self.insert_item(Item {
             id: rand_hex(4),
             kind,
             fire_at,
@@ -112,12 +219,109 @@ impl Timers {
             label,
             repeat_days,
             enabled: true,
-        };
+            dismiss_mode: DismissMode::Both,
+            fade_in_s,
+            stream_url: String::new(),
+            volume: DEFAULT_ALARM_VOLUME,
+        })
+    }
+
+    pub fn add_alarm(
+        &self,
+        fire_at: i64,
+        label: String,
+        repeat_days: Vec<u8>,
+        dismiss_mode: DismissMode,
+        fade_in_s: u16,
+        enabled: bool,
+    ) -> Item {
+        self.add_alarm_with_stream(
+            fire_at,
+            label,
+            repeat_days,
+            dismiss_mode,
+            fade_in_s,
+            enabled,
+            String::new(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_alarm_with_stream(
+        &self,
+        fire_at: i64,
+        label: String,
+        repeat_days: Vec<u8>,
+        dismiss_mode: DismissMode,
+        fade_in_s: u16,
+        enabled: bool,
+        stream_url: String,
+    ) -> Item {
+        self.add_alarm_with_options(
+            fire_at,
+            label,
+            repeat_days,
+            dismiss_mode,
+            fade_in_s,
+            enabled,
+            stream_url,
+            DEFAULT_ALARM_VOLUME,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_alarm_with_options(
+        &self,
+        fire_at: i64,
+        label: String,
+        repeat_days: Vec<u8>,
+        dismiss_mode: DismissMode,
+        fade_in_s: u16,
+        enabled: bool,
+        stream_url: String,
+        volume: u8,
+    ) -> Item {
+        self.insert_item(Item {
+            id: rand_hex(4),
+            kind: Kind::Alarm,
+            fire_at,
+            duration_s: 0,
+            label,
+            repeat_days,
+            enabled,
+            dismiss_mode,
+            fade_in_s: fade_in_s.min(MAX_ALARM_FADE_IN_S),
+            stream_url,
+            volume: volume.clamp(MIN_ALARM_VOLUME, MAX_ALARM_VOLUME),
+        })
+    }
+
+    fn insert_item(&self, item: Item) -> Item {
+        {
+            let mut st = self.st.lock().unwrap();
+            st.items.push(item.clone());
+            st.items.sort_by_key(|i| i.fire_at);
+            self.save_items(&st.items);
+        }
+        if item.kind == Kind::Reminder
+            && let Some(f) = self.on_reminder.get()
+        {
+            f(item.clone());
+        }
+        item
+    }
+
+    pub fn update(&self, id: &str, f: impl FnOnce(&mut Item) -> Result<(), String>) -> Result<Item, String> {
         let mut st = self.st.lock().unwrap();
-        st.items.push(item.clone());
+        let Some(idx) = st.items.iter().position(|i| i.id == id) else {
+            return Err("Элемент не найден.".into());
+        };
+        let mut draft = st.items[idx].clone();
+        f(&mut draft)?;
+        st.items[idx] = draft.clone();
         st.items.sort_by_key(|i| i.fire_at);
         self.save_items(&st.items);
-        item
+        Ok(draft)
     }
 
     pub fn remove(&self, id: &str) -> bool {
@@ -201,10 +405,17 @@ impl Timers {
     }
 
     pub fn handle_voice(&self, text: &str, now: &jiff::Zoned) -> Option<String> {
+        self.handle_voice_with(text, now, DismissMode::Both)
+    }
+
+    pub fn handle_voice_with(&self, text: &str, now: &jiff::Zoned, default_alarm_dismiss: DismissMode) -> Option<String> {
         let cmd = parse_voice_command(text, now)?;
         let now_u = now.timestamp().as_second();
         match cmd {
             TimerCmd::Dismiss => {
+                if self.ringing_dismiss_mode().is_some_and(|m| !m.allows_voice()) {
+                    return Some(ALARM_BUTTON_ONLY_REPLY.into());
+                }
                 if self.dismiss() {
                     Some("Выключил сигнал.".into())
                 } else {
@@ -220,7 +431,14 @@ impl Timers {
             }
             TimerCmd::SetAlarm { hour, minute, repeat_days, label } => {
                 let fire_at = next_clock_fire(now, hour, minute, &repeat_days)?;
-                self.add(Kind::Alarm, fire_at, 0, label, repeat_days.clone());
+                self.add_alarm(
+                    fire_at,
+                    label,
+                    repeat_days.clone(),
+                    default_alarm_dismiss,
+                    DEFAULT_ALARM_FADE_IN_S,
+                    true,
+                );
                 let rep = if repeat_days.len() == 5 && repeat_days == [0, 1, 2, 3, 4] {
                     " по будням"
                 } else if !repeat_days.is_empty() {
@@ -281,6 +499,9 @@ impl Timers {
                 if let Some((ref item, _)) = st.ringing
                     && kind.is_none_or(|k| item.kind == k)
                 {
+                    if item.kind == Kind::Alarm && !item.dismiss_mode.allows_voice() {
+                        return Some(ALARM_BUTTON_ONLY_REPLY.into());
+                    }
                     st.ringing = None;
                     return Some("Сигнал выключен.".into());
                 }
@@ -309,12 +530,20 @@ impl Timers {
         }
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn handle_tool(&self, args: &Value, now: &jiff::Zoned) -> String {
+        self.handle_tool_with(args, now, DismissMode::Both)
+    }
+
+    pub fn handle_tool_with(&self, args: &Value, now: &jiff::Zoned, default_alarm_dismiss: DismissMode) -> String {
         let act = args["action"].as_str().unwrap_or("");
         let label = args["label"].as_str().unwrap_or("").trim().to_string();
         let now_u = now.timestamp().as_second();
         match act {
             "dismiss" => {
+                if self.ringing_dismiss_mode().is_some_and(|m| !m.allows_voice()) {
+                    return ALARM_BUTTON_ONLY_REPLY.into();
+                }
                 if self.dismiss() { "Сигнал выключен.".into() } else { "Сейчас ничего не звенит.".into() }
             }
             "list" => {
@@ -362,20 +591,52 @@ impl Timers {
                 timer_set_reply(secs, &label)
             }
             "set_alarm" => {
-                let Some(t) = args["time"].as_str().and_then(parse_hhmm) else {
-                    return "Укажи время будильника ЧЧ:ММ.".into();
-                };
                 let days: Vec<u8> = args["repeat_days"]
                     .as_array()
                     .into_iter()
                     .flatten()
                     .filter_map(|v| v.as_u64().and_then(|d| u8::try_from(d).ok()).filter(|d| *d < 7))
                     .collect();
-                let Some(fire_at) = next_clock_fire(now, t.0, t.1, &days) else {
-                    return "Не удалось вычислить время будильника.".into();
+                let rel_secs = args["seconds"].as_i64().unwrap_or(0)
+                    + args["minutes"].as_i64().unwrap_or(0) * 60
+                    + args["in_minutes"].as_i64().unwrap_or(0) * 60
+                    + args["hours"].as_i64().unwrap_or(0) * 3600;
+                let (fire_at, hour, minute) = if let Some(t) = args["time"].as_str().and_then(parse_hhmm) {
+                    let Some(ts) = next_clock_fire(now, t.0, t.1, &days) else {
+                        return "Не удалось вычислить время будильника.".into();
+                    };
+                    (ts, t.0, t.1)
+                } else if (1..=86400).contains(&rel_secs) {
+                    let target = (now.timestamp() + jiff::Span::new().seconds(rel_secs))
+                        .to_zoned(now.time_zone().clone());
+                    let (h, m) = (target.hour() as u8, target.minute() as u8);
+                    let fire = if days.is_empty() {
+                        now_u + rel_secs
+                    } else {
+                        let Some(ts) = next_clock_fire(now, h, m, &days) else {
+                            return "Не удалось вычислить время будильника.".into();
+                        };
+                        ts
+                    };
+                    (fire, h, m)
+                } else {
+                    return "Укажи время будильника ЧЧ:ММ или через сколько разбудить (hours/minutes).".into();
                 };
-                self.add(Kind::Alarm, fire_at, 0, label, days);
-                format!("Будильник поставлен на {:02}:{:02}.", t.0, t.1)
+                let volume = args["volume"]
+                    .as_i64()
+                    .map(|v| v.clamp(i64::from(MIN_ALARM_VOLUME), i64::from(MAX_ALARM_VOLUME)) as u8)
+                    .unwrap_or(DEFAULT_ALARM_VOLUME);
+                self.add_alarm_with_options(
+                    fire_at,
+                    label,
+                    days,
+                    default_alarm_dismiss,
+                    DEFAULT_ALARM_FADE_IN_S,
+                    true,
+                    String::new(),
+                    volume,
+                );
+                format!("Будильник поставлен на {hour:02}:{minute:02}.")
             }
             "set_reminder" => {
                 let fire_at = if let Some(mins) = args["in_minutes"].as_i64().filter(|m| *m > 0) {
@@ -414,14 +675,21 @@ pub fn chime() -> Vec<i16> {
     out
 }
 
-fn parse_hhmm(s: &str) -> Option<(u8, u8)> {
+pub(crate) fn parse_hhmm(s: &str) -> Option<(u8, u8)> {
     let (a, b) = s.trim().split_once(':')?;
     let h = a.trim().parse::<u8>().ok()?;
     let m = b.trim().parse::<u8>().ok()?;
     (h < 24 && m < 60).then_some((h, m))
 }
 
-fn next_clock_fire(now: &jiff::Zoned, hour: u8, minute: u8, repeat_days: &[u8]) -> Option<i64> {
+pub(crate) fn item_clock_hm(fire_at: i64, tz: &jiff::tz::TimeZone) -> Option<(u8, u8)> {
+    let z = jiff::Timestamp::from_second(fire_at)
+        .ok()?
+        .to_zoned(tz.clone());
+    Some((z.hour() as u8, z.minute() as u8))
+}
+
+pub(crate) fn next_clock_fire(now: &jiff::Zoned, hour: u8, minute: u8, repeat_days: &[u8]) -> Option<i64> {
     let base_date = now.date();
     for day_off in 0..=7 {
         let d = base_date.checked_add(jiff::Span::new().days(day_off)).ok()?;
@@ -439,11 +707,9 @@ fn next_clock_fire(now: &jiff::Zoned, hour: u8, minute: u8, repeat_days: &[u8]) 
     None
 }
 
-fn next_repeat_fire(now: &jiff::Zoned, prev_fire: i64, repeat_days: &[u8]) -> Option<i64> {
-    let z = jiff::Timestamp::from_second(prev_fire)
-        .ok()?
-        .to_zoned(now.time_zone().clone());
-    next_clock_fire(now, z.hour() as u8, z.minute() as u8, repeat_days)
+pub(crate) fn next_repeat_fire(now: &jiff::Zoned, prev_fire: i64, repeat_days: &[u8]) -> Option<i64> {
+    let (h, m) = item_clock_hm(prev_fire, now.time_zone())?;
+    next_clock_fire(now, h, m, repeat_days)
 }
 
 pub fn format_duration_ru(secs: i64) -> String {
@@ -670,12 +936,20 @@ fn parse_clock_slice(words: &[&str]) -> Option<(u8, u8, usize)> {
     ((0..24).contains(&h) && (0..60).contains(&m)).then_some((h as u8, m as u8, used))
 }
 
+/// Возвращает `true`, если во фразе просят именно разбудить / поставить будильник, а не таймер.
+pub fn wants_alarm_not_timer(text: &str) -> bool {
+    let n = norm(text);
+    let asks_wake = n.contains("разбуд") || n.contains("будильник");
+    let asks_timer = n.contains("таймер") || n.contains("засек");
+    asks_wake && !asks_timer
+}
+
 pub fn parse_voice_command(text: &str, now: &jiff::Zoned) -> Option<TimerCmd> {
     let raw = norm(text);
     let mut words: Vec<&str> = raw.split_whitespace().collect();
     while words
         .first()
-        .is_some_and(|w| matches!(*w, "эй" | "слушай" | "так" | "ну" | "джарвис" | "jarvis" | "пожалуйста"))
+        .is_some_and(|w| matches!(*w, "эй" | "слушай" | "так" | "ну" | "джарвис" | "jarvis" | "алиса" | "пожалуйста"))
     {
         words.remove(0);
     }
@@ -695,7 +969,7 @@ pub fn parse_voice_command(text: &str, now: &jiff::Zoned) -> Option<TimerCmd> {
     }
 
     // Отмена / удаление
-    if ["отмени", "удали", "убери", "сбрось", "останови", "выключи"]
+    if ["отмени", "удали", "убери", "сбрось", "останови", "выключи", "отключи"]
         .iter()
         .any(|v| words[0] == *v)
         && ["таймер", "будильник", "напомин"].iter().any(|k| clean.contains(k))
@@ -739,7 +1013,7 @@ pub fn parse_voice_command(text: &str, now: &jiff::Zoned) -> Option<TimerCmd> {
     }
 
     // Будильник: "разбуди ...", "поставь будильник на ..."
-    if clean.contains("будильник") || clean.starts_with("разбуди") {
+    if clean.contains("будильник") || words.iter().any(|w| matches!(*w, "разбуди" | "разбудить")) {
         let repeat_days = if clean.contains("по будням") || clean.contains("в будни") {
             vec![0, 1, 2, 3, 4]
         } else if clean.contains("по выходным") || clean.contains("в выходные") {
@@ -866,6 +1140,185 @@ mod tests {
         );
         assert_eq!(format_duration_spoken_ru(3660), "1 час 1 минута");
         assert_eq!(format_duration_spoken_ru(7500), "2 часа 5 минут");
+        let _ = std::fs::remove_file(&p);
+    }
+
+    #[test]
+    fn alarm_button_only_blocks_voice_and_tool_dismiss_for_alarm_only() {
+        let p = std::env::temp_dir().join(format!("jarvis-timers-btn-{}.json", rand_hex(6)));
+        let t = Timers::open(&p);
+        let now = test_now();
+        let now_u = now.timestamp().as_second();
+
+        t.add_alarm(now_u - 1, "Подъём".into(), vec![], DismissMode::Button, DEFAULT_ALARM_FADE_IN_S, true);
+        assert!(t.check_due(now_u, &now).is_some());
+        assert!(t.ringing_is_alarm());
+        assert_eq!(t.ringing_dismiss_mode(), Some(DismissMode::Button));
+
+        assert_eq!(
+            t.handle_voice_with("выключи сигнал", &now, DismissMode::Button).as_deref(),
+            Some(ALARM_BUTTON_ONLY_REPLY)
+        );
+        assert!(t.is_ringing());
+        assert_eq!(
+            t.handle_voice_with("выключи будильник", &now, DismissMode::Button).as_deref(),
+            Some(ALARM_BUTTON_ONLY_REPLY)
+        );
+        assert!(t.is_ringing());
+        assert_eq!(
+            t.handle_tool_with(&json!({"action": "dismiss"}), &now, DismissMode::Button),
+            ALARM_BUTTON_ONLY_REPLY
+        );
+        assert!(t.is_ringing());
+        assert!(t.dismiss());
+        assert!(!t.is_ringing());
+
+        // Режим «Только голос»: голос выключает, а кнопка запрещена политикой
+        t.add_alarm(now_u - 1, "Голосовой".into(), vec![], DismissMode::Voice, 15, true);
+        assert!(t.check_due(now_u, &now).is_some());
+        assert_eq!(t.ringing_dismiss_mode(), Some(DismissMode::Voice));
+        assert!(DismissMode::Voice.allows_voice());
+        assert!(!DismissMode::Voice.allows_button());
+        assert_eq!(
+            t.handle_voice_with("отключи будильник", &now, DismissMode::Both).as_deref(),
+            Some("Сигнал выключен.")
+        );
+        assert!(!t.is_ringing());
+
+        // Обновление будильника сохраняется на диск
+        let added = t.add_alarm(now_u + 3600, "Утро".into(), vec![0, 1], DismissMode::Both, 30, true);
+        let updated = t
+            .update(&added.id, |it| {
+                it.enabled = false;
+                it.dismiss_mode = DismissMode::Voice;
+                it.fade_in_s = 60;
+                Ok(())
+            })
+            .unwrap();
+        assert!(!updated.enabled);
+        assert_eq!(updated.dismiss_mode, DismissMode::Voice);
+        assert_eq!(updated.fade_in_s, 60);
+        let reloaded = Timers::open(&p);
+        assert_eq!(reloaded.get(&added.id).unwrap().dismiss_mode, DismissMode::Voice);
+
+        // Обычный таймер продолжает выключаться голосом даже при режиме Button по умолчанию
+        t.add(Kind::Timer, now_u - 1, 5, "".into(), vec![]);
+        assert!(t.check_due(now_u, &now).is_some());
+        assert!(!t.ringing_is_alarm());
+        assert_eq!(
+            t.handle_voice_with("отключи сигнал", &now, DismissMode::Button).as_deref(),
+            Some("Выключил сигнал.")
+        );
+        assert!(!t.is_ringing());
+        let _ = std::fs::remove_file(&p);
+    }
+
+    #[test]
+    fn alarm_stream_url_persists_and_legacy_json_loads_empty() {
+        let now = jiff::Timestamp::from_second(1_770_000_000)
+            .unwrap()
+            .to_zoned(jiff::tz::TimeZone::UTC);
+        let now_u = now.timestamp().as_second();
+        let p = std::env::temp_dir().join(format!("jarvis-timers-stream-{}.json", rand_hex(6)));
+        std::fs::write(
+            &p,
+            r#"[{"id":"legacy1","kind":"alarm","fire_at":1770003600,"duration_s":0,"label":"Старый","repeat_days":[],"enabled":true,"dismiss_mode":"both","fade_in_s":30}]"#,
+        )
+        .unwrap();
+
+        let t = Timers::open(&p);
+        let legacy = t.get("legacy1").unwrap();
+        assert_eq!(legacy.stream_url, "");
+
+        let added = t.add_alarm_with_stream(
+            now_u + 7200,
+            "Бодрое утро".into(),
+            vec![0, 1],
+            DismissMode::Button,
+            45,
+            true,
+            "https://www.youtube.com/watch?v=dQw4w9WgXcQ".into(),
+        );
+        assert_eq!(added.stream_url, "https://www.youtube.com/watch?v=dQw4w9WgXcQ");
+
+        let reloaded = Timers::open(&p);
+        assert_eq!(
+            reloaded.get(&added.id).unwrap().stream_url,
+            "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
+        );
+        assert_eq!(reloaded.get("legacy1").unwrap().stream_url, "");
+        assert_eq!(reloaded.get("legacy1").unwrap().volume, DEFAULT_ALARM_VOLUME);
+        let _ = std::fs::remove_file(&p);
+    }
+
+    #[test]
+    fn alarm_volume_defaults_clamps_and_persists() {
+        let p = std::env::temp_dir().join(format!("jarvis-timers-vol-{}.json", rand_hex(6)));
+        std::fs::write(
+            &p,
+            r#"[
+              {"id":"leg","kind":"alarm","fire_at":1770003600,"duration_s":0,"label":"Старый","repeat_days":[],"enabled":true,"dismiss_mode":"both","fade_in_s":30},
+              {"id":"low","kind":"alarm","fire_at":1770007200,"duration_s":0,"label":"Тихий","repeat_days":[],"enabled":true,"dismiss_mode":"both","fade_in_s":30,"volume":0},
+              {"id":"high","kind":"alarm","fire_at":1770010800,"duration_s":0,"label":"Громкий","repeat_days":[],"enabled":true,"dismiss_mode":"both","fade_in_s":30,"volume":99}
+            ]"#,
+        )
+        .unwrap();
+        let t = Timers::open(&p);
+        assert_eq!(t.get("leg").unwrap().volume, DEFAULT_ALARM_VOLUME);
+        assert_eq!(t.get("leg").unwrap().effective_volume(), 10);
+        assert_eq!(t.get("low").unwrap().volume, 1);
+        assert_eq!(t.get("low").unwrap().effective_volume(), 1);
+        assert_eq!(t.get("high").unwrap().volume, 10);
+        assert_eq!(t.get("high").unwrap().effective_volume(), 10);
+
+        let now = test_now();
+        t.handle_tool_with(&json!({"action": "set_alarm", "time": "07:15", "volume": 7}), &now, DismissMode::Both);
+        t.handle_tool_with(&json!({"action": "set_alarm", "time": "08:00"}), &now, DismissMode::Both);
+        let items = t.list();
+        assert!(items.iter().any(|it| it.kind == Kind::Alarm && it.volume == 7));
+        assert!(items.iter().any(|it| it.kind == Kind::Alarm && it.id.len() == 8 && it.volume == 10));
+        let _ = std::fs::remove_file(&p);
+    }
+
+    #[test]
+    fn relative_wakeup_sets_alarm_instead_of_timer() {
+        let now_1300: jiff::Zoned = "2026-12-10T13:00:00+03:00[Europe/Moscow]".parse().unwrap();
+        let now_u = now_1300.timestamp().as_second();
+
+        assert_eq!(
+            parse_voice_command("Jarvis, разбуди меня через 10 часов.", &now_1300),
+            Some(TimerCmd::SetAlarm {
+                hour: 23,
+                minute: 0,
+                repeat_days: vec![],
+                label: String::new(),
+            })
+        );
+        assert_eq!(
+            parse_voice_command("можешь разбудить меня через 2 часа 30 минут", &now_1300),
+            Some(TimerCmd::SetAlarm {
+                hour: 15,
+                minute: 30,
+                repeat_days: vec![],
+                label: String::new(),
+            })
+        );
+
+        assert!(wants_alarm_not_timer("Jarvis, разбуди меня через 10 часов."));
+        assert!(!wants_alarm_not_timer("поставь таймер на 10 часов"));
+
+        let p = std::env::temp_dir().join(format!("jarvis-timers-relalarm-{}.json", rand_hex(6)));
+        let t = Timers::open(&p);
+        let reply = t.handle_tool_with(
+            &json!({"action": "set_alarm", "hours": 10}),
+            &now_1300,
+            DismissMode::Both,
+        );
+        assert_eq!(reply, "Будильник поставлен на 23:00.");
+        let items = t.list();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].kind, Kind::Alarm);
+        assert_eq!(items[0].fire_at, now_u + 36_000);
         let _ = std::fs::remove_file(&p);
     }
 }

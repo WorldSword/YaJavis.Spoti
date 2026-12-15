@@ -22,6 +22,8 @@ pub enum Mode {
     Thinking,
     Speaking,
     Alarm,
+    Error,
+    Bluetooth,
 }
 
 impl Mode {
@@ -32,6 +34,8 @@ impl Mode {
             Mode::Thinking => "thinking",
             Mode::Speaking => "speaking",
             Mode::Alarm => "alarm",
+            Mode::Error => "error",
+            Mode::Bluetooth => "bluetooth",
         }
     }
 }
@@ -56,6 +60,8 @@ struct Palette {
     thinking: Rgbw,
     speaking: Rgbw,
     alarm: Rgbw,
+    error: Rgbw,
+    bluetooth: Rgbw,
 }
 
 impl Palette {
@@ -65,6 +71,8 @@ impl Palette {
             Mode::Thinking => self.thinking,
             Mode::Speaking => self.speaking,
             Mode::Alarm => self.alarm,
+            Mode::Error => self.error,
+            Mode::Bluetooth => self.bluetooth,
             Mode::Off => [0.0; 4],
         }
     }
@@ -75,6 +83,8 @@ impl Palette {
             Mode::Thinking => self.thinking = c,
             Mode::Speaking => self.speaking = c,
             Mode::Alarm => self.alarm = c,
+            Mode::Error => self.error = c,
+            Mode::Bluetooth => self.bluetooth = c,
             Mode::Off => {}
         }
     }
@@ -89,15 +99,60 @@ fn color_idx(name: &str) -> usize {
     }
 }
 
+const VOLUME_FRAME_INTERVAL: Duration = Duration::from_millis(20);
+const VOLUME_TRANSITION: Duration = Duration::from_millis(220);
+const VOLUME_FADE_START: Duration = Duration::from_millis(1200);
+const VOLUME_END: Duration = Duration::from_millis(1500);
+
+#[derive(Clone, Copy)]
+struct VolumeFlash {
+    from: f64,
+    to: f64,
+    from_opacity: f64,
+    started: Instant,
+}
+
+impl VolumeFlash {
+    fn new(level: i64, previous: Option<Self>, now: Instant) -> Self {
+        let to = level.clamp(0, 10) as f64;
+        let (from, from_opacity) = previous.and_then(|flash| flash.sample(now)).unwrap_or((to, 0.0));
+        Self { from, to, from_opacity, started: now }
+    }
+
+    fn sample(self, now: Instant) -> Option<(f64, f64)> {
+        let elapsed = now.saturating_duration_since(self.started);
+        if elapsed >= VOLUME_END {
+            return None;
+        }
+        let ease = |t: f64| {
+            let t = t.clamp(0.0, 1.0);
+            t * t * (3.0 - 2.0 * t)
+        };
+        let blend = ease(elapsed.as_secs_f64() / VOLUME_TRANSITION.as_secs_f64());
+        let fade = ease(
+            elapsed.saturating_sub(VOLUME_FADE_START).as_secs_f64()
+                / (VOLUME_END - VOLUME_FADE_START).as_secs_f64(),
+        );
+        let level = self.from + (self.to - self.from) * blend;
+        let opacity = (self.from_opacity + (1.0 - self.from_opacity) * blend) * (1.0 - fade);
+        Some((level, opacity))
+    }
+}
+
 struct St {
     palette: Palette,
     matrix: ColorMatrix,
+    style: String,
+    preview_style: Option<String>,
+    bright_k: f64,
+    catalog: crate::led_pattern::LedCatalog,
     off: bool,
     stopped: bool,
     chans: Vec<Chan>,
     clock: Vec<Chan>, // сегменты LED-часов (Мини 3 / Миди / Мини 2): у них своя анимация
     clock_one_based: bool,
     saved: HashMap<PathBuf, i64>,
+    idle_overlay: Option<Vec<i64>>,
     mode: Mode,
     until: Option<Instant>,
     groups: usize,
@@ -111,7 +166,7 @@ struct St {
     phase: Mode,
     doa: Option<(f64, Instant)>,
     muted: bool,
-    vol_flash: Option<(i64, Instant)>,
+    vol_flash: Option<VolumeFlash>,
     clock_fn: Option<ClockSource>,
 }
 
@@ -288,6 +343,8 @@ fn default_palette() -> Palette {
         thinking: [0.0, 0.43, 0.6, 0.2],
         speaking: [0.2, 0.1, 0.55, 0.3],
         alarm: [1.0, 0.25, 0.0, 0.2],
+        error: [0.95, 0.12, 0.12, 0.05],
+        bluetooth: [0.15, 0.39, 0.92, 0.05],
     }
 }
 
@@ -323,6 +380,8 @@ fn palette_of(s: &LedSettings, m: &ColorMatrix) -> Palette {
         thinking: color_rgbw_with_matrix(&s.thinking, s.brightness, m),
         speaking: color_rgbw_with_matrix(&s.speaking, s.brightness, m),
         alarm: color_rgbw_with_matrix("#ff4000", s.brightness.max(60), m),
+        error: color_rgbw_with_matrix("#ef4444", s.brightness.max(65), m),
+        bluetooth: color_rgbw_with_matrix("#2563eb", s.brightness.max(65), m),
     }
 }
 
@@ -337,6 +396,47 @@ fn write(p: &Path, v: i64) {
         let len = cur.position() as usize;
         let _ = std::fs::write(p, &buf[..len]);
     }
+}
+
+/// Без Алисы никто не гасит кольцо после загрузки: на Лайт 2 оно остаётся фиолетовым (issue #94).
+/// Кольцо там — крошечный фреймбуфер («YNDX LED ring», 3x1), запись нулей его гасит.
+#[cfg_attr(not(unix), allow(dead_code))]
+pub fn clear_boot_ring() {
+    let n = clear_led_framebuffers(Path::new("/sys/class/graphics"), Path::new("/dev"));
+    if n > 0 {
+        log::info!("подсветка: погасил кольцо после загрузки ({n})");
+    }
+}
+
+fn clear_led_framebuffers(sys: &Path, dev: &Path) -> usize {
+    let Ok(dir) = std::fs::read_dir(sys) else { return 0 };
+    let mut done = 0;
+    for e in dir.flatten() {
+        let fb = e.file_name();
+        let base = e.path();
+        let name = std::fs::read_to_string(base.join("name")).unwrap_or_default();
+        if !name.to_lowercase().contains("led") {
+            continue;
+        }
+        let rows = std::fs::read_to_string(base.join("virtual_size"))
+            .ok()
+            .and_then(|s| s.trim().split(',').nth(1).and_then(|h| h.trim().parse::<usize>().ok()))
+            .unwrap_or(0);
+        let stride = read_int(&base.join("stride")).max(0) as usize;
+        let bytes = stride * rows;
+        // только светодиодные буферы на пару пикселей, экран не трогаем
+        if bytes == 0 || bytes > 4096 {
+            continue;
+        }
+        let ok = std::fs::OpenOptions::new()
+            .write(true)
+            .open(dev.join(&fb))
+            .and_then(|mut f| f.write_all(&vec![0u8; bytes]));
+        if ok.is_ok() {
+            done += 1;
+        }
+    }
+    done
 }
 
 fn current_trigger(raw: &str) -> &str {
@@ -406,6 +506,10 @@ impl St {
                 }
             }
             Mode::Alarm => 0.25 + 0.75 * (2.0 * PI * t * 2.5).sin().abs(),
+            Mode::Error => {
+                if (t * 3.0).fract() < 0.45 { 1.0 } else { 0.1 }
+            }
+            Mode::Bluetooth => 0.25 + 0.75 * (0.5 - 0.5 * (2.0 * PI * t * 0.9).cos()),
             Mode::Off => 0.0,
         }
     }
@@ -430,26 +534,86 @@ impl St {
                     ((v - 0.3) / 0.35).clamp(0.0, 1.0)
                 }
             }
-            Mode::Alarm => 0.2 + 0.8 * (2.0 * PI * t * 2.5).sin().abs(),
+            Mode::Alarm | Mode::Error => 0.2 + 0.8 * (2.0 * PI * t * 2.5).sin().abs(),
+            Mode::Bluetooth => 0.25 + 0.75 * (0.5 - 0.5 * (2.0 * PI * t * 0.9).cos()),
             Mode::Off => 0.0,
         }
     }
 
+    fn effective_style(&self) -> &str {
+        let raw = self.preview_style.as_deref().unwrap_or(self.style.as_str());
+        if matches!(raw, "system" | "native") && self.catalog.has_any() {
+            raw
+        } else {
+            "builtin"
+        }
+    }
+
+    fn doa_multiplier(doa: Option<(f64, Instant)>, groups: usize, group: usize) -> f64 {
+        if let Some((deg, at)) = doa
+            && at.elapsed() < Duration::from_secs(4)
+            && groups > 1
+        {
+            let target = (deg.rem_euclid(360.0) / 360.0) * groups as f64;
+            let d = (group as f64 - target).abs();
+            let wrap = d.min(groups as f64 - d) / (groups as f64 * 0.5);
+            0.35 + 0.65 * (1.0 - wrap).powi(2)
+        } else {
+            1.0
+        }
+    }
+
+    fn begin_idle_overlay(&mut self) {
+        if self.mode == Mode::Off && self.idle_overlay.is_none() {
+            self.idle_overlay = Some(self.chans.iter().map(|c| read_int(&c.path)).collect());
+            self.take_triggers();
+        }
+    }
+
+    fn finish_idle_overlay(&mut self) {
+        if let Some(saved) = self.idle_overlay.take() {
+            for (c, value) in self.chans.iter_mut().zip(saved) {
+                write(&c.path, if c.trig.is_empty() { value.max(0) } else { 0 });
+                c.last = -1;
+            }
+            self.restore_triggers();
+        }
+    }
+
     fn frame(&mut self) {
-        if let Some((lvl, at)) = self.vol_flash {
-            if at.elapsed() < Duration::from_millis(1500) {
-                let n = self.groups.max(1);
-                let lit = ((lvl.clamp(0, 10) as f64 / 10.0) * n as f64).round() as usize;
+        if self.vol_flash.is_some() || self.muted { self.begin_idle_overlay(); }
+        if let Some(flash) = self.vol_flash {
+            if let Some((level, opacity)) = flash.sample(Instant::now()) {
+                let groups = self.groups.max(1);
+                let pattern = (self.effective_style() != "builtin")
+                    .then(|| self.catalog.volume.as_ref())
+                    .flatten()
+                    .map(|pattern| pattern.sample_volume_level(level, groups));
+                let progress = ((level - 1.0) / 9.0).clamp(0.0, 1.0);
+                let red = (progress * 2.0).min(1.0);
+                let green = ((1.0 - progress) * 2.0).min(1.0);
+                let (r, g, b) = self.matrix.apply(red, green, 0.0);
+                let fill = level * groups as f64 / 10.0;
+                let brightness = opacity * self.bright_k.clamp(0.15, 0.85);
                 for c in &mut self.chans {
-                    let on = c.group < lit;
-                    let v = if on && matches!(c.color.as_str(), "white" | "blue") {
-                        gamma_brightness(0.65, c.max)
+                    let intensity = if level <= 0.0 {
+                        0.0
+                    } else if let Some(frames) = &pattern {
+                        let [a, b, d] = frames[c.group % frames.len()];
+                        a.max(b).max(d)
                     } else {
-                        0
+                        (fill - c.group as f64).clamp(0.0, 1.0)
                     };
-                    if v != c.last {
-                        write(&c.path, v);
-                        c.last = v;
+                    let chan = match c.color_idx {
+                        0 => r,
+                        1 => g,
+                        2 => b,
+                        _ => 1.0,
+                    };
+                    let value = gamma_brightness(chan * intensity * brightness, c.max);
+                    if value != c.last {
+                        write(&c.path, value);
+                        c.last = value;
                     }
                 }
                 return;
@@ -469,6 +633,7 @@ impl St {
                     }
                 }
             }
+            if !self.muted { self.finish_idle_overlay(); }
             if !self.clock.is_empty()
                 && let Some(cb) = &self.clock_fn
                 && let Some((hh, mm)) = cb()
@@ -508,6 +673,57 @@ impl St {
                     c.last = v;
                 }
             }
+        }
+        let style = self.effective_style().to_string();
+        if style != "builtin"
+            && let Some(pat) = self.catalog.get(mode).cloned()
+        {
+            let elapsed_ms = (t * 1000.0).max(0.0) as u64;
+            let sampled = pat.sample(elapsed_ms, groups.max(1));
+            match sampled {
+                None => {
+                    self.until = Some(Instant::now());
+                    for c in self.chans.iter_mut() {
+                        if c.last != 0 {
+                            write(&c.path, 0);
+                            c.last = 0;
+                        }
+                    }
+                }
+                Some(rgb_groups) => {
+                    let max_luma = pat.max_luma.max(0.05);
+                    let bright_k = self.bright_k.clamp(0.0, 1.0);
+                    for c in self.chans.iter_mut() {
+                        let rgb = rgb_groups[c.group % rgb_groups.len()];
+                        let doa_k = if mode == Mode::Listening {
+                            Self::doa_multiplier(doa, groups, c.group)
+                        } else {
+                            1.0
+                        };
+                        let intensity = if style == "native" {
+                            let (mr, mg, mb) = self.matrix.apply(rgb[0], rgb[1], rgb[2]);
+                            let chan = match c.color_idx {
+                                0 => mr,
+                                1 => mg,
+                                2 => mb,
+                                _ => mr.min(mg).min(mb),
+                            };
+                            chan * bright_k * doa_k
+                        } else {
+                            let luma = (0.299 * rgb[0] + 0.587 * rgb[1] + 0.114 * rgb[2])
+                                .max(rgb[0].max(rgb[1]).max(rgb[2]));
+                            let wave = (luma / max_luma).clamp(0.0, 1.0);
+                            pal[c.color_idx] * wave * doa_k
+                        };
+                        let v = gamma_brightness(intensity, c.max);
+                        if v != c.last {
+                            write(&c.path, v);
+                            c.last = v;
+                        }
+                    }
+                }
+            }
+            return;
         }
         for c in self.chans.iter_mut() {
             let s = Self::shape_at(mode, groups, lvl_elapsed, level, doa, c.group, t);
@@ -565,17 +781,23 @@ impl Leds {
         }
         let clock_one_based = !clock.iter().any(|c| c.color == "g0") && clock.iter().any(|c| c.color == "g4");
         let matrix = load_color_matrix();
+        let catalog = crate::led_pattern::LedCatalog::discover_default();
         let now = Instant::now();
         let inner = Arc::new(Inner {
             st: Mutex::new(St {
                 palette: default_palette(),
                 matrix,
+                style: "builtin".into(),
+                preview_style: None,
+                bright_k: 0.45,
+                catalog,
                 off: false,
                 stopped: false,
                 chans,
                 clock,
                 clock_one_based,
                 saved: HashMap::new(),
+                idle_overlay: None,
                 mode: Mode::Off,
                 until: None,
                 groups: groups.len(),
@@ -609,7 +831,7 @@ impl Leds {
                         if st.mode == Mode::Off {
                             if st.vol_flash.is_some() {
                                 st.frame();
-                                let (guard, _) = inner.wake.wait_timeout(st, Duration::from_millis(100)).unwrap();
+                                let (guard, _) = inner.wake.wait_timeout(st, VOLUME_FRAME_INTERVAL).unwrap();
                                 st = guard;
                                 continue;
                             }
@@ -623,13 +845,18 @@ impl Leds {
                             continue;
                         }
                         st.frame();
-                        if st.until.is_some_and(|u| Instant::now() > u) {
+                        if st.until.is_some_and(|u| Instant::now() >= u) {
                             drop(st);
                             inner.set_inner(Mode::Off, false);
                             st = inner.st.lock().unwrap();
                             continue;
                         }
-                        let (guard, _) = inner.wake.wait_timeout(st, Duration::from_millis(40)).unwrap();
+                        let interval = if st.vol_flash.is_some() {
+                            VOLUME_FRAME_INTERVAL
+                        } else {
+                            Duration::from_millis(40)
+                        };
+                        let (guard, _) = inner.wake.wait_timeout(st, interval).unwrap();
                         st = guard;
                     }
                 })
@@ -675,7 +902,7 @@ impl Leds {
 
     pub fn flash_volume(&self, lvl: i64) {
         let mut st = self.inner.st.lock().unwrap();
-        st.vol_flash = Some((lvl.clamp(0, 10), Instant::now()));
+        st.vol_flash = Some(VolumeFlash::new(lvl, st.vol_flash, Instant::now()));
         st.frame();
         self.inner.wake.notify_one();
     }
@@ -691,6 +918,8 @@ impl Leds {
             let mut st = self.inner.st.lock().unwrap();
             let m = st.matrix;
             st.palette = palette_of(s, &m);
+            st.style = s.effective_style().to_string();
+            st.bright_k = s.brightness.clamp(0, 100) as f64 / 100.0;
             st.off = !s.enabled;
         }
         if !s.enabled {
@@ -698,12 +927,39 @@ impl Leds {
         }
     }
 
+    pub fn system_patterns(&self) -> serde_json::Value {
+        let st = self.inner.st.lock().unwrap();
+        serde_json::json!({
+            "available": st.catalog.has_any(),
+            "names": st.catalog.available_names,
+            "clock_binscled": st.catalog.has_clock_binscled,
+        })
+    }
+
+    pub fn has_system_patterns(&self) -> bool {
+        self.inner.st.lock().unwrap().catalog.has_any()
+    }
+
     /// Показать цвет на dur (примерка цвета в настройках). Работает и при выключенной подсветке.
     pub fn show(self: &Arc<Self>, mode: Mode, hex: &str, bright: i64, dur: Duration) {
+        self.show_with_style(mode, hex, bright, None, dur);
+    }
+
+    pub fn show_with_style(
+        self: &Arc<Self>,
+        mode: Mode,
+        hex: &str,
+        bright: i64,
+        style: Option<&str>,
+        dur: Duration,
+    ) {
         let same = {
             let mut st = self.inner.st.lock().unwrap();
             let c = color_rgbw_with_matrix(hex, bright, &st.matrix);
             st.palette.set(mode, c);
+            st.bright_k = bright.clamp(0, 100) as f64 / 100.0;
+            st.preview_style = style.map(|v| v.to_string());
+            st.since = Instant::now();
             let same = st.mode == mode;
             if same {
                 st.frame();
@@ -720,6 +976,22 @@ impl Leds {
                 self.inner.wake.notify_one();
             }
         }
+    }
+
+    pub fn flash_error(self: &Arc<Self>) {
+        let s = (self.inner.source)();
+        if !s.enabled {
+            return;
+        }
+        self.show(Mode::Error, "#ef4444", s.brightness.max(65), Duration::from_secs(2));
+    }
+
+    pub fn flash_bluetooth(self: &Arc<Self>) {
+        let s = (self.inner.source)();
+        if !s.enabled {
+            return;
+        }
+        self.show(Mode::Bluetooth, "#2563eb", s.brightness.max(65), Duration::from_secs(4));
     }
 
     /// Что делает Джарвис (даже если подсветки нет) — для панели.
@@ -740,7 +1012,7 @@ impl Leds {
                     false
                 }
                 Mode::Off => !st.off && st.available(),
-                Mode::Thinking | Mode::Speaking | Mode::Alarm => false,
+                Mode::Thinking | Mode::Speaking | Mode::Alarm | Mode::Error | Mode::Bluetooth => false,
             }
         };
         if activate {
@@ -754,17 +1026,21 @@ impl Inner {
         let mut st = self.st.lock().unwrap();
         if !force {
             st.phase = mode;
+            st.preview_style = None;
         }
         if st.mode == Mode::Off && mode != Mode::Off && !force {
             let s = (self.source)();
             let m = st.matrix;
             st.palette = palette_of(&s, &m);
+            st.style = s.effective_style().to_string();
+            st.bright_k = s.brightness.clamp(0, 100) as f64 / 100.0;
             st.off = !s.enabled;
         }
         if mode == st.mode || !st.available() || (st.off && mode != Mode::Off && !force) {
             return;
         }
         if st.mode == Mode::Off {
+            st.finish_idle_overlay();
             let paths: Vec<PathBuf> = st.chans.iter().chain(st.clock.iter()).map(|c| c.path.clone()).collect();
             for p in paths {
                 let v = read_int(&p);
@@ -802,20 +1078,42 @@ impl Inner {
         } else {
             st.frame();
         }
+        if mode == Mode::Off {
+            st.preview_style = None;
+        }
         st.until = match mode {
             Mode::Listening => Some(Instant::now() + Duration::from_secs(20)),
+            Mode::Error | Mode::Bluetooth => Some(Instant::now() + Duration::from_secs(30)),
             Mode::Thinking | Mode::Speaking | Mode::Alarm => Some(Instant::now() + Duration::from_secs(600)),
             Mode::Off => None,
         };
-        if mode != Mode::Off {
-            self.wake.notify_one();
-        }
+        self.wake.notify_one();
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn volume_retargets_from_current_frame_and_fades() {
+        let now = Instant::now();
+        let initial = VolumeFlash::new(1, None, now);
+        assert_eq!(initial.sample(now), Some((1.0, 0.0)));
+        let settled = now + VOLUME_TRANSITION;
+        let upward = VolumeFlash::new(10, Some(initial), settled);
+        let middle = settled + VOLUME_TRANSITION / 2;
+        assert_eq!(upward.sample(middle), Some((5.5, 1.0)));
+
+        let downward = VolumeFlash::new(1, Some(upward), middle);
+        assert_eq!(downward.sample(middle), upward.sample(middle));
+        assert_eq!(downward.sample(middle + VOLUME_TRANSITION), Some((1.0, 1.0)));
+        let fading = middle + (VOLUME_FADE_START + VOLUME_END) / 2;
+        assert_eq!(downward.sample(fading), Some((1.0, 0.5)));
+        let again = VolumeFlash::new(10, Some(downward), fading);
+        assert_eq!(again.sample(fading), downward.sample(fading));
+        assert_eq!(downward.sample(middle + VOLUME_END), None);
+    }
 
     #[test]
     fn colors() {
@@ -889,6 +1187,28 @@ mod tests {
     }
 
     #[test]
+    fn boot_ring_framebuffer_is_cleared_but_screen_is_not() {
+        let dir = std::env::temp_dir().join(format!("jarvis-fb-test-{}", crate::settings::rand_hex(6)));
+        let (sys, dev) = (dir.join("sys"), dir.join("dev"));
+        for (fb, name, size, stride) in [("fb0", "YNDX LED ring", "3,1", "9"), ("fb1", "osd", "800,480", "3200")] {
+            std::fs::create_dir_all(sys.join(fb)).unwrap();
+            std::fs::write(sys.join(fb).join("name"), format!("{name}
+")).unwrap();
+            std::fs::write(sys.join(fb).join("virtual_size"), format!("{size}
+")).unwrap();
+            std::fs::write(sys.join(fb).join("stride"), format!("{stride}
+")).unwrap();
+        }
+        std::fs::create_dir_all(&dev).unwrap();
+        std::fs::write(dev.join("fb0"), [0x80, 0, 0xff, 0x80, 0, 0xff, 0x80, 0, 0xff]).unwrap();
+        std::fs::write(dev.join("fb1"), [7u8; 16]).unwrap();
+        assert_eq!(super::clear_led_framebuffers(&sys, &dev), 1);
+        assert_eq!(std::fs::read(dev.join("fb0")).unwrap(), vec![0u8; 9]);
+        assert_eq!(std::fs::read(dev.join("fb1")).unwrap(), vec![7u8; 16]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn triggered_channels_clear_to_zero_before_restoring_trigger() {
         let dir = std::env::temp_dir().join(format!("jarvis-led-test-{}", crate::settings::rand_hex(6)));
         let trig_led = dir.join("bergamot_red_logo0");
@@ -905,6 +1225,10 @@ mod tests {
             st: Mutex::new(St {
                 palette: default_palette(),
                 matrix: ColorMatrix::default(),
+                style: "builtin".into(),
+                preview_style: None,
+                bright_k: 0.45,
+                catalog: Default::default(),
                 off: false,
                 stopped: false,
                 chans: vec![
@@ -930,6 +1254,7 @@ mod tests {
                 clock: vec![],
                 clock_one_based: false,
                 saved: HashMap::new(),
+                idle_overlay: None,
                 mode: Mode::Off,
                 until: None,
                 groups: 2,
@@ -950,6 +1275,19 @@ mod tests {
             source: Box::new(crate::settings::default_led),
         };
 
+        {
+            let mut state = inner.st.lock().unwrap();
+            state.vol_flash = Some(VolumeFlash::new(7, None, Instant::now() - VOLUME_TRANSITION));
+            state.frame();
+            assert_ne!(read_int(&plain_led.join("brightness")), 12);
+            state.vol_flash = Some(VolumeFlash::new(7, None, Instant::now() - VOLUME_END));
+            state.frame();
+            assert_eq!(read_int(&plain_led.join("brightness")), 12);
+            assert!(state.idle_overlay.is_none());
+            assert_eq!(std::fs::read_to_string(trig_led.join("trigger")).unwrap(), "ledfb-logo");
+            // sysfs shows the selected trigger in brackets, unlike this test file.
+            std::fs::write(trig_led.join("trigger"), "none [ledfb-logo]").unwrap();
+        }
         inner.set_inner(Mode::Listening, false);
         assert_eq!(std::fs::read_to_string(trig_led.join("trigger")).unwrap(), "none");
         inner.set_inner(Mode::Off, false);
@@ -973,6 +1311,10 @@ mod tests {
                 st: Mutex::new(St {
                     palette: default_palette(),
                     matrix: ColorMatrix::default(),
+                    style: "builtin".into(),
+                    preview_style: None,
+                    bright_k: 0.45,
+                    catalog: Default::default(),
                     off: false,
                     stopped: false,
                     chans: vec![Chan {
@@ -987,6 +1329,7 @@ mod tests {
                     clock: vec![],
                     clock_one_based: false,
                     saved: HashMap::new(),
+                idle_overlay: None,
                     mode: Mode::Off,
                     until: None,
                     groups: 1,
@@ -1020,5 +1363,110 @@ mod tests {
         leds.keep_alive();
         assert_eq!(leds.phase(), Mode::Off);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn system_native_and_volume_led_patterns_drive_channels_with_builtin_fallback() {
+        let root = std::env::temp_dir().join(format!("jarvis-led-pat-{}", crate::settings::rand_hex(6)));
+        let sys_dir = root.join("patterns");
+        let led0_dir = root.join("ring0_red");
+        let led1_dir = root.join("ring1_red");
+        let led0_blue = root.join("ring0_blue");
+        let led1_blue = root.join("ring1_blue");
+        for d in [&sys_dir, &led0_dir, &led1_dir, &led0_blue, &led1_blue] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        std::fs::write(sys_dir.join("alice_thinking.led"), "loop\nff0000 0000ff 500\n").unwrap();
+        std::fs::write(
+            sys_dir.join("volume.led"),
+            "000000 000000 100\nffffff 000000 100\nffffff ffffff 100\n",
+        )
+        .unwrap();
+
+        let catalog = crate::led_pattern::LedCatalog::discover_from_dirs(&[sys_dir.as_path()], &root.join("noclock"));
+        assert!(catalog.has_any());
+
+        let make_chan = |path: PathBuf, color: &str, color_idx: usize, group: usize| Chan {
+            path,
+            color: color.into(),
+            color_idx,
+            max: 255,
+            group,
+            last: -1,
+            trig: String::new(),
+        };
+        let now = Instant::now();
+        let st_base = |style: &str, catalog: crate::led_pattern::LedCatalog| St {
+            palette: palette_of(&crate::settings::LedSettings {
+                enabled: true,
+                brightness: 100,
+                listening: "#ffffff".into(),
+                thinking: "#ff0000".into(),
+                speaking: "#00ff00".into(),
+                style: style.into(),
+            }, &ColorMatrix::default()),
+            matrix: ColorMatrix::default(),
+            style: style.into(),
+            preview_style: None,
+            bright_k: 1.0,
+            catalog,
+            off: false,
+            stopped: false,
+            chans: vec![
+                make_chan(led0_dir.join("brightness"), "red", 0, 0),
+                make_chan(led0_blue.join("brightness"), "blue", 2, 0),
+                make_chan(led1_dir.join("brightness"), "red", 0, 1),
+                make_chan(led1_blue.join("brightness"), "blue", 2, 1),
+            ],
+            clock: vec![],
+            clock_one_based: false,
+            saved: HashMap::new(),
+                idle_overlay: None,
+            mode: Mode::Thinking,
+            until: None,
+            groups: 2,
+            since: now,
+            level: 0.0,
+            target: 0.0,
+            hear: 0.0,
+            hear_t: 0.0,
+            frames: 0,
+            lvl_at: now,
+            phase: Mode::Thinking,
+            doa: None,
+            muted: false,
+            vol_flash: None,
+            clock_fn: None,
+        };
+
+        // Native mode preserves firmware colors (group 0 -> red, group 1 -> blue).
+        let mut st_nat = st_base("native", catalog.clone());
+        st_nat.frame();
+        assert_eq!(read_int(&led0_dir.join("brightness")), 255);
+        assert_eq!(read_int(&led0_blue.join("brightness")), 0);
+        assert_eq!(read_int(&led1_dir.join("brightness")), 0);
+        assert_eq!(read_int(&led1_blue.join("brightness")), 255);
+
+        // System mode tints the firmware wave using the user palette (#ff0000 for thinking).
+        let mut st_sys = st_base("system", catalog.clone());
+        st_sys.frame();
+        assert_eq!(read_int(&led0_dir.join("brightness")), 255);
+        assert_eq!(read_int(&led1_blue.join("brightness")), 0);
+        assert!(read_int(&led1_dir.join("brightness")) > 200);
+
+        // volume.led drives step 5 (middle frame: group 0 lit, group 1 off).
+        st_sys.vol_flash = Some(VolumeFlash::new(5, None, Instant::now() - VOLUME_TRANSITION));
+        st_sys.frame();
+        assert!(read_int(&led0_dir.join("brightness")) > 100);
+        assert_eq!(read_int(&led1_dir.join("brightness")), 0);
+
+        // Missing patterns fall back cleanly to builtin math.
+        let mut st_empty = st_base("system", crate::led_pattern::LedCatalog::default());
+        assert_eq!(st_empty.effective_style(), "builtin");
+        st_empty.mode = Mode::Error;
+        st_empty.frame();
+        assert!(read_int(&led0_dir.join("brightness")) > 0);
+
+        let _ = std::fs::remove_dir_all(root);
     }
 }

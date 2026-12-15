@@ -16,6 +16,25 @@
   },
   "type": "function"
  },
+ "set_speaker_volume": {
+  "description": "Выставить громкость этой колонки от 0 до 10. Вызывай при явной просьбе пользователя, например «громкость 5» или «поставь звук на половину». Подтверждай изменение после результата инструмента.",
+  "name": "set_speaker_volume",
+  "parameters": {
+   "properties": { "level": { "type": "integer", "minimum": 0, "maximum": 10 } },
+   "required": ["level"],
+   "type": "object"
+  },
+  "type": "function"
+ },
+ "end_conversation": {
+  "description": "Немедленно остановить текущий разговор и перестать слушать. Вызывай ТОЛЬКО когда пользователь в своей последней фразе явно попросил тебя замолчать, остановиться, уйти или завершить разговор (в любой разговорной, краткой или вежливой форме). НИКОГДА не вызывай по собственной инициативе, из-за обиды, спора, недовольства или чтобы закончить тему: сервер проверяет реальную расшифровку речи пользователя и отклонит любой самовольный вызов. После успешного вызова ничего не говори.",
+  "name": "end_conversation",
+  "parameters": {
+   "properties": {},
+   "type": "object"
+  },
+  "type": "function"
+ },
  "edit_memory": {
   "description": "Изменить долгую память о хозяине. Вызывай, когда хозяин просит что-то забыть («забудь, что…», «не запоминай это», «сотри разговор про…»), исправить («меня зовут не Сергей, а Павел») или запомнить («запомни, что…»). Исправление — это forget старого и remember нового в одном вызове.",
   "name": "edit_memory",
@@ -42,7 +61,7 @@
   "type": "function"
  },
  "home_assistant": {
-  "description": "Устройства сервера Home Assistant (только они; Xiaomi Home и Smart Life — своими инструментами): состояние, включение, выключение, пылесос и уборка выбранной комнаты. Комнату передавай по имени; без настроенного соответствия уборку не запускай.",
+  "description": "Полное управление умным домом Home Assistant: свет (яркость, цвет, эффекты), климат и кондиционер (режимы, температура, вентилятор, обдув), шторы, замки, кнопки, селекты, числа, пылесос (включая уборку одной или нескольких комнат), календарь и списки дел, любой скрипт и сервис, поиск устройств, полные атрибуты, история/статистика и Jinja2-шаблоны. Сценарии создаются прямо в Home Assistant: create_scene запоминает состояние устройств, create_script сохраняет последовательность действий, create_automation срабатывает сама по времени, солнцу или датчику; trigger запускает автоматизацию сейчас. Чтобы выключить пылесос, используй stop для vacuum, при неоднозначности уточни устройство. При вопросе о датчиках/принтере/сети, которых нет в списке контекста, сначала вызови search или render_template.",
   "name": "home_assistant",
   "parameters": {
    "properties": {
@@ -51,21 +70,193 @@
       "status",
       "turn_on",
       "turn_off",
+      "toggle",
+      "set_temperature",
+      "set_climate",
+      "open_cover",
+      "close_cover",
+      "stop_cover",
+      "set_cover_position",
+      "lock",
+      "unlock",
+      "press",
+      "select_option",
+      "set_value",
       "start",
       "pause",
       "stop",
       "return_to_base",
-      "clean_room"
+      "locate",
+      "clean_room",
+      "create_scene",
+      "create_script",
+      "create_automation",
+      "trigger",
+      "media_control",
+      "call_service",
+      "search",
+      "get_state",
+      "history",
+      "render_template",
+      "batch"
      ],
      "type": "string"
     },
-    "entity_id": {
-     "description": "реальный entity_id из списка устройств; для clean_room можно не указывать, если соответствие единственное",
+    "actions": {
+     "description": "массив действий для batch (до 10 штук)",
+     "items": {
+      "type": "object"
+     },
+     "type": "array"
+    },
+    "area": {
+     "description": "название комнаты (area) в Home Assistant",
      "type": "string"
     },
-    "room": {
-     "description": "название комнаты для уборки",
+    "brightness_pct": {
+     "description": "яркость света 0–100",
+     "type": "integer"
+    },
+    "color": {
+     "description": "цвет света #RRGGBB",
      "type": "string"
+    },
+    "color_temp_kelvin": {
+     "description": "температура белого света в кельвинах",
+     "type": "integer"
+    },
+    "command": {
+     "description": "команда для media_control: play, pause, stop, next, previous, volume_set, mute, unmute",
+     "type": "string"
+    },
+    "data": {
+     "description": "дополнительные поля для call_service или переменные variables для скрипта",
+     "type": "object"
+    },
+    "domain": {
+     "description": "фильтр домена для search (sensor, switch, script…) или домен для действия по комнате area",
+     "type": "string"
+    },
+    "duration": {
+     "description": "длительность таймера в формате ЧЧ:ММ:СС",
+     "type": "string"
+    },
+    "entity_id": {
+     "description": "реальный entity_id из списка или результата search",
+     "type": "string"
+    },
+    "fan_mode": {
+     "description": "режим вентилятора кондиционера для set_climate",
+     "type": "string"
+    },
+    "hours": {
+     "description": "глубина истории в часах для history (1–168, по умолчанию 24)",
+     "type": "number"
+    },
+    "hvac_mode": {
+     "description": "режим климата для set_climate: off, cool, heat, dry, fan_only, auto",
+     "type": "string"
+    },
+    "option": {
+     "description": "значение опции для select_option",
+     "type": "string"
+    },
+    "percentage": {
+     "description": "скорость вентилятора 0–100%",
+     "type": "integer"
+    },
+    "position": {
+     "description": "позиция штор 0–100%",
+     "type": "integer"
+    },
+    "preset_mode": {
+     "description": "пресет климата или вентилятора",
+     "type": "string"
+    },
+    "query": {
+     "description": "поисковый запрос для action=\"search\"",
+     "type": "string"
+    },
+    "return_response": {
+     "description": "true — вернуть ответ сервиса для call_service",
+     "type": "boolean"
+    },
+    "rgb_color": {
+     "description": "RGB [r, g, b] для света",
+     "items": {
+      "type": "integer"
+     },
+     "type": "array"
+    },
+    "room": {
+     "description": "название комнаты для clean_room",
+     "type": "string"
+    },
+    "rooms": {
+     "description": "список названий комнат для уборки нескольких комнат в clean_room",
+     "items": {
+      "type": "string"
+     },
+     "type": "array"
+    },
+    "service": {
+     "description": "имя сервиса в формате domain.service для call_service",
+     "type": "string"
+    },
+    "name": {
+     "description": "Название нового скрипта или автоматизации для create_script / create_automation",
+     "type": "string"
+    },
+    "steps": {
+     "description": "Действия для create_script / create_automation по порядку: {service: \"light.turn_on\", entity_id: \"light.x\" или список, data: {...}} либо пауза {delay: \"00:05:00\"}",
+     "type": "array",
+     "items": {"type": "object"}
+    },
+    "triggers": {
+     "description": "Когда запускать автоматизацию: {time: \"07:30\"}, {sun: \"sunset\" | \"sunrise\", offset: \"-00:30\"}, {entity_id, to, from, for: \"00:02:00\"} или фразы-активаторы {phrases: [\"включи пылесос\", \"начни уборку\"]} (до 10 вариантов, Джарвис запустит сценарий сразу, как услышит фразу)",
+     "type": "array",
+     "items": {"type": "object"}
+    },
+    "conditions": {
+     "description": "Дополнительные условия автоматизации: {weekdays: [\"mon\",\"tue\",\"wed\",\"thu\",\"fri\"]}, {after: \"22:00\", before: \"06:00\"} или {entity_id, state}",
+     "type": "array",
+     "items": {"type": "object"}
+    },
+    "scene_name": {
+     "description": "Имя новой постоянной сцены HA для create_scene. Сохранение не запускает сцену.",
+     "type": "string"
+    },
+    "scene_entities": {
+     "description": "Целевые состояния устройств новой сцены. Найди реальные entity_id через search.",
+     "type": "array",
+     "items": {
+      "type": "object",
+      "properties": {
+       "entity_id": {"type": "string"},
+       "state": {"type": "string"},
+       "attributes": {"type": "object", "description": "Дополнительные атрибуты, например brightness или rgb_color"}
+      },
+      "required": ["entity_id", "state"]
+     }
+    },
+    "swing_mode": {
+     "description": "режим качания жалюзи кондиционера для set_climate",
+     "type": "string"
+    },
+    "temperature": {
+     "description": "целевая температура для кондиционера/обогревателя",
+     "type": "number"
+    },
+    "template": {
+     "description": "Jinja2-шаблон Home Assistant для render_template",
+     "type": "string"
+    },
+    "value": {
+     "description": "новое числовое или текстовое значение для set_value"
+    },
+    "volume_level": {
+     "description": "громкость 0.0–1.0 для media_control (command=\"volume_set\")",
+     "type": "number"
     }
    },
    "required": [
@@ -202,7 +393,7 @@
   "type": "function"
  },
  "schedule": {
-  "description": "Локальные таймеры, будильники и напоминания на колонке (работают автономно в Джарвисе, без Алисы). Передай action и нужные поля.",
+  "description": "Локальные таймеры, будильники и напоминания на колонке (работают автономно в Джарвисе, без Алисы). ВАЖНО: на любую просьбу «разбуди ...» или «поставь будильник ...» (включая относительное время вроде «разбуди меня через 10 часов» или «разбуди через полчаса») ВСЕГДА вызывай action=\"set_alarm\" (передай time=\"ЧЧ:ММ\" от текущего времени ИЛИ hours/minutes), НИКОГДА не используй set_timer вместо будильника. action=\"set_timer\" — только когда явно просят таймер или засечь время. Также action=\"set_default_alarm_music\" ставит текущую играющую песню стандартной мелодией будильника по умолчанию. Передай action и нужные поля.",
   "name": "schedule",
   "parameters": {
    "properties": {
@@ -211,6 +402,7 @@
       "set_timer",
       "set_alarm",
       "set_reminder",
+      "set_default_alarm_music",
       "list",
       "cancel",
       "dismiss"
@@ -218,7 +410,7 @@
      "type": "string"
     },
     "hours": {
-     "description": "часы таймера (для set_timer)",
+     "description": "часы (для set_timer, или через сколько часов разбудить для set_alarm)",
      "type": "integer"
     },
     "id": {
@@ -226,7 +418,7 @@
      "type": "string"
     },
     "in_minutes": {
-     "description": "через сколько минут напомнить (для set_reminder)",
+     "description": "через сколько минут (для set_reminder или set_alarm)",
      "type": "integer"
     },
     "kind": {
@@ -243,7 +435,7 @@
      "type": "string"
     },
     "minutes": {
-     "description": "минуты таймера (для set_timer)",
+     "description": "минуты (для set_timer, или через сколько минут разбудить для set_alarm)",
      "type": "integer"
     },
     "repeat_days": {
@@ -254,12 +446,16 @@
      "type": "array"
     },
     "seconds": {
-     "description": "секунды таймера (для set_timer)",
+     "description": "секунды (для set_timer, или относительный сдвиг в секундах для set_alarm)",
      "type": "integer"
     },
     "time": {
-     "description": "время ЧЧ:ММ для set_alarm или set_reminder",
+     "description": "время ЧЧ:ММ для set_alarm (альтернатива hours/minutes) или set_reminder",
      "type": "string"
+    },
+    "volume": {
+     "description": "целевая громкость будильника от 1 до 10 (по умолчанию 10, для set_alarm)",
+     "type": "integer"
     }
    },
    "required": [

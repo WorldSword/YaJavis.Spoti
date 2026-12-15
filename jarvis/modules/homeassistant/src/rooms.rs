@@ -107,14 +107,20 @@ impl Client {
         Ok(discover(&entities, &devices))
     }
     pub(crate) async fn stop_base(&self, vacuum: &str, entities: &[Entity]) {
-        let Ok(devices) = self.device_entities().await else {
-            return;
+        let cached = self.ws.state.read().unwrap().device_map();
+        let devices = if !cached.is_empty() {
+            cached
+        } else {
+            let Ok(d) = self.device_entities().await else {
+                return;
+            };
+            d
         };
         let Some(device) = devices.get(vacuum).filter(|d| !d.is_empty()) else {
             return;
         };
         let same = |e: &&Entity| devices.get(&e.entity_id) == Some(device);
-        let mut action = "stop_working";
+        let mut action = None;
         for e in entities
             .iter()
             .filter(same)
@@ -123,11 +129,12 @@ impl Client {
             let state: Value = serde_json::from_str(&e.state).unwrap_or_default();
             match state["mode"].as_i64() {
                 Some(0) => return,
-                Some(1) => action = "stop_dry",
-                Some(3) => action = "stop_mop_wash",
+                Some(1) => action = Some("stop_dry"),
+                Some(3) => action = Some("stop_mop_wash"),
                 _ => {}
             }
         }
+        let Some(action) = action else { return };
         for e in entities
             .iter()
             .filter(same)
@@ -200,6 +207,7 @@ pub(crate) fn discover(entities: &[Entity], devices: &BTreeMap<String, String>) 
                 info_entity: info.entity_id.clone(),
                 info_room: r.name,
                 result_entity: result.clone(),
+                service_data: Value::Null,
             });
         }
     }

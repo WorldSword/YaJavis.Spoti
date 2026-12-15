@@ -16,7 +16,20 @@
   let current = $derived(state?.track || {});
   let queued = $derived(state?.queue || 0);
   let next = $derived(yandex ? [] : state?.next || []);
-  let history = $derived((state?.history || []).filter((track) => !(playing && !yandex && track.ID === current.ID)).slice(0, 12));
+  let sources = $derived(state?.sources || []);
+  let history = $derived(
+    (state?.history || [])
+      .filter((track) => {
+        if (!playing || yandex) return true;
+        const tSrc = track?.source || (isYoutubeTrack(track) ? "youtube" : "");
+        const cSrc = state?.source || "youtube";
+        return !(track.ID === current.ID && (!tSrc || tSrc === cSrc));
+      })
+      .slice(0, 12),
+  );
+  // Источник для поля «Что включить»: YouTube или музыкальный плагин (#58). Пусто — как решит ядро.
+  let source = $state("");
+  let sourceName = $derived(sources.find((s) => s.id === source)?.name || "");
   let youtubeSigned = $derived(Boolean($speaker?.youtube?.plugin && ($speaker?.youtube?.account?.signed_in || $speaker?.youtube?.set)));
 
   onMount(() => {
@@ -45,7 +58,8 @@
     if (!text) return;
     const addToQueue = event.submitter?.value === "queue";
     void run(async () => {
-      const ok = addToQueue ? await music({ action: "queue", query: text }) : await playMusicQuery(text);
+      const via = source ? { source } : {};
+      const ok = addToQueue ? await music({ action: "queue", query: text, ...via }) : await playMusicQuery(text, source);
       if (!ok || disposed) return;
       query = "";
       if (addToQueue) toast("Добавлено в очередь");
@@ -54,14 +68,17 @@
 
   function play(track, index) {
     if (!track.ID) return;
+    const explicitSource = trackSource(track);
+    const via = explicitSource ? { source: explicitSource } : {};
     void run(async () => {
-      if (index != null && !(await music({ action: "unqueue", index }))) return;
-      await music({ action: "id", query: track.ID, title: track.Title || "", author: track.Author || "" });
+      if (index != null && !(await music({ action: "unqueue", index, ...via }))) return;
+      await music({ action: "id", ...via, query: track.ID, title: track.Title || "", author: track.Author || "" });
     });
   }
 
   function remove(index) {
-    void run(() => music({ action: "unqueue", index }));
+    const via = state?.source && state.source !== "yandex" ? { source: state.source } : {};
+    void run(() => music({ action: "unqueue", index, ...via }));
   }
 
   function toggleLike(track, event) {
@@ -70,13 +87,27 @@
     void run(() => setYoutubeLike(track.ID, liked, track, event?.currentTarget));
   }
 
+  function sourceLabel(src) {
+    if (!src) return "";
+    if (src === "youtube") return "YouTube";
+    if (src === "yandex-music" || src === "yandex") return "Яндекс Музыка";
+    return sources.find((s) => s.id === src)?.name || src;
+  }
+
+  function trackSource(track) {
+    if (track?.source && track.source !== "yandex") return track.source;
+    if (isYoutubeTrack(track)) return "youtube";
+    return state?.source && state.source !== "yandex" ? state.source : undefined;
+  }
+
   function isYoutubeTrack(track) {
-    return Boolean(track?.ID && !/^\d+$/.test(track.ID));
+    if (track?.source) return track.source === "youtube";
+    return Boolean(!yandex && (!state?.source || state.source === "youtube") && track?.ID && !/^\d+$/.test(track.ID));
   }
 
   function thumbnail(track) {
-    if (track.Art) return track.Art;
-    return track.ID && !/^\d+$/.test(track.ID) ? `https://i.ytimg.com/vi/${encodeURIComponent(track.ID)}/mqdefault.jpg` : "";
+    if (track?.Art || track?.art || track?.Thumb) return track.Art || track.art || track.Thumb;
+    return isYoutubeTrack(track) ? `https://i.ytimg.com/vi/${encodeURIComponent(track.ID)}/mqdefault.jpg` : "";
   }
 </script>
 
@@ -125,9 +156,15 @@
     {/if}
   </div>
   <form class={styles.form} onsubmit={submit}>
+    {#if sources.length > 1}
+      <select class="src" aria-label="Где искать" bind:value={source} disabled={busy}>
+        <option value="">Источник: авто</option>
+        {#each sources as s (s.id)}<option value={s.id}>{s.name || s.id}</option>{/each}
+      </select>
+    {/if}
     <label class={styles.field}>
       {@html icon("search")}
-      <input type="text" placeholder="Название или ссылка на YouTube" autocomplete="off"
+      <input type="text" placeholder={sourceName && source !== "youtube" ? `Что включить в «${sourceName}»` : "Название или ссылка на YouTube"} autocomplete="off"
         aria-label="Что включить" bind:value={query} readonly={busy}>
     </label>
     <button class="cbtn" type="submit" value="play" disabled={busy || !query.trim()}
@@ -139,7 +176,7 @@
     <ul class={styles.list}>
       {#if playing}
         <li class={[styles.row, styles.current]} aria-current="true">
-          <div class={styles.track}>{@render trackInfo(current, ((yandex || spotify) && state.cover) || thumbnail(current), "")}</div>
+          <div class={styles.track}>{@render trackInfo(current, state?.cover || thumbnail(current), "")}</div>
           {#if youtubeSigned && !yandex && isYoutubeTrack(current)}
             {@const curLiked = likedSet.has(current.ID)}
             <button class={["ib", styles.remove, { [styles.keepVisible]: curLiked, liked: curLiked }]} type="button"
@@ -164,12 +201,14 @@
 </section>
 
 <section class="card" aria-labelledby="player-history-title">
-  <div class="card-head"><h2 id="player-history-title">Недавно играло</h2><span class="meta">YouTube · нажмите, чтобы включить</span></div>
+  <div class="card-head"><h2 id="player-history-title">Недавно играло</h2><span class="meta">Все источники · нажмите, чтобы включить</span></div>
   {#if history.length}
     <ul class={styles.list}>
-      {#each history as track}{@render row(track)}{/each}
+      {#each history as track (`${track?.source || ""}:${track?.ID || ""}`)}
+        {@render row(track, track.source_name || sourceLabel(track.source))}
+      {/each}
     </ul>
   {:else if state}
-    <p class="empty">Здесь появится то, что включали с YouTube</p>
+    <p class="empty">Здесь появится то, что включали на колонке</p>
   {/if}
 </section>

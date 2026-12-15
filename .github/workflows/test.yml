@@ -16,6 +16,18 @@ jobs:
           cache: npm
       - run: npm ci
       - run: npm run build
+      - name: Verify C helpers (vqe_tap, jarvis_vqe, jarvis_bio)
+        run: |
+          gcc -shared -fPIC -O2 -Wall -Wextra -Werror -Wl,--version-script=station/vqe_tap.map -o /tmp/vqe_tap.so station/vqe_tap.c -ldl
+          syms=$(readelf --dyn-syms -W /tmp/vqe_tap.so)
+          printf '%s\n' "$syms" | grep -q 'snd_pcm_open@@ALSA_0.9'
+          printf '%s\n' "$syms" | grep -q 'snd_pcm_hw_params@@ALSA_0.9'
+          printf '%s\n' "$syms" | grep -q 'snd_pcm_readi@@ALSA_0.9'
+          printf '%s\n' "$syms" | grep -q 'snd_pcm_readn@@ALSA_0.9'
+          printf '%s\n' "$syms" | grep -q 'snd_pcm_close@@ALSA_0.9'
+          printf '%s\n' "$syms" | grep -E 'YandexVqeC_GetOutputChannelData($|[[:space:]])' | grep -qv '@@ALSA_'
+          gcc -O2 -Wall -Wextra -Werror -o /tmp/jarvis-vqe station/jarvis_vqe.c -ldl -lm
+          gcc -O2 -Wall -Wextra -Werror -o /tmp/jarvis-bio station/jarvis_bio.c -ldl -lm
       - run: rustup update stable
       - run: cargo test --locked --workspace --all-features
         working-directory: jarvis
@@ -24,7 +36,8 @@ jobs:
       - name: Check clean setup and official plugin lifecycle
         shell: bash
         run: |
-          export JARVIS_VERSION=0.10.0
+          # новее min_core любого официального плагина, чтобы каждый реально запускался
+          export JARVIS_VERSION=0.99.0
           export JARVIS_PLUGIN_ASSETS=http://127.0.0.1:18079
           cd jarvis
           cargo build --locked -p jarvis -p jarvis-official-plugin --all-features

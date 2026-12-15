@@ -4,14 +4,14 @@ use super::Manifest;
 pub const EMBEDDED_VOICE_IDS: &[&str] = &["chatgpt", "openai", "gemini", "grok", "elevenlabs"];
 
 pub const OFFICIAL_RUST_IDS: &[&str] = &[
-    "homeassistant", "smartlife", "xiaomi", "vpn", "youtube", "spotify", "training",
+    "homeassistant", "smartlife", "xiaomi", "vpn", "youtube", "spotify", "training", "vosk",
 ];
 
 pub const OFFICIAL_LUA_SERVICE_IDS: &[&str] = &["yandexhome"];
 
 pub const OFFICIAL_IDS: &[&str] = &[
     "chatgpt", "openai", "gemini", "grok", "elevenlabs", "homeassistant",
-    "yandexhome", "smartlife", "xiaomi", "vpn", "youtube", "spotify", "training",
+    "yandexhome", "smartlife", "xiaomi", "vpn", "youtube", "spotify", "training", "vosk",
 ];
 
 pub fn built_in(id: &str) -> bool {

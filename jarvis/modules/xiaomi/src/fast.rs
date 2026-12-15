@@ -34,7 +34,8 @@ fn find_prop<'a>(d: &'a Device, exact: &[&str], suffix: &str) -> Option<&'a str>
     }
     d.props
         .iter()
-        .find(|p| p.access.contains('w') && p.name.ends_with(suffix))
+        .find(|p| p.access.contains('w') && p.name.ends_with(suffix)
+            && (suffix != ".on" || p.name.strip_suffix(".on") == Some(d.kind.as_str())))
         .map(|p| p.name.as_str())
 }
 
@@ -239,7 +240,10 @@ pub fn plan(
                 plan_items.push((picked[0].did.clone(), vec![("get", String::new(), Value::Null)]));
             }
         }
-        HomeIntent::Scene { .. } => return None,
+        HomeIntent::Scene { .. }
+        | HomeIntent::ClimateMode { .. }
+        | HomeIntent::FanSpeed { .. }
+        | HomeIntent::Lock { .. } => return None,
     }
     (!plan_items.is_empty()).then_some(plan_items)
 }
@@ -251,12 +255,12 @@ impl Xiaomi {
         devices: &[Device],
         text: &str,
         speaker_room: &str,
-    ) -> (bool, String) {
+    ) -> (bool, bool, bool, String) {
         if !auth.signed_in() {
-            return (false, String::new());
+            return (false, false, false, String::new());
         }
         let Some(items) = plan(text, devices, speaker_room) else {
-            return (false, String::new());
+            return (false, false, false, String::new());
         };
         let mut failed = 0usize;
         let mut last_msg = String::new();
@@ -274,14 +278,16 @@ impl Xiaomi {
                 }
             }
         }
-        let answer = if failed == 0 {
+        let ok = failed == 0;
+        let silent = ok && !last_msg.starts_with('«');
+        let answer = if ok {
             if last_msg.starts_with('«') { last_msg } else { "Готово.".into() }
         } else if failed >= total {
             "Xiaomi не выполнил команду.".into()
         } else {
             "Часть устройств Xiaomi не ответила.".into()
         };
-        (true, answer)
+        (true, ok, silent, answer)
     }
 }
 
@@ -329,6 +335,18 @@ mod tests {
                 ..Default::default()
             },
         ]
+    }
+
+    #[test]
+    fn vacuum_stop_never_writes_child_lock() {
+        let mut robot = sample_devices().pop().unwrap();
+        robot.name = "Робик".into();
+        robot.props.push(Property { name: "physical-controls-locked.on".into(), access: "rw".into(), ..Default::default() });
+        robot.actions.push(Action { name: "vacuum.stop-sweeping".into(), ..Default::default() });
+        let devices = [robot];
+        let stop = plan("выключи пылесос", &devices, "").unwrap();
+        assert_eq!(stop[0].1, vec![("do", "vacuum.stop-sweeping".into(), json!([]))]);
+        assert!(plan("выключи Робик", &devices, "").is_none());
     }
 
     #[test]

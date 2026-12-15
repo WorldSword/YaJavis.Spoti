@@ -1,4 +1,6 @@
 pub mod backup;
+pub mod model;
+pub mod quasar;
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};

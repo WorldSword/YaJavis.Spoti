@@ -7,14 +7,16 @@
 //!   - ключи и ссылка VLESS обратно в браузер не отдаются — только «задан, …1234»;
 //!   - строгий CSP, запрет встраивания во фреймы.
 
-mod auth;
+pub(crate) mod auth;
 pub(crate) mod backup;
+pub(crate) mod sale_prep;
 mod chatgpt;
 mod config;
 mod diagnostics;
 mod device;
 mod wake_profiles;
 mod training;
+mod ha_bridge;
 mod homeassistant;
 mod home_vendor;
 mod keys;
@@ -22,6 +24,7 @@ mod memory;
 mod music;
 mod soloist;
 mod plugins;
+mod remote_access;
 mod standalone;
 pub mod state;
 mod talk;
@@ -59,8 +62,13 @@ pub struct Web {
     pub started: Instant,
     pub telemetry: Arc<crate::telemetry::Telemetry>,
     pub updater: crate::updates::Updater,
+    pub wifi_setup: Arc<crate::wifi_ap::WifiSetupManager>,
+    pub mdns: Arc<crate::mdns::MdnsResponder>,
+    pub(crate) ha_announce_slots: Arc<tokio::sync::Semaphore>,
+    pub(crate) ha_announce_lock: Arc<tokio::sync::Mutex<()>>,
     wake_update:Arc<tokio::sync::Mutex<()>>,
     soloist_update: Arc<tokio::sync::Mutex<()>>,
+    pub(crate) sale_prep_lock: Arc<tokio::sync::Mutex<()>>,
     fails: Mutex<HashMap<IpAddr, auth::Fail>>,
     reset_at: Mutex<Option<Instant>>,
 }
@@ -79,9 +87,23 @@ impl Web {
     ) -> App {
         let telemetry = crate::telemetry::Telemetry::start(data_dir.clone());
         let updater = crate::updates::Updater::new(data_dir.clone(), store.clone(), plugins.clone());
+        let mdns = crate::mdns::MdnsResponder::new(store.clone());
+        let sale_prep_lock = Arc::new(tokio::sync::Mutex::new(()));
+        let maintenance = sale_prep::MaintenanceCtx {
+            store: store.clone(),
+            plugins: plugins.clone(),
+            data_dir: data_dir.clone(),
+            sale_prep_lock: sale_prep_lock.clone(),
+        };
+        let wifi_setup = crate::wifi_ap::WifiSetupManager::new(engine.clone(), mdns.clone(), maintenance);
         Arc::new(Web {
-            store, plugins, proxy, engine, timers, bio, data_dir, telemetry, updater,
-            wake_update: Arc::default(), soloist_update: Arc::default(), started: Instant::now(), fails: Mutex::default(), reset_at: Mutex::default(),
+            store, plugins, proxy, engine, timers, bio, data_dir, telemetry, updater, wifi_setup, mdns,
+            ha_announce_slots: Arc::new(tokio::sync::Semaphore::new(4)),
+            ha_announce_lock: Arc::default(),
+            wake_update: Arc::default(),
+            soloist_update: Arc::default(),
+            sale_prep_lock,
+            started: Instant::now(), fails: Mutex::default(), reset_at: Mutex::default(),
         })
     }
 }
@@ -133,6 +155,9 @@ pub fn router(app: App) -> Router {
         .route_layer(middleware::from_fn_with_state(app.clone(), wake_profiles::require_plugin));
     let api = Router::new().merge(training)
         .route("/api/state", get(state::state))
+        .route("/api/security/access/{id}", put(remote_access::change))
+        .route("/api/security/prepare-for-sale", post(sale_prep::prepare_for_sale))
+        .route("/api/security/rebind-alice", post(sale_prep::rebind_alice))
         .route("/api/update", get(update::get).put(update::put))
         .route("/api/update/check", post(update::check))
         .route("/api/update/install", post(update::install))
@@ -153,6 +178,7 @@ pub fn router(app: App) -> Router {
         .route("/api/gemini-keys", put(keys::gemini_pool))
         .route("/api/eleven-keys", put(keys::eleven_pool))
         .route("/api/elevenlabs/voices", get(keys::eleven_voices))
+        .route("/api/gemini/voices", get(keys::gemini_voices))
         .route("/api/tts/voices", get(keys::tts_voices))
         .route("/api/voices", post(keys::create_voice).delete(keys::delete_voice))
         .route("/api/profile", put(config::profile).delete(config::delete_profile))
@@ -160,6 +186,21 @@ pub fn router(app: App) -> Router {
         .route("/api/profiles/order", post(config::order))
         .route("/api/prompt", put(config::prompt).delete(config::delete_prompt))
         .route("/api/home-assistant", get(homeassistant::get).put(homeassistant::put).delete(homeassistant::delete))
+        .route("/api/home-assistant/scenes", post(homeassistant::create_scene))
+        .route("/api/home-assistant/automations", get(homeassistant::automations).post(homeassistant::save_automation))
+        .route("/api/home-assistant/automations/{id}", delete(homeassistant::delete_automation))
+        .route("/api/home-assistant/sounds", get(homeassistant::sounds).post(homeassistant::upload_sound)
+            .layer(DefaultBodyLimit::max(crate::sounds::UPLOAD_MAX)))
+        .route("/api/home-assistant/sounds/play", post(homeassistant::play_sound))
+        .route("/api/home-assistant/sounds/{id}", delete(homeassistant::delete_sound))
+        .route("/api/home-assistant/panel", get(homeassistant::panel))
+        .route("/api/home-assistant/control", post(homeassistant::control))
+        .route("/api/home-assistant/phrases", get(homeassistant::phrases))
+        .route("/api/home-assistant/vosk", get(homeassistant::vosk_status))
+        .route("/api/home-assistant/vosk/discover", post(homeassistant::vosk_discover))
+        .route("/api/home-assistant/device", post(homeassistant::device))
+        .route("/api/home-assistant/info", get(homeassistant::info))
+        .route("/api/home-assistant/bridge-token", post(homeassistant::rotate_bridge_token).delete(homeassistant::clear_bridge_token))
         .route("/api/home-assistant/rooms/discover", post(homeassistant::rooms))
         .route("/api/xiaomi/login", post(home_vendor::xiaomi_login))
         .route("/api/xiaomi/qr", get(home_vendor::xiaomi_qr))
@@ -175,7 +216,10 @@ pub fn router(app: App) -> Router {
         .route("/api/plugins/update-all", post(plugins::update_all))
         .route("/api/plugins/upload", post(plugins::upload).layer(DefaultBodyLimit::max(crate::plugins::install::ZIP_MAX + 1)))
         .route("/api/plugins/warned", post(plugins::warned))
+        .route("/api/plugins/{id}/voice-prefixes", post(plugins::voice_prefixes))
+        .route("/api/plugins/{id}/wake-access", post(plugins::wake_access))
         .route("/api/plugins/{id}/enable", post(plugins::enable))
+        .route("/api/plugins/{id}/actions/{action}", post(plugins::card_action).layer(DefaultBodyLimit::max(8192)))
         .route("/api/plugins/{id}/settings", post(plugins::settings))
         .route("/api/plugins/{id}", delete(plugins::remove))
         .route("/api/onboarded", post(plugins::onboarded))
@@ -197,6 +241,7 @@ pub fn router(app: App) -> Router {
         .route("/api/spotify/soloist/restart", post(soloist::restart_now))
         .route("/api/spotify/soloist/check", post(soloist::check))
         .route("/api/spotify/soloist/tune", post(soloist::tune_now))
+        .route("/api/music/search", get(music::music_search))
         .route("/api/youtube", put(music::set_cookies).delete(music::clear_cookies))
         .route("/api/youtube/login", post(music::youtube_login).delete(music::youtube_logout))
         .route("/api/youtube/library", get(music::youtube_library))
@@ -204,6 +249,12 @@ pub fn router(app: App) -> Router {
         .route("/api/youtube/like", post(music::youtube_like))
         .route("/api/youtube/search", get(music::youtube_search))
         .route("/api/vless", put(vpn::put))
+        .route("/api/vpn/subscriptions", post(vpn::add_subscription))
+        .route("/api/vpn/subscriptions/{id}", delete(vpn::delete_subscription))
+        .route("/api/vpn/subscriptions/{id}/refresh", post(vpn::refresh_subscription))
+        .route("/api/vpn/subscriptions/{id}/select", post(vpn::select_subscription_node))
+        .route("/api/vpn/subscriptions/{id}/fingerprint", post(vpn::subscription_fingerprint))
+        .route("/api/vpn/subscriptions/{id}/ping", post(vpn::ping_subscription))
         .route("/api/test/net", post(vpn::test_net))
         .route("/api/memory", get(memory::get).put(memory::put))
         .route("/api/memory/month", put(memory::month))
@@ -212,19 +263,52 @@ pub fn router(app: App) -> Router {
         .route("/api/memory/compact", post(memory::compact))
         .route("/api/chatgpt/newchat", post(memory::new_chat))
         .route("/api/timers", get(standalone::timers_list).post(standalone::timers_add))
-        .route("/api/timers/{id}", delete(standalone::timers_delete))
+        .route(
+            "/api/timers/alarm-sound",
+            get(standalone::alarm_sound_get)
+                .put(standalone::alarm_sound_set_stream)
+                .post(standalone::alarm_sound_upload)
+                .delete(standalone::alarm_sound_delete)
+                .layer(DefaultBodyLimit::max(crate::sounds::ALARM_SOUND_MAX)),
+        )
+        .route("/api/timers/alarm-sound/test", post(standalone::alarm_sound_test))
+        .route(
+            "/api/timers/{id}",
+            put(standalone::timers_update).delete(standalone::timers_delete),
+        )
+        .route(
+            "/api/timers/{id}/sound",
+            post(standalone::alarm_item_sound_upload)
+                .delete(standalone::alarm_item_sound_delete)
+                .layer(DefaultBodyLimit::max(crate::sounds::ALARM_SOUND_MAX)),
+        )
+        .route("/api/timers/{id}/sound/test", post(standalone::alarm_item_sound_test))
         .route("/api/timers/dismiss", post(standalone::timers_dismiss))
         .route("/api/bluetooth", get(standalone::bt_get).post(standalone::bt_post))
         .route("/api/wifi", get(standalone::wifi_get))
         .route("/api/wifi/scan", post(standalone::wifi_scan))
         .route("/api/wifi/connect", post(standalone::wifi_connect))
+        .route("/api/wifi/setup", get(standalone::wifi_setup_get))
+        .route("/api/wifi/setup/start", post(standalone::wifi_setup_start))
+        .route("/api/wifi/setup/stop", post(standalone::wifi_setup_stop))
         .route("/api/wifi/{id}", delete(standalone::wifi_delete))
         .route("/api/bio", get(standalone::bio_list).post(standalone::bio_enroll))
         .route("/api/bio/{id}", delete(standalone::bio_delete))
         .route("/api/hw/vqe", get(standalone::vqe_get))
         .route("/api/hw/loopback", post(standalone::hw_loopback))
         .route("/api/standalone/no-alice", post(standalone::no_alice))
+        .route("/api/standalone/reboot", post(standalone::reboot))
         .route_layer(middleware::from_fn_with_state(app.clone(), auth::require));
+    let ha_bridge = Router::new()
+        .route("/api/ha/status", get(ha_bridge::status))
+        .route("/api/ha/announce", post(ha_bridge::announce))
+        .route("/api/ha/ask", post(ha_bridge::ask))
+        .route("/api/ha/action", post(ha_bridge::action))
+        .route("/api/ha/phrases", get(ha_bridge::phrases_list).post(ha_bridge::phrases_upsert))
+        .route("/api/ha/phrases/{id}", delete(ha_bridge::phrases_delete))
+        .route("/api/ha/phrases/{id}/generate", post(ha_bridge::phrases_generate))
+        .route("/api/ha/phrases/{id}/play", post(ha_bridge::phrases_play))
+        .route_layer(middleware::from_fn_with_state(app.clone(), auth::require_ha_bridge));
     Router::new()
         .route("/healthz", get(|State(app): State<App>| async move {
             Json(json!({
@@ -238,6 +322,7 @@ pub fn router(app: App) -> Router {
         .route("/api/login", post(auth::login))
         .route("/api/logout", post(auth::logout))
         .route("/api/setup", post(auth::setup))
+        .merge(ha_bridge)
         .merge(api)
         .route("/api/{*rest}", any(not_ported))
         .fallback(get(ui::serve))
@@ -251,7 +336,7 @@ async fn not_ported(req: Request) -> Response {
     reply(StatusCode::NOT_FOUND, json!({"error": "Неизвестный API"}))
 }
 
-fn local_ip(ip: IpAddr) -> bool {
+pub(crate) fn local_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v) => v.is_loopback() || v.is_private() || v.is_link_local(),
         IpAddr::V6(v) => {
@@ -268,7 +353,8 @@ async fn guard(State(app): State<App>, ConnectInfo(peer): ConnectInfo<SocketAddr
     if app.store.with(|s| s.lan_only) && !local_ip(peer.ip()) {
         return (StatusCode::FORBIDDEN, "Доступ только из домашней сети").into_response();
     }
-    if req.method() != Method::GET && req.headers().get("x-jarvis").is_none_or(|v| v != "1") {
+    let has_bearer = req.uri().path().starts_with("/api/ha/") && auth::valid_bearer(&app, req.headers());
+    if req.method() != Method::GET && !has_bearer && req.headers().get("x-jarvis").is_none_or(|v| v != "1") {
         return (StatusCode::FORBIDDEN, "нужен заголовок X-Jarvis").into_response();
     }
     let mut resp = next.run(req).await;
@@ -276,7 +362,7 @@ async fn guard(State(app): State<App>, ConnectInfo(peer): ConnectInfo<SocketAddr
     let set = |h: &mut axum::http::HeaderMap, k: &'static str, v: &'static str| {
         h.insert(k, HeaderValue::from_static(v));
     };
-    set(h, "content-security-policy", "default-src 'self'; img-src 'self' data: https://i.ytimg.com https://i9.ytimg.com https://yt3.ggpht.com https://lh3.googleusercontent.com https://*.ytimg.com https://*.ggpht.com https://*.googleusercontent.com https://avatars.yandex.net; media-src 'self' blob:; style-src 'self'; script-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'");
+    set(h, "content-security-policy", "default-src 'self'; img-src 'self' data: https:; media-src 'self' blob:; style-src 'self'; script-src 'self'; frame-src https://www.youtube-nocookie.com; frame-ancestors 'none'; base-uri 'none'; form-action 'self'");
     set(h, "x-frame-options", "DENY");
     set(h, "x-content-type-options", "nosniff");
     set(h, "referrer-policy", "no-referrer");
@@ -327,6 +413,7 @@ async fn bind_listener_for(addr: &str, explicit: bool, model_id: &str) -> std::i
 
 pub async fn serve(app: App, addr: &str, explicit: bool) -> std::io::Result<()> {
     let (listener, port, fallback) = bind_listener(addr, explicit).await?;
+    remote_access::restore(&app.data_dir).await;
     if let Some(ready) = std::env::var_os("JARVIS_READY_PATH") {
         let ready_path = std::path::Path::new(&ready);
         if let Some(dir) = ready_path.parent() {
@@ -338,10 +425,12 @@ pub async fn serve(app: App, addr: &str, explicit: bool) -> std::io::Result<()> 
         jarvis_station::atomic(ready_path, format!("{} {}", std::process::id(), crate::version()).as_bytes())?;
     }
     update::automatic(app.clone());
+    app.mdns.start(port);
+    let domain = app.mdns.active_domain();
     if fallback {
-        log::warn!("веб-настройки: порт 8080 занят другим процессом, панель открыта на http://<ip колонки>:{port}");
+        log::warn!("веб-настройки: порт 8080 занят другим процессом, панель открыта на http://<ip колонки>:{port} и http://{domain}:{port}");
     } else {
-        log::info!("веб-настройки: http://<ip колонки>:{port}");
+        log::info!("веб-настройки: http://<ip колонки>:{port} и http://{domain}");
     }
     axum::serve(listener, router(app).into_make_service_with_connect_info::<SocketAddr>()).await
 }

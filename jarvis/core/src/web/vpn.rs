@@ -1,13 +1,22 @@
 use super::{App, bad, ok};
 use crate::{settings::Settings, vpn::Route};
-use axum::{Json, extract::State, http::StatusCode, response::Response};
+use axum::{
+    Json,
+    body::Bytes,
+    extract::{Path, State},
+    http::StatusCode,
+    response::Response,
+};
 use serde_json::{Map, Value, json};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
+    sync::Arc,
     time::{Duration, Instant},
 };
+use tokio::sync::Semaphore;
 
 const PROBE_TIMEOUT: Duration = Duration::from_secs(12);
+const GEMINI_PROBE_TIMEOUT: Duration = Duration::from_secs(20);
 
 struct Probe {
     id: &'static str,
@@ -21,7 +30,10 @@ pub async fn put(State(app): State<App>, Json(input): Json<Value>) -> Response {
         return bad("Нужен параметр link");
     };
     match app.proxy.set_link(&app.plugins, link).await {
-        Ok(()) => ok(),
+        Ok(()) => {
+            app.engine.gemini_pool.clear_region_errors();
+            ok()
+        }
         Err(e) => bad(e),
     }
 }
@@ -164,16 +176,99 @@ async fn run_probe(route: Route, probe: Probe) -> (&'static str, Value) {
     (probe.id, res)
 }
 
-/// Проверить доступность настроенных сервисов (и VPN при отсутствии сервисов) через текущие маршруты.
-pub async fn test_net(State(app): State<App>) -> Response {
+fn parse_only_probe(body: &[u8]) -> Result<Option<String>, String> {
+    if body.iter().all(u8::is_ascii_whitespace) {
+        return Ok(None);
+    }
+    let value: Value = serde_json::from_slice(body).map_err(|_| "Неверный JSON".to_string())?;
+    if value.is_null() {
+        return Ok(None);
+    }
+    let Some(obj) = value.as_object() else {
+        return Err("Нужен JSON-объект".into());
+    };
+    let Some(only) = obj.get("only") else {
+        return Ok(None);
+    };
+    if only.is_null() {
+        return Ok(None);
+    }
+    let Some(raw) = only.as_str() else {
+        return Err("Поле only должно быть строкой".into());
+    };
+    let trimmed = raw.trim().to_ascii_lowercase();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(trimmed))
+}
+
+async fn probe_gemini_access(plugins: &Arc<crate::plugins::Host>, key: &str) -> (&'static str, Value) {
+    let provider = match plugins.provider("gemini") {
+        Ok(p) => p,
+        Err(error) => return ("gemini", json!({"ok": false, "error": error})),
+    };
+    let started = Instant::now();
+    match provider
+        .request("gemini", json!({"op": "settings.validate", "key": key}), GEMINI_PROBE_TIMEOUT)
+        .await
+    {
+        Ok(_) => (
+            "gemini",
+            json!({"ok": true, "code": 200, "ms": started.elapsed().as_millis() as u64}),
+        ),
+        Err(error) => (
+            "gemini",
+            json!({"ok": false, "ms": started.elapsed().as_millis() as u64, "error": error}),
+        ),
+    }
+}
+
+/// Проверить доступность настроенных сервисов (или только VPN при `{"only":"vpn"}`) через текущие маршруты.
+pub async fn test_net(State(app): State<App>, body: Bytes) -> Response {
+    let only = match parse_only_probe(&body) {
+        Ok(only) => only,
+        Err(error) => return bad(error),
+    };
     let s = app.store.get();
+    if only.as_deref() == Some("vpn") {
+        let value = if s.vless.trim().is_empty() {
+            json!({
+                "ok": false,
+                "error": "VPN-сервер не выбран — откройте подписку и нажмите «Выбрать» у нужного сервера или вставьте ссылку"
+            })
+        } else {
+            let route = app.proxy.route("");
+            let (_, value) = run_probe(
+                route,
+                Probe {
+                    id: "vpn",
+                    route_svc: "",
+                    url: "https://www.gstatic.com/generate_204".into(),
+                    header: None,
+                },
+            )
+            .await;
+            value
+        };
+        return super::reply(StatusCode::OK, json!({ "vpn": value }));
+    }
     let youtube = app.plugins.provider("youtube").is_ok();
-    let probes = select_probes(&s, youtube);
+    let mut probes = select_probes(&s, youtube);
+    if let Some(filter) = &only {
+        probes.retain(|p| p.id == filter);
+    }
     let order: Vec<&'static str> = probes.iter().map(|p| p.id).collect();
     let mut set = tokio::task::JoinSet::new();
     for probe in probes {
-        let route = app.proxy.route(probe.route_svc);
-        set.spawn(run_probe(route, probe));
+        if probe.id == "gemini" {
+            let plugins = app.plugins.clone();
+            let key = s.gemini_key.clone();
+            set.spawn(async move { probe_gemini_access(&plugins, &key).await });
+        } else {
+            let route = app.proxy.route(probe.route_svc);
+            set.spawn(run_probe(route, probe));
+        }
     }
     let mut results = HashMap::with_capacity(order.len());
     while let Some(joined) = set.join_next().await {
@@ -188,6 +283,417 @@ pub async fn test_net(State(app): State<App>) -> Response {
         }
     }
     super::reply(StatusCode::OK, Value::Object(out))
+}
+
+fn sanitize_sub_error(err: String, url: &str) -> String {
+    if url.len() >= 6 && err.contains(url) {
+        err.replace(url, "[REDACTED]")
+    } else {
+        err
+    }
+}
+
+pub async fn add_subscription(State(app): State<App>, Json(input): Json<Value>) -> Response {
+    let url = input
+        .get("url")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    let links = input["links"].as_str().unwrap_or("").trim();
+    let manual = !links.is_empty();
+    if manual && !url.is_empty() {
+        return bad("Укажите URL подписки или список ссылок VLESS");
+    }
+    let custom_name = input
+        .get("name")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("")
+        .chars()
+        .take(80)
+        .collect::<String>();
+    let send_hwid = !manual && input.get("send_hwid").and_then(Value::as_bool).unwrap_or(false);
+
+    if !manual && let Err(e) = crate::vpn_sub::validate_sub_url(url) {
+        return bad(e);
+    }
+
+    let existing = app.store.with(|s| {
+        (
+            s.vpn_subscriptions.len(),
+            !manual && s.vpn_subscriptions.iter().any(|sub| sub.url == url),
+        )
+    });
+    if existing.1 {
+        return bad("Эта подписка уже добавлена");
+    }
+    if existing.0 >= crate::vpn_sub::MAX_SUBSCRIPTIONS {
+        return bad(format!(
+            "Можно сохранить не больше {} списков и подписок",
+            crate::vpn_sub::MAX_SUBSCRIPTIONS
+        ));
+    }
+
+    let headers = send_hwid.then(|| app.store.with(|s| crate::vpn_sub::device_headers(&s.session_key)));
+    let (default_name, header_title, parsed) = if manual {
+        if links.len() > 16 * 1024 {
+            return bad("Список ссылок слишком большой");
+        }
+        match crate::vpn_sub::parse_body(links.as_bytes()) {
+            Ok(parsed) if parsed.links.len() <= 16 => ("Свои серверы".to_string(), None, parsed),
+            Ok(_) => return bad("В одном списке можно сохранить до 16 ссылок"),
+            Err(error) => return bad(error),
+        }
+    } else {
+        match crate::vpn_sub::fetch_subscription(url, &app.proxy, headers.as_ref()).await {
+            Ok(res) => res,
+            Err(e) => return bad(sanitize_sub_error(e, url)),
+        }
+    };
+    let nodes = crate::vpn_sub::validate_nodes(&app.plugins, parsed.links, Default::default()).await;
+    let name = if !custom_name.is_empty() {
+        custom_name
+    } else if let Some(t) = header_title {
+        t
+    } else {
+        default_name
+    };
+    let sub = crate::settings::VpnSubscription {
+        id: crate::vpn_sub::new_sub_id(),
+        name,
+        url: url.to_string(),
+        updated_at: jiff::Timestamp::now().as_second(),
+        error: String::new(),
+        send_hwid,
+        fingerprint: Default::default(),
+        nodes,
+    };
+    let view = app.store.with(|s| crate::vpn_sub::subscription_view(&sub, s.vless.trim()));
+    if let Err(e) = app.store.update(|s| -> Result<(), std::io::Error> {
+        if !manual && s.vpn_subscriptions.iter().any(|x| x.url == sub.url) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "Эта подписка уже добавлена",
+            ));
+        }
+        if s.vpn_subscriptions.len() >= crate::vpn_sub::MAX_SUBSCRIPTIONS {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "Можно сохранить не больше {} списков и подписок",
+                    crate::vpn_sub::MAX_SUBSCRIPTIONS
+                ),
+            ));
+        }
+        s.vpn_subscriptions.push(sub.clone());
+        Ok(())
+    }) {
+        return bad(e.to_string());
+    }
+    super::reply(
+        StatusCode::OK,
+        json!({
+            "ok": true,
+            "subscription": view,
+            "skipped_other": parsed.skipped_other,
+        }),
+    )
+}
+
+pub async fn refresh_subscription(
+    State(app): State<App>,
+    Path(id): Path<String>,
+    body: Bytes,
+) -> Response {
+    let opt_json = if body.is_empty() {
+        None
+    } else {
+        serde_json::from_slice::<Value>(&body).ok()
+    };
+    let Some(sub) = app
+        .store
+        .with(|s| s.vpn_subscriptions.iter().find(|x| x.id == id).cloned())
+    else {
+        return super::reply(StatusCode::NOT_FOUND, json!({"ok": false, "error": "Подписка не найдена"}));
+    };
+    if sub.url.is_empty() {
+        return bad("Этот список не привязан к подписке");
+    }
+
+    let req_send_hwid = opt_json
+        .as_ref()
+        .and_then(|v| v.get("send_hwid"))
+        .and_then(Value::as_bool);
+    let send_hwid = req_send_hwid.unwrap_or(sub.send_hwid);
+    let headers = send_hwid.then(|| app.store.with(|s| crate::vpn_sub::device_headers(&s.session_key)));
+    let (default_name, header_title, parsed) =
+        match crate::vpn_sub::fetch_subscription(&sub.url, &app.proxy, headers.as_ref()).await {
+            Ok(res) => res,
+            Err(e) => {
+                let safe_err = sanitize_sub_error(e, &sub.url);
+                let _ = app.store.update(|s| -> Result<(), std::io::Error> {
+                    if let Some(entry) = s.vpn_subscriptions.iter_mut().find(|x| x.id == id) {
+                        entry.error = safe_err.clone();
+                        if let Some(flag) = req_send_hwid {
+                            entry.send_hwid = flag;
+                        }
+                    }
+                    Ok(())
+                });
+                return bad(safe_err);
+            }
+        };
+    let nodes = crate::vpn_sub::validate_nodes(&app.plugins, parsed.links, sub.fingerprint).await;
+    let now = jiff::Timestamp::now().as_second();
+    let mut updated_view = Value::Null;
+    if let Err(e) = app.store.update(|s| -> Result<(), std::io::Error> {
+        let active_link = s.vless.trim().to_string();
+        if let Some(entry) = s.vpn_subscriptions.iter_mut().find(|x| x.id == id) {
+            if entry.fingerprint != sub.fingerprint {
+                return Err(std::io::Error::other("Профиль TLS изменился; обновите подписку снова"));
+            }
+            entry.nodes = nodes.clone();
+            entry.updated_at = now;
+            entry.error.clear();
+            entry.send_hwid = send_hwid;
+            if (entry.name.is_empty() || entry.name == default_name)
+                && let Some(t) = &header_title
+            {
+                entry.name = t.clone();
+            }
+            updated_view = crate::vpn_sub::subscription_view(entry, &active_link);
+        }
+        Ok(())
+    }) {
+        return bad(e.to_string());
+    }
+    super::reply(
+        StatusCode::OK,
+        json!({
+            "ok": true,
+            "subscription": updated_view,
+            "skipped_other": parsed.skipped_other,
+        }),
+    )
+}
+
+pub async fn delete_subscription(State(app): State<App>, Path(id): Path<String>) -> Response {
+    let mut removed = false;
+    if let Err(e) = app.store.update(|s| -> Result<(), std::io::Error> {
+        let before = s.vpn_subscriptions.len();
+        s.vpn_subscriptions.retain(|x| x.id != id);
+        removed = s.vpn_subscriptions.len() < before;
+        Ok(())
+    }) {
+        return bad(e.to_string());
+    }
+    if !removed {
+        return super::reply(StatusCode::NOT_FOUND, json!({"ok": false, "error": "Подписка не найдена"}));
+    }
+    ok()
+}
+
+pub async fn subscription_fingerprint(
+    State(app): State<App>,
+    Path(id): Path<String>,
+    Json(input): Json<Value>,
+) -> Response {
+    let Ok(fingerprint) = serde_json::from_value::<crate::settings::SubscriptionFingerprint>(
+        input["fingerprint"].clone(),
+    ) else {
+        return bad("Укажите профиль TLS");
+    };
+    let (sub, active) = app.store.with(|s| {
+        (s.vpn_subscriptions.iter().find(|sub| sub.id == id).cloned(), s.vless.clone())
+    });
+    let Some(sub) = sub else {
+        return super::reply(StatusCode::NOT_FOUND, json!({"ok": false, "error": "Подписка не найдена"}));
+    };
+    if fingerprint == sub.fingerprint {
+        return ok();
+    }
+    let next = sub.nodes.iter()
+        .find(|node| crate::vpn_sub::effective_link(&node.link, sub.fingerprint) == active.trim())
+        .map(|node| crate::vpn_sub::effective_link(&node.link, fingerprint))
+        .filter(|link| link != active.trim());
+    if let Some(link) = &next {
+        let provider = match crate::vpn::vpn_provider(&app.plugins) {
+            Ok(provider) => provider,
+            Err(error) => return bad(error),
+        };
+        if let Err(error) = provider.request("vpn.validate", json!({"link": link}), Duration::from_secs(5)).await {
+            return bad(sanitize_sub_error(error, link));
+        }
+    }
+    let links: Vec<_> = sub.nodes.iter().map(|node| node.link.clone()).collect();
+    let nodes = crate::vpn_sub::validate_nodes(&app.plugins, links, fingerprint).await;
+    if let Err(error) = app.store.update(|s| -> Result<(), std::io::Error> {
+        let entry = s.vpn_subscriptions.iter_mut().find(|sub| sub.id == id)
+            .ok_or_else(|| std::io::Error::other("Подписка не найдена"))?;
+        if entry.fingerprint != sub.fingerprint || entry.updated_at != sub.updated_at
+            || !entry.nodes.iter().map(|n| &n.link).eq(sub.nodes.iter().map(|n| &n.link))
+            || s.vless != active
+        {
+            return Err(std::io::Error::other("Настройки изменились; повтори"));
+        }
+        entry.fingerprint = fingerprint;
+        entry.nodes = nodes;
+        if let Some(link) = &next {
+            s.vless = link.to_string();
+        }
+        Ok(())
+    }) {
+        return bad(error.to_string());
+    }
+    if next.is_some() {
+        app.proxy.refresh(&app.plugins).await;
+    }
+    ok()
+}
+
+pub async fn select_subscription_node(
+    State(app): State<App>,
+    Path(id): Path<String>,
+    Json(input): Json<Value>,
+) -> Response {
+    let node_id = input
+        .get("node_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    if node_id.is_empty() {
+        return bad("Нужен параметр node_id");
+    }
+    let found = app.store.with(|s| {
+        s.vpn_subscriptions
+            .iter()
+            .find(|sub| sub.id == id)
+            .and_then(|sub| sub.nodes.iter().find(|n| n.id == node_id).map(|node| {
+                (node.clone(), crate::vpn_sub::effective_link(&node.link, sub.fingerprint).into_owned())
+            }))
+    });
+    let Some((node, link)) = found else {
+        return super::reply(StatusCode::NOT_FOUND, json!({"ok": false, "error": "Узел не найден"}));
+    };
+    if !node.supported {
+        let reason = if node.error.is_empty() {
+            "Этот узел не поддерживается плагином VPN".to_string()
+        } else {
+            node.error.clone()
+        };
+        return bad(reason);
+    }
+    match app.proxy.set_link(&app.plugins, &link).await {
+        Ok(()) => {
+            app.engine.gemini_pool.clear_region_errors();
+            ok()
+        }
+        Err(e) => bad(sanitize_sub_error(e, &link)),
+    }
+}
+
+async fn tcp_latency(host: &str, port: u16, timeout: Duration) -> Value {
+    if host.trim().is_empty() || port == 0 {
+        return json!({"ok": false, "error": "неверный адрес узла"});
+    }
+    let started = Instant::now();
+    match tokio::time::timeout(timeout, tokio::net::TcpStream::connect((host, port))).await {
+        Ok(Ok(_)) => json!({"ok": true, "ms": started.elapsed().as_millis() as u64, "mode": "tcp"}),
+        Ok(Err(e)) => json!({"ok": false, "error": format!("TCP: {e}")}),
+        Err(_) => json!({"ok": false, "error": "таймаут"}),
+    }
+}
+
+async fn probe_sub_node(
+    provider: Option<crate::plugins::Runtime>,
+    node: crate::settings::VpnSubNode,
+) -> (String, Value) {
+    if !node.supported {
+        return (
+            node.id,
+            json!({
+                "ok": false,
+                "error": if node.error.is_empty() { "не поддерживается".to_string() } else { node.error },
+            }),
+        );
+    }
+    if let Some(p) = provider {
+        match p
+            .request(
+                "vpn.probe",
+                json!({"link": node.link, "timeout_ms": 5000}),
+                Duration::from_secs(6),
+            )
+            .await
+        {
+            Ok(val) => {
+                let ok = val.get("ok").and_then(Value::as_bool).unwrap_or(false);
+                let mut res = json!({"ok": ok});
+                if let Some(ms) = val.get("ms").and_then(Value::as_u64) {
+                    res["ms"] = json!(ms);
+                }
+                if let Some(mode) = val.get("mode").and_then(Value::as_str) {
+                    res["mode"] = json!(mode);
+                }
+                if let Some(err) = val.get("error").and_then(Value::as_str)
+                    && !err.is_empty()
+                {
+                    res["error"] = json!(sanitize_sub_error(err.to_string(), &node.link));
+                }
+                return (node.id, res);
+            }
+            Err(_) => {}
+        }
+    }
+    let res = tcp_latency(&node.host, node.port, Duration::from_secs(4)).await;
+    (node.id, res)
+}
+
+pub async fn ping_subscription(State(app): State<App>, Path(id): Path<String>, body: Bytes) -> Response {
+    let filter: Option<HashSet<String>> = serde_json::from_slice::<Value>(&body)
+        .ok()
+        .and_then(|v| v.get("node_ids").and_then(Value::as_array).cloned())
+        .map(|arr| {
+            arr.into_iter()
+                .filter_map(|x| x.as_str().map(|s| s.trim().to_string()))
+                .filter(|s| !s.is_empty())
+                .collect()
+        });
+    let Some(sub) = app
+        .store
+        .with(|s| s.vpn_subscriptions.iter().find(|x| x.id == id).cloned())
+    else {
+        return super::reply(StatusCode::NOT_FOUND, json!({"ok": false, "error": "Подписка не найдена"}));
+    };
+
+    let fingerprint = sub.fingerprint;
+    let targets: Vec<_> = sub
+        .nodes
+        .into_iter()
+        .filter(|n| filter.as_ref().is_none_or(|f| f.contains(&n.id)))
+        .map(|mut n| {
+            n.link = crate::vpn_sub::effective_link(&n.link, fingerprint).into_owned();
+            n
+        })
+        .collect();
+    let provider = crate::vpn::vpn_provider(&app.plugins).ok();
+    let sem = Arc::new(Semaphore::new(4));
+    let mut set = tokio::task::JoinSet::new();
+    for node in targets {
+        let permit = sem.clone();
+        let prov = provider.clone();
+        set.spawn(async move {
+            let _guard = permit.acquire_owned().await.ok();
+            probe_sub_node(prov, node).await
+        });
+    }
+    let mut results = Map::new();
+    while let Some(joined) = set.join_next().await {
+        if let Ok((node_id, res)) = joined {
+            results.insert(node_id, res);
+        }
+    }
+    super::reply(StatusCode::OK, json!({"ok": true, "results": Value::Object(results)}))
 }
 
 #[cfg(test)]
@@ -365,5 +871,52 @@ mod tests {
         assert_eq!(server_err["error"], "ответ 500");
 
         server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn tcp_latency_and_probe_sub_node_never_expose_links() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accept = tokio::spawn(async move {
+            let _ = listener.accept().await;
+        });
+
+        let secret_link = format!(
+            "vless://secret-uuid-999@127.0.0.1:{}?type=tcp&security=none#MyNode",
+            addr.port()
+        );
+        let node = crate::settings::VpnSubNode {
+            id: "node1".into(),
+            link: secret_link.clone(),
+            name: "MyNode".into(),
+            host: "127.0.0.1".into(),
+            port: addr.port(),
+            network: "tcp".into(),
+            security: "none".into(),
+            sni: String::new(),
+            supported: true,
+            error: String::new(),
+        };
+        let (nid, res) = probe_sub_node(None, node).await;
+        assert_eq!(nid, "node1");
+        assert_eq!(res["ok"], true);
+        assert!(res["ms"].is_u64());
+        assert_eq!(res["mode"], "tcp");
+        assert!(!res.to_string().contains("secret-uuid-999"));
+        assert!(!res.to_string().contains("vless://"));
+        let _ = accept.await;
+    }
+
+    #[test]
+    fn parse_only_probe_handles_empty_and_vpn_filter() {
+        assert_eq!(parse_only_probe(b"").unwrap(), None);
+        assert_eq!(parse_only_probe(b"  \n\t ").unwrap(), None);
+        assert_eq!(parse_only_probe(b"{}").unwrap(), None);
+        assert_eq!(parse_only_probe(b"{\"only\":null}").unwrap(), None);
+        assert_eq!(parse_only_probe(b"{\"only\":\"   \"}").unwrap(), None);
+        assert_eq!(parse_only_probe(b"{\"only\":\"vpn\"}").unwrap().as_deref(), Some("vpn"));
+        assert_eq!(parse_only_probe(b"{\"only\":\" VPN \"}").unwrap().as_deref(), Some("vpn"));
+        assert!(parse_only_probe(b"{bad").is_err());
+        assert!(parse_only_probe(b"{\"only\":123}").is_err());
     }
 }

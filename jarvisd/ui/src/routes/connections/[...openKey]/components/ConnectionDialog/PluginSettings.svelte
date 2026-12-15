@@ -1,4 +1,5 @@
 <script>
+  import CardActions from "./CardActions.svelte";
   import { untrack } from "svelte";
   import SoloistSettings from "./SoloistSettings.svelte";
   import {
@@ -11,7 +12,8 @@
   let { plugin, services, training } = $props();
   let installed = $derived(plugin.inst);
   let item = $derived(installed || plugin);
-  let fields = $derived(installed?.settings || []);
+  let guidedYandex = $derived(installed?.id === "yandex-music" && services.some((service) => service.id === "yandex-music"));
+  let fields = $derived(guidedYandex ? [] : installed?.settings || []);
   let update = $derived(installed && plCatItem(installed));
   let url = $derived(installed ? installed.homepage : plugin.url);
   let metadata = $derived([
@@ -22,6 +24,7 @@
   let shown = $state({});
   let toggling = $state(false);
   let installing = $state(false);
+  let saving = $state(false);
 
   function initialValue(field) {
     const value = installed?.values?.[field.key];
@@ -46,21 +49,35 @@
     finally { toggling = false; }
   }
 
-  function save(event) {
-    const values = Object.fromEntries(fields.map(({ key, type }) => {
-      const value = draft[key];
-      if (type === "number") return [key, value === "" || value == null ? null : Number(value)];
-      if (type === "password") return [key, typeof value === "string" ? value.trim() : value];
-      return [key, value];
-    }));
-    return saveConnectionPlugin(installed.id, values, event.currentTarget, () => {
-      for (const { key, type } of fields) {
-        if (type === "password") {
-          if ((draft[key] ?? "").trim() === values[key]) draft[key] = "";
-          shown[key] = false;
+  function settingValue(type, value) {
+    if (type === "number") return value === "" || value == null ? null : Number(value);
+    if (type === "password") return (value ?? "").trim();
+    return value;
+  }
+
+  let changes = $derived(Object.fromEntries(fields.flatMap((field) => {
+    const { key, type } = field;
+    if (!Object.hasOwn(draft, key)) return [];
+    const value = settingValue(type, draft[key]);
+    return Object.is(value, settingValue(type, initialValue(field))) ? [] : [[key, value]];
+  })));
+
+  async function save() {
+    if (saving || !Object.keys(changes).length) return;
+    const values = changes;
+    saving = true;
+    try {
+      await saveConnectionPlugin(installed.id, values, null, () => {
+        for (const { key, type } of fields) {
+          if (type === "password" && Object.hasOwn(values, key)) {
+            if (settingValue(type, draft[key]) === values[key]) draft[key] = "";
+            shown[key] = false;
+          }
         }
-      }
-    });
+      });
+    } finally {
+      saving = false;
+    }
   }
 
   async function install() {
@@ -135,7 +152,8 @@
         {/if}
       {/each}
     </div>
-    <div class="row"><span class="spacer"></span><button class="btn primary" type="button" data-pl-save={installed.id} onclick={save}>Сохранить</button></div>
+    <div class="row"><span class="spacer"></span><button class="btn primary save" type="button"
+      data-pl-save={installed.id} disabled={saving || !Object.keys(changes).length} onclick={save}>Сохранить</button></div>
   {/if}
   {#if services.length}
     <div class="cx-links">
@@ -143,14 +161,19 @@
       {#each services as service (service.id)}
         <button class="cx-link" type="button" data-goto={"svc:" + service.id} onclick={() => openRelatedService(service.id)}>
           <span class="char-av cn-av">{#if service.icon}{@html icon(service.icon)}{:else}{service.mono}{/if}</span>
-          <span>{service.name}<small>{service.state}</small></span>{@html icon("right")}
+          <span>{guidedYandex && !service.on ? "Подключить Яндекс Музыку" : service.name}<small>{service.state}</small></span>{@html icon("right")}
         </button>
       {/each}
     </div>
   {:else if training !== undefined}
     {#if training}<div><a class="btn primary" href="/training">Открыть обучение</a></div>{/if}
-  {:else if !fields.length}
+  {:else if !guidedYandex && !fields.length && !installed.actions?.length}
     <p class="note">У этого плагина нет настроек: он просто работает. Выключить или удалить его можно ниже.</p>
+  {/if}
+  {#if !guidedYandex && installed.running && installed.actions?.length}
+    {#key installed.id + ":" + installed.version}
+      <CardActions id={installed.id} actions={installed.actions} />
+    {/key}
   {/if}
   <div class="cx-plug">
     <div class="cx-plug-h">

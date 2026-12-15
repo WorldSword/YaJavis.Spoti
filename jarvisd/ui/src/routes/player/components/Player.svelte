@@ -5,13 +5,14 @@
   import NowPlaying from "./NowPlaying/NowPlaying.svelte";
   import YouTubeSearch from "./YouTubeSearch/YouTubeSearch.svelte";
   import YouTubeLibrary from "./YouTubeLibrary/YouTubeLibrary.svelte";
+  import BluetoothCard from "./BluetoothCard/BluetoothCard.svelte";
 
   onMount(() => { void musicData(); });
 </script>
 
 <header class="ph">
   <h1>Плеер</h1>
-  <p class="sub">Всё, что играет на колонке: YouTube Джарвиса и Яндекс Музыка Алисы</p>
+  <p class="sub">Всё, что играет на колонке: YouTube, Яндекс Музыка и музыкальные плагины</p>
 </header>
 
 <NowPlaying />
@@ -20,3 +21,4 @@
 </div>
 <YouTubeSearch />
 <YouTubeLibrary />
+<BluetoothCard />

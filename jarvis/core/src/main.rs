@@ -4,6 +4,7 @@
 
 mod alice;
 mod alice_music;
+mod phrasespot;
 mod launchpatch;
 mod audio;
 mod bio;
@@ -17,6 +18,7 @@ mod speakervol;
 mod cmdspot;
 mod counter;
 mod memory;
+mod mp3_stream;
 mod music;
 mod spotify;
 mod engine;
@@ -25,7 +27,9 @@ mod hardware;
 mod jlog;
 mod journal;
 mod led;
+mod led_pattern;
 mod llm;
+mod mdns;
 mod gemini;
 mod gemini_pool;
 mod voice_error;
@@ -42,12 +46,14 @@ mod tools;
 mod updates;
 mod telemetry;
 mod vpn;
+mod vpn_sub;
 mod vqe_ctl;
 mod wake;
 mod wake_profiles;
 mod training_io;
 mod web;
 mod wifi;
+mod wifi_ap;
 
 use serde_json::{Value, json};
 use std::{path::PathBuf, sync::Arc};
@@ -175,6 +181,84 @@ fn main() {
         p.finish(wait);
         return;
     }
+    if std::env::args().nth(1).as_deref() == Some("play-wifi-prompt") {
+        let name = std::env::args().nth(2).unwrap_or_else(|| "ok".into());
+        let kind = match name.as_str() {
+            "no-conn" | "no_conn" => sounds::WifiPrompt::NoConn,
+            "ap-ready" | "ap_ready" => sounds::WifiPrompt::ApReady,
+            "connecting" => sounds::WifiPrompt::Connecting,
+            "fail" => sounds::WifiPrompt::Fail,
+            _ => sounds::WifiPrompt::Ok,
+        };
+        let s = sounds::load_wifi_prompt(kind, sounds::NATIVE_RATE).unwrap_or_else(|e| {
+            eprintln!("decode failed: {e}");
+            std::process::exit(1);
+        });
+        println!(
+            "wifi-prompt={name} rate={} samples={} dur={:.3}s",
+            s.rate,
+            s.pcm.len(),
+            s.pcm.len() as f64 / s.rate.max(1) as f64
+        );
+        let p = audio::Player::new(std::path::Path::new("/data/opt/jarvisd"), Box::new(|| 50), Box::new(|| 1.0));
+        if let Err(e) = p.start(s.rate) {
+            eprintln!("player start failed: {e}");
+            std::process::exit(1);
+        }
+        p.set_direct(true);
+        for chunk in s.pcm.chunks((s.rate / 5).max(1)) {
+            if let Err(e) = p.write(chunk) {
+                eprintln!("player write failed: {e}");
+                p.stop(true);
+                std::process::exit(1);
+            }
+        }
+        let wait = std::time::Duration::from_secs(((s.pcm.len() / s.rate.max(1)) as u64).saturating_add(3));
+        p.finish(wait);
+        return;
+    }
+    if std::env::args().nth(1).as_deref() == Some("play-wifi-ip") {
+        let raw_ip = std::env::args().nth(2).unwrap_or_else(|| "192.168.1.100".into());
+        let ip: std::net::Ipv4Addr = raw_ip.parse().unwrap_or_else(|e| {
+            eprintln!("bad ipv4 '{raw_ip}': {e}");
+            std::process::exit(1);
+        });
+        let port: u16 = std::env::args()
+            .nth(3)
+            .map(|p| {
+                p.parse().unwrap_or_else(|e| {
+                    eprintln!("bad port '{p}': {e}");
+                    std::process::exit(1);
+                })
+            })
+            .unwrap_or(8080);
+        let s = sounds::compose_wifi_connected_ip(ip, port, sounds::NATIVE_RATE).unwrap_or_else(|e| {
+            eprintln!("compose failed: {e}");
+            std::process::exit(1);
+        });
+        println!(
+            "wifi-ip={ip}:{port} rate={} samples={} dur={:.3}s",
+            s.rate,
+            s.pcm.len(),
+            s.pcm.len() as f64 / s.rate.max(1) as f64
+        );
+        let p = audio::Player::new(std::path::Path::new("/data/opt/jarvisd"), Box::new(|| 50), Box::new(|| 1.0));
+        if let Err(e) = p.start(s.rate) {
+            eprintln!("player start failed: {e}");
+            std::process::exit(1);
+        }
+        p.set_direct(s.native);
+        for chunk in s.pcm.chunks((s.rate / 5).max(1)) {
+            if let Err(e) = p.write(chunk) {
+                eprintln!("player write failed: {e}");
+                p.stop(true);
+                std::process::exit(1);
+            }
+        }
+        let wait = std::time::Duration::from_secs(((s.pcm.len() / s.rate.max(1)) as u64).saturating_add(4));
+        p.finish(wait);
+        return;
+    }
     jlog::init();
     let f = flags();
     // проверка слова на колонке без микрофона: jarvis wake-check -data /data/opt/jarvisd файл.wav…
@@ -232,6 +316,10 @@ fn info(store: &settings::Store) -> Value {
 async fn run(f: Flags, store: settings::Store) {
     let proxy = vpn::Proxy::new(store.clone());
     let music = Arc::new(music::Music::default());
+    {
+        let music = music.clone();
+        speakervol::set_duck_wanted(move || music.alice.lock().unwrap().playing() && !music.state().playing);
+    }
     let host_cell: Arc<std::sync::OnceLock<std::sync::Weak<plugins::Host>>> = Arc::default();
     let engine_cell: Arc<std::sync::OnceLock<std::sync::Weak<engine::Engine>>> = Arc::default();
     let svc = {
@@ -298,27 +386,28 @@ async fn run(f: Flags, store: settings::Store) {
                 let engine = engine_cell.clone();
                 Box::new(move |manifest, name, data| {
                     if manifest.id=="chatgpt" && name=="voice.event"{chatgpt::module_voice_event(data.clone());}
-                    if manifest.provides("spotify") {
-                        let was_playing = music.spotify_playing();
-                        music.spotify_event(name, data.clone());
-                        if !was_playing && music.spotify_playing() && let Some(e) = engine.get().and_then(std::sync::Weak::upgrade) {
-                            let music = music.clone();
-                            tokio::spawn(async move { music.spotify_started(&e.host).await; });
-                        }
-                    }
-                    if manifest.provides("youtube") {
-                        let was_playing = music.youtube_playing();
+                    if manifest.provides("youtube") || manifest.provides("music") || (manifest.id == "spotify" && manifest.provides("spotify")) {
+                        let previous = music.active_provider_id();
+                        let was_playing = music.state().playing;
                         let next = (name == "music.related_end").then(|| data.as_str().map(str::to_owned)).flatten();
-                        music.event(name, data);
+                        music.event_from(&manifest.id, name, data);
                         if let Some(e) = engine.get().and_then(std::sync::Weak::upgrade) {
                             if let Some(id) = next {
                                 tokio::spawn(e.offer_next(id));
-                            } else if !was_playing && music.youtube_playing() {
+                            } else if music.state().playing && music.active_provider_id().as_deref() == Some(manifest.id.as_str())
+                                && (!was_playing || previous.as_deref() != Some(manifest.id.as_str()))
+                            {
                                 let music = music.clone();
                                 let host = e.host.clone();
+                                let id = manifest.id.clone();
                                 tokio::spawn(async move {
-                                    if music.alice.lock().unwrap().playing() { let _ = music.alice_control("pause", &Value::Null).await; }
-                                    music.pause_spotify(&host).await;
+                                    if let Some(previous) = previous.filter(|p| p != &id)
+                                        && (previous == "spotify" || id == "spotify") {
+                                        music.pause_music_source(&host, &previous).await;
+                                    }
+                                    if music.alice.lock().unwrap().playing() {
+                                        let _ = music.alice_control("pause", &Value::Null).await;
+                                    }
                                 });
                             }
                         }
@@ -331,7 +420,7 @@ async fn run(f: Flags, store: settings::Store) {
     let host = plugins::Host::new(f.data.clone(), hooks);
     let _ = host_cell.set(Arc::downgrade(&host));
     {
-        let (host, proxy) = (host.clone(), proxy.clone());
+        let (host, proxy, store) = (host.clone(), proxy.clone(), store.clone());
         let installing = std::env::var_os("JARVIS_INSTALL_MODULE").is_some();
         if installing {
             host.load().await;
@@ -342,6 +431,7 @@ async fn run(f: Flags, store: settings::Store) {
             }
             tokio::spawn(proxy.run(host.clone()));
             host.clone().restore_pending_plugins().await;
+            vpn_sub::revalidate_cached_tcp_tls(&host, &store).await;
         });
     }
     {
@@ -392,18 +482,19 @@ async fn run(f: Flags, store: settings::Store) {
         let l = led::Leds::new(Box::new(move || st.led_for()));
         let st_clock = store.clone();
         l.set_clock_source(Box::new(move || {
-            st_clock.with(|s| {
-                if s.standalone_clock || s.standalone_no_alice {
-                    let now = s.now();
-                    Some((now.hour() as u8, now.minute() as u8))
-                } else {
-                    None
-                }
-            })
+            let local_clock = st_clock.with(|s| s.standalone_clock || s.standalone_no_alice);
+            // Режим без Алисы вступает в силу при запуске. Пока работает штатный
+            // голосовой процесс Алисы, он продолжает рисовать часы и должен сохранять управление.
+            if !local_clock || alice::voice_daemon_running() {
+                return None;
+            }
+            let now = st_clock.with(|s| s.now());
+            Some((now.hour() as u8, now.minute() as u8))
         }));
         l
     };
     let timers = timers::Timers::open(f.data.join("timers.json"));
+    vqe_ctl::ensure_station_helpers(&f.data);
     let bio = Arc::new(bio::BioStore::open(&f.data));
     let raw_mic = audio::spawn_raw_mic(f.mic.with_file_name("raw_mic.sock"));
     tokio::spawn(chatgpt::warm_loop(host.clone(), store.clone()));
@@ -431,19 +522,28 @@ async fn run(f: Flags, store: settings::Store) {
     tools.timers = Some(timers.clone());
     for (target, queue) in [(&mut tools.music, false), (&mut tools.music_queue, true)] {
         let (music, host) = (music.clone(), host.clone());
-        *target = Some(Arc::new(move |q| {
+        *target = Some(Arc::new(move |q, source| {
             let (music, host) = (music.clone(), host.clone());
-            Box::pin(async move { music.play(&host, &q, queue).await })
+            Box::pin(async move { music.play_with_source(&host, &q, source.as_deref(), queue).await })
         }));
     }
     tools.music_ctl = Some({
         let (music, host) = (music.clone(), host.clone());
         Arc::new(move |text| {
             let (music, host) = (music.clone(), host.clone());
-            Box::pin(async move { music.control(&host, &text).await.unwrap_or_else(|| "Сейчас музыка не играет или команда не распознана.".into()) })
+            Box::pin(async move { music.control(&host, &text).await.unwrap_or_else(|| "Команда НЕ выполнена: музыка не играет или команда не распознана. Не говори, что выключил. Чтобы выключить, передай command «стоп»; пауза — «пауза»; дальше — «продолжи».".into()) })
         })
     });
     tools.music_fast=Some({let (music,host)=(music.clone(),host.clone());Arc::new(move|text|{let (music,host)=(music.clone(),host.clone());Box::pin(async move{music.control(&host,&text).await})})});
+    tools.set_default_alarm_music = Some({
+        let (music, host, store, data) = (music.clone(), host.clone(), store.clone(), f.data.clone());
+        Arc::new(move || {
+            let (music, host, store, data) = (music.clone(), host.clone(), store.clone(), data.clone());
+            Box::pin(async move {
+                music::set_current_track_as_default_alarm(&music, &host, &store, &data).await
+            })
+        })
+    });
     tools.music_cancel = Some({
         let (music, host) = (music.clone(), host.clone());
         Arc::new(move || {
@@ -470,6 +570,14 @@ async fn run(f: Flags, store: settings::Store) {
         raw_mic,
     );
     #[cfg(unix)]
+    speakervol::restore_saved_volume(&f.data, !store.with(|s| s.standalone_no_alice));
+    #[cfg(unix)]
+    if store.with(|s| s.standalone_no_alice) {
+        led::clear_boot_ring();
+    }
+    #[cfg(unix)]
+    bluetooth::keep_name(store.clone());
+    #[cfg(unix)]
     speakervol::watch_night(store.clone(), engine.leds.clone());
     quasar_state::spawn(music.clone());
     let _ = engine_cell.set(Arc::downgrade(&engine));
@@ -477,11 +585,28 @@ async fn run(f: Flags, store: settings::Store) {
         let st = store.clone();
         let e_weak = Arc::downgrade(&engine);
         let tm_ring = timers.clone();
+        let e_prep = Arc::downgrade(&engine);
+        timers.set_on_reminder(Box::new(move |item| {
+            let e_prep = e_prep.clone();
+            std::thread::Builder::new()
+                .name("reminder-tts".into())
+                .stack_size(512 * 1024)
+                .spawn(move || {
+                    if let Some(e) = e_prep.upgrade() {
+                        e.prepare_reminder(&item);
+                    }
+                })
+                .ok();
+        }));
         timers.start(
             move || st.with(|s| s.now()),
             move |item| {
                 log::info!("таймер/будильник сработал: {:?} «{}»", item.kind, item.label);
                 let Some(e) = e_weak.upgrade() else { return };
+                if item.kind == timers::Kind::Reminder {
+                    e.remind(&item);
+                    return;
+                }
                 while tm_ring.is_ringing() && e.talking() {
                     std::thread::sleep(std::time::Duration::from_millis(200));
                 }
@@ -489,8 +614,45 @@ async fn run(f: Flags, store: settings::Store) {
                     return;
                 }
                 e.leds.set(led::Mode::Alarm);
+                let alarm_ramp = (item.kind == timers::Kind::Alarm).then(|| {
+                    engine::AlarmRamp::start(
+                        tm_ring.clone(),
+                        item.effective_volume(),
+                        item.fade_in_s,
+                    )
+                });
+                let ramp_handle = alarm_ramp.as_ref().map(|r| r.handle());
+                if item.kind == timers::Kind::Alarm {
+                    let stream_url = if !item.stream_url.trim().is_empty() {
+                        item.stream_url.clone()
+                    } else if !crate::sounds::has_custom_alarm_sound_for(&e.data, Some(&item.id)) {
+                        e.store.with(|s| s.alarm_stream_url.clone())
+                    } else {
+                        String::new()
+                    };
+                    if !stream_url.trim().is_empty()
+                        && let Some(ramp) = ramp_handle.as_ref()
+                        && e.play_alarm_stream(&stream_url, ramp)
+                    {
+                        if !e.talking() {
+                            e.leds.set(led::Mode::Off);
+                        }
+                        return;
+                    }
+                }
                 while tm_ring.is_ringing() {
-                    e.play_sound(sounds::Sound::Timer);
+                    if item.kind == timers::Kind::Alarm
+                        && e.play_custom_alarm_for(Some(&item.id), ramp_handle.as_ref())
+                    {
+                        for _ in 0..5 {
+                            if !tm_ring.is_ringing() {
+                                break;
+                            }
+                            std::thread::sleep(std::time::Duration::from_millis(120));
+                        }
+                        continue;
+                    }
+                    e.play_timer_chime(ramp_handle.as_ref());
                     for _ in 0..8 {
                         if !tm_ring.is_ringing() {
                             break;
@@ -498,6 +660,7 @@ async fn run(f: Flags, store: settings::Store) {
                         std::thread::sleep(std::time::Duration::from_millis(120));
                     }
                 }
+                drop(alarm_ramp);
                 if !e.talking() {
                     e.leds.set(led::Mode::Off);
                 }
@@ -506,48 +669,84 @@ async fn run(f: Flags, store: settings::Store) {
     }
     {
         let e = Arc::downgrade(&engine);
-        music::volume_loop(music, host.clone(), move || e.upgrade().is_some_and(|e| e.talking() || e.player.playing()));
+        let e_mvol = Arc::downgrade(&engine);
+        let e_scale = Arc::downgrade(&engine);
+        let vol_store = store.clone();
+        music::volume_loop(
+            music.clone(),
+            host.clone(),
+            move || e.upgrade().is_some_and(|e| e.ducks_music()),
+            move || {
+                let base = vol_store.with(|s| s.music_volume);
+                e_mvol.upgrade().map_or(base, |e| e.alarm_music_volume(base))
+            },
+            move || e_scale.upgrade().map_or(1.0, |e| e.alarm_music_gain_scale()),
+        );
+        let e = Arc::downgrade(&engine);
+        music::alice_duck_loop(music, move || e.upgrade().is_some_and(|e| e.ducks_music()));
     }
     memory.set_summarizer(Some(engine.summarizer()));
     engine.run(det);
     let app = web::Web::new(store.clone(), host.clone(), proxy, f.data.clone(), engine, timers, bio);
+    app.wifi_setup.spawn_boot_watchdog();
     #[cfg(unix)]
     {
         let app = app.clone();
         buttons::watch_actions(move |act| match act {
             buttons::ButtonAction::PasswordReset => web::buttons_reset(&app),
+            buttons::ButtonAction::WifiSetup => {
+                if app.engine.mic.is_muted() {
+                    app.engine.mic.set_muted(false);
+                    app.engine.leds.set_muted(false);
+                    let _ = speakervol::set_mute(false);
+                    log::info!("кнопка: снял mute микрофона перед настройкой Wi-Fi");
+                }
+                let mgr = app.wifi_setup.clone();
+                app.engine.rt.spawn(async move {
+                    mgr.toggle_from_button().await;
+                });
+            }
             buttons::ButtonAction::MuteToggle => {
-                if app.engine.dismiss_timer("кнопка") {
+                if app.engine.timers.is_ringing() {
+                    app.engine.dismiss_timer_button("кнопка");
                     return;
                 }
                 let muted = !app.engine.mic.is_muted();
                 app.engine.mic.set_muted(muted);
                 app.engine.leds.set_muted(muted);
                 let _ = speakervol::set_mute(muted);
+                log::info!("кнопка: микрофон {}", if muted { "выключен (mute)" } else { "включён" });
             }
             buttons::ButtonAction::PlayPause => {
-                if app.engine.dismiss_timer("кнопка") {
+                if app.engine.timers.is_ringing() {
+                    app.engine.dismiss_timer_button("кнопка");
                     return;
                 }
                 let rt = app.engine.rt.clone();
                 let app = app.clone();
                 rt.spawn(async move {
+                    // Телефон по Bluetooth — как на наушниках; иначе музыка Джарвиса.
+                    let busy = app.engine.music_playing() || app.engine.music.paused_recently();
+                    let bt = tokio::task::spawn_blocking(move || bluetooth::media_button(busy)).await.ok().flatten();
+                    if let Some(op) = bt {
+                        log::info!("кнопка: Bluetooth-устройство — {}", if op == "pause" { "пауза" } else { "продолжить" });
+                        return;
+                    }
                     app.engine.music.pause_button(&app.plugins).await;
                 });
             }
             buttons::ButtonAction::VolumeUp | buttons::ButtonAction::VolumeDown => {
                 if app.store.with(|s| s.standalone_no_alice) || !speakervol::is_alice_available() {
                     let delta = if act == buttons::ButtonAction::VolumeUp { 1 } else { -1 };
-                    let next = (speakervol::speaker_volume().unwrap_or(5) + delta).clamp(0, 10);
-                    let _ = speakervol::set_alice_volume(next);
-                    app.engine.leds.flash_volume(next);
+                    let next = speakervol::step_volume(delta);
+                    app.engine.volume_button_feedback(next);
                 }
             }
             buttons::ButtonAction::BluetoothPair => {
                 let app = app.clone();
                 std::thread::spawn(move || match bluetooth::enable_pairing(None) {
                     Ok(msg) => {
-                        app.engine.leds.show(led::Mode::Thinking, "#2563eb", 70, std::time::Duration::from_secs(4));
+                        app.engine.leds.flash_bluetooth();
                         log::info!("bluetooth: {msg}");
                     }
                     Err(e) => log::info!("bluetooth: {e}"),

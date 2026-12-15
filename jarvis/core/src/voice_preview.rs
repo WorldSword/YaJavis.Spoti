@@ -23,7 +23,7 @@ pub(super) const WAKE_REPLY_INSTRUCTIONS: &str =
     "Ты записываешь короткие голосовые отклики на обращение. На каждый пришедший текст сразу коротко, живо и дословно произнеси вслух ровно эту фразу (даже если это одно слово или междометие вроде «Да?», «М?», «Хм?»). Ничего не добавляй, не комментируй и не задавай вопросов.";
 const MAGIC: &[u8; 4] = b"YVP1";
 const HEADER: usize = 12;
-const MAX_SECONDS: usize = 10;
+const MAX_SECONDS: usize = 20;
 const MAX_FILE: usize = HEADER + 2 * 48_000 * MAX_SECONDS;
 const CACHE_BUDGET: u64 = 4 << 20;
 
@@ -196,6 +196,9 @@ pub(crate) struct Request {
     tts_model: String,
     #[serde(default)]
     live_model: String,
+    /// Проба из полного каталога голосов: не читать и не писать кеш образцов.
+    #[serde(default)]
+    no_cache: bool,
 }
 
 impl Request {
@@ -265,11 +268,20 @@ impl Request {
         } else {
             self.voice
         };
+        // Русские голоса есть только у Gemini 4 — пробу ими делаем на ней, чтобы был слышен сам голос.
+        let live_model = if engine == "gemini"
+            && crate::gemini::is_catalog_voice(&voice)
+            && !crate::gemini::has_voice_catalog(&self.live_model)
+        {
+            "gemini-4-live".into()
+        } else {
+            self.live_model
+        };
         Ok(Profile {
             mode: "live".into(),
             tts_voice: voice.clone(),
             tts_model: self.tts_model,
-            live_model: self.live_model,
+            live_model,
             web_search: false,
             engine,
             voice,
@@ -337,13 +349,14 @@ impl Sample {
 impl Engine {
     /// Returns true when the sample was played from disk.
     pub(crate) async fn preview(self: Arc<Self>, request: Request) -> Result<bool, String> {
+        let use_cache = !request.no_cache;
         let profile = request.profile()?;
         let seq = self.previews.generation.fetch_add(1, Ordering::SeqCst) + 1;
         self.previews.begin(seq, &profile.engine, &profile.voice);
         let epoch = self.speech_epoch.load(Ordering::SeqCst);
         let engine = self.clone();
         let result =
-            tokio::task::spawn_blocking(move || engine.preview_blocking(profile, seq, epoch))
+            tokio::task::spawn_blocking(move || engine.preview_blocking(profile, seq, epoch, use_cache))
                 .await
                 .map_err(|_| "Проверка голоса прервана".to_string())?;
         self.previews.finish(seq, &result);
@@ -358,7 +371,7 @@ impl Engine {
         self.previews.cancel();
     }
 
-    fn preview_blocking(&self, profile: Profile, seq: u64, epoch: u64) -> Result<bool, String> {
+    fn preview_blocking(&self, profile: Profile, seq: u64, epoch: u64, use_cache: bool) -> Result<bool, String> {
         let _serial = self.previews.player.lock().unwrap();
         let cancelled = || {
             self.previews.generation.load(Ordering::SeqCst) != seq
@@ -389,13 +402,16 @@ impl Engine {
         self.previews.phase(seq, "checking_cache", false);
         let directory = self.data.join("voice-samples");
         let path = directory.join(cache_name(&profile));
-        let cached = Sample::read(&path);
+        let cached = if use_cache { Sample::read(&path) } else { None };
         let from_cache = cached.is_some();
         let sample = match cached {
             Some(sample) => sample,
             None => {
                 self.previews.phase(seq, "connecting", false);
                 let settings = self.store.get();
+                if profile.is_classic() && profile.effective_tts_engine() == "none" {
+                    return Err("Озвучка отключена (выбран режим «Без озвучки»)".into());
+                }
                 let missing = crate::engine::tts_missing(&self.host, &settings, &profile);
                 if !missing.is_empty() {
                     return Err(missing);
@@ -416,7 +432,7 @@ impl Engine {
         };
         self.previews.phase(seq, "playing", from_cache);
         self.play_preview(&sample, &cancelled)?;
-        if !from_cache {
+        if !from_cache && use_cache {
             if let Err(error) = fs::create_dir_all(&directory)
                 .and_then(|()| crate::settings::write_atomic(&path, &sample.encode(), 0o600))
             {
@@ -490,6 +506,7 @@ impl Engine {
                     store: if allow_failover { Some(self.store.clone()) } else { None },
                     proxy: Some(self.proxy.clone()),
                     allow_failover,
+                    eleven_fallbacks: Vec::new(),
                 },
             ),
         }
@@ -631,7 +648,7 @@ pub(super) fn capture_phrase(
         }
         if last_audio.is_some() {
             if sample.pcm.len() + pcm.len() > sample.rate * MAX_SECONDS {
-                return Err("Проба голоса длиннее 10 секунд".into());
+                return Err("Фраза длиннее 20 секунд".into());
             }
             sample.pcm.extend(pcm);
         }
@@ -698,7 +715,12 @@ fn sample_name_inner(profile: &Profile, phrase: &str, version: Option<&str>) -> 
     format!("{}.pcm", hex::encode(Sha256::digest(data)))
 }
 
-pub(super) fn prune(directory: &Path, newest: &Path, budget: u64) {
+pub(super) fn prune_keeping(
+    directory: &Path,
+    newest: &Path,
+    keep: &std::collections::HashSet<std::ffi::OsString>,
+    budget: u64,
+) {
     let Ok(entries) = fs::read_dir(directory) else {
         return;
     };
@@ -710,18 +732,24 @@ pub(super) fn prune(directory: &Path, newest: &Path, budget: u64) {
             if !info.is_file() || path.extension()? != "pcm" {
                 return None;
             }
-            Some((path == newest, info.modified().ok()?, info.len(), path))
+            let pinned = path == newest
+                || path.file_name().is_some_and(|name| keep.contains(name));
+            Some((pinned, info.modified().ok()?, info.len(), path))
         })
         .collect();
     files.sort_unstable();
-    let mut kept = 0;
-    for (_, _, size, path) in files.into_iter().rev() {
-        if kept + size <= budget {
-            kept += size;
+    let mut kept = 0u64;
+    for (pinned, _, size, path) in files.into_iter().rev() {
+        if pinned || kept + size <= budget {
+            kept = kept.saturating_add(size);
         } else if fs::remove_file(path).is_err() {
-            kept += size;
+            kept = kept.saturating_add(size);
         }
     }
+}
+
+pub(super) fn prune(directory: &Path, newest: &Path, budget: u64) {
+    prune_keeping(directory, newest, &std::collections::HashSet::new(), budget);
 }
 
 #[cfg(test)]

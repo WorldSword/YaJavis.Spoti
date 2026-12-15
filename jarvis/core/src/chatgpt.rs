@@ -95,6 +95,8 @@ pub struct ChatGptSession {
     done: (Mutex<bool>, Condvar),
     created:Instant,
     first_audio:AtomicBool,
+    /// Тайминги текущей реплики: конец фразы хозяина, первый текст ответа, был ли уже голос.
+    turn:Mutex<TurnTiming>,
     last_input: Mutex<Option<Instant>>,
     proxy: Option<Arc<crate::vpn::Proxy>>,
     last_failure: Mutex<Option<crate::voice_error::VoiceFailure>>,
@@ -131,7 +133,7 @@ impl ChatGptSession {
             cancelled: AtomicBool::new(false),
             wake: tokio::sync::Notify::new(),
             done: (Mutex::new(false), Condvar::new()),
-            created:Instant::now(),first_audio:AtomicBool::new(false),last_input:Mutex::default(),
+            created:Instant::now(),first_audio:AtomicBool::new(false),turn:Mutex::default(),last_input:Mutex::default(),
             proxy: o.proxy,
             last_failure: Mutex::new(None),
         });
@@ -278,6 +280,9 @@ impl ChatGptSession {
 }
 
 impl Session for ChatGptSession {
+    fn voice_barge_in(&self) -> bool {
+        false
+    }
     fn feed(&self, pcm: &[i16]) {
         if !self.first_audio.load(Ordering::Relaxed)
             && pcm.chunks(320).any(|frame| frame.iter().filter(|v| v.unsigned_abs() > 220).count() >= 24)
@@ -324,6 +329,13 @@ impl Session for ChatGptSession {
     }
 }
 
+#[derive(Default)]
+struct TurnTiming {
+    user_at: Option<Instant>,
+    bot_at: Option<Instant>,
+    voice_logged: bool,
+}
+
 /// Событие голосовой сессии от плагина chatgpt.
 pub fn module_voice_event(p: Value) {
     let id = p.get("id").or(p.get("ID")).and_then(Value::as_str).unwrap_or("");
@@ -336,10 +348,36 @@ pub fn module_voice_event(p: Value) {
     let text = value.as_str().unwrap_or("");
     match kind {
         "speech_started" => s.dialog.heard_input(Instant::now()),
-        "user" if p.get("final").or(p.get("Final")).and_then(Value::as_bool) == Some(true) => s.dialog.on_user_final(text),
+        "user" if p.get("final").or(p.get("Final")).and_then(Value::as_bool) == Some(true) => {
+            *s.turn.lock().unwrap() = TurnTiming { user_at: Some(Instant::now()), ..Default::default() };
+            s.dialog.on_user_final(text)
+        }
         "user" => s.dialog.on_user(text),
-        "bot" => s.dialog.on_bot(text),
+        "bot" => {
+            {
+                let mut turn = s.turn.lock().unwrap();
+                if turn.bot_at.is_none() && !turn.voice_logged && !text.trim().is_empty() {
+                    turn.bot_at = Some(Instant::now());
+                }
+            }
+            s.dialog.on_bot(text)
+        }
         "heard" => {
+            {
+                // Текст ответа и голос идут разными путями (канал событий и RTP): меряем, насколько
+                // голос отстаёт от текста, чтобы отличать медленный сервер от задержки на колонке.
+                let mut turn = s.turn.lock().unwrap();
+                if !turn.voice_logged && (turn.user_at.is_some() || turn.bot_at.is_some()) {
+                    turn.voice_logged = true;
+                    let now = Instant::now();
+                    let secs = |t: Option<Instant>| t.map_or("—".to_string(), |t| format!("{:.2} с", now.duration_since(t).as_secs_f64()));
+                    log::info!(
+                        "ChatGPT: реплика — голос через {} после расшифровки хозяина, через {} после первого текста ответа",
+                        secs(turn.user_at),
+                        secs(turn.bot_at)
+                    );
+                }
+            }
             s.dialog.heard_voice();
             if !s.first_audio.swap(true,Ordering::Relaxed) {
                 log::info!("ChatGPT: первый голос через {:.2} с от открытия сессии",s.created.elapsed().as_secs_f64());
@@ -352,11 +390,17 @@ pub fn module_voice_event(p: Value) {
             s.dialog.set_model(text);
             log::info!("ChatGPT: сервер сообщил модель {}", clip_error(text));
         },
-        "working" => s.dialog.working(value.as_i64().unwrap_or(0) as i32),
+        "working" => {
+            let delta = value.as_i64().unwrap_or(0) as i32;
+            if delta > 0 {
+                s.dialog.note_tool_call();
+            }
+            s.dialog.working(delta);
+        }
         "limit" => {
             let secs = value.as_i64().unwrap_or(60).clamp(1, 86400);
             LIMITED_UNTIL.store(unix() + secs, Ordering::Relaxed);
-            let msg = format!("ChatGPT ограничил голосовые звонки аккаунта (429). Повторите через {} мин.", (secs + 59) / 60);
+            let msg = format!("ChatGPT ограничил голосовые звонки аккаунта (429) [retry={secs}s]");
             *s.last_failure.lock().unwrap() = Some(crate::voice_error::classify(
                 "chatgpt",
                 crate::voice_error::Stage::Stream,
@@ -404,20 +448,27 @@ pub async fn brain_request(params: Value) -> Result<Value, String> {
     let session = s.clone();
     drop(s);
     let t0 = Instant::now();
-    let r = match tokio::time::timeout(Duration::from_secs(45), brain(full_task)).await {
+    log::info!("ChatGPT: делегирование в бэкенд ({} симв.)", raw_task.chars().count());
+    let r = match tokio::time::timeout(Duration::from_secs(55), brain(full_task)).await {
         Ok(Ok(reply)) => {
+            if session.dialog.stop_requested() {
+                return Ok(Value::String(String::new()));
+            }
+            let mut reply_text = reply.text;
             if reply.close_dialog
                 && !crate::music::wants_keep_talking(&user_text)
                 && !crate::music::wants_keep_talking(&raw_task)
             {
-                session.dialog.on_bot_note(&reply.text);
-                session.dialog.mute();
-                session.dialog.request_close();
+                session.dialog.on_bot_note(&reply_text);
+                session.dialog.request_close_after_reply();
+                reply_text = format!(
+                    "{reply_text} Музыка уже играет, разговор сразу закроется. Если голосом уже сказал, что включаешь, не повторяйся — подтверди 1–2 словами («Включил», «Готово», «Всё, сделал»), без повтора плейлиста, источника и названия трека и без вопросов."
+                );
             }
-            Ok(Value::String(reply.text))
+            Ok(Value::String(reply_text))
         }
         Ok(Err(e)) => Err(e),
-        Err(_) => Err("бэкенд не ответил за 45 с".into()),
+        Err(_) => Err("бэкенд не ответил за 55 с".into()),
     };
     match &r {
         Ok(_) => log::info!("бэкенд ответил за {:.2} с", t0.elapsed().as_secs_f64()),
@@ -463,6 +514,23 @@ pub async fn ask_codex_with_history(host: &Host, auth: Value, p: &Profile, instr
         .map(|reply| reply.text)
 }
 
+fn recover_after_tools(
+    executed: &[String],
+    music_turn: &crate::music::MusicTurnTracker,
+) -> Option<BrainReply> {
+    let parts: Vec<&str> = executed
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if parts.is_empty() {
+        return None;
+    }
+    let text = parts.join(" ");
+    let close_dialog = music_turn.should_close(&text);
+    Some(BrainReply { text, close_dialog })
+}
+
 pub async fn ask_codex_with_history_detail(host: &Host, auth: Value, p: &Profile, instructions: &str, history: &[crate::llm::Turn], text: &str, tools: Option<&Tools>, mut defs: Vec<Value>) -> Result<BrainReply, String> {
     let model = if p.effective_llm_model().is_empty() { BACKEND_MODELS[0].to_string() } else { p.effective_llm_model().to_string() };
     let effort = effort(&model, &p.effort);
@@ -475,16 +543,54 @@ pub async fn ask_codex_with_history_detail(host: &Host, auth: Value, p: &Profile
     }).collect();
     input.push(json!({"type": "message", "role": "user", "content": [{"type": "input_text", "text": text}]}));
     let session = new_id();
+    let started = Instant::now();
+    let mut executed: Vec<String> = Vec::new();
     let mut music_turn = crate::music::MusicTurnTracker::default();
     for _ in 0..5 {
-        let n = host.provider("chatgpt")?;
+        let step_timeout = if executed.is_empty() {
+            Duration::from_secs(60)
+        } else {
+            let rem = Duration::from_secs(40).saturating_sub(started.elapsed());
+            if rem < Duration::from_secs(3) {
+                if let Some(reply) = recover_after_tools(&executed, &music_turn) {
+                    log::warn!(
+                        "подписка: не осталось времени на повторный ответ после инструмента ({:.2} с) — возвращаю итог инструмента",
+                        started.elapsed().as_secs_f64()
+                    );
+                    return Ok(reply);
+                }
+            }
+            rem.min(Duration::from_secs(18))
+        };
+        let n = match host.provider("chatgpt") {
+            Ok(n) => n,
+            Err(e) => {
+                if let Some(reply) = recover_after_tools(&executed, &music_turn) {
+                    log::warn!("подписка: ошибка провайдера после выполнения инструмента ({e}) — возвращаю итог инструмента");
+                    return Ok(reply);
+                }
+                return Err(e);
+            }
+        };
         let body = json!({"model": model, "instructions": instructions, "input": input, "tools": defs, "tool_choice": "auto",
             "parallel_tool_calls": false, "reasoning": {"effort": effort}, "store": false, "stream": true, "include": []});
-        let r = n.request("codex.request", json!({"auth": auth, "session": session, "body": body}), Duration::from_secs(60)).await?;
+        let r = match n.request("codex.request", json!({"auth": auth, "session": session, "body": body}), step_timeout).await {
+            Ok(r) => r,
+            Err(e) => {
+                if let Some(reply) = recover_after_tools(&executed, &music_turn) {
+                    log::warn!("подписка: ошибка ответа после выполнения инструмента ({e}) — возвращаю итог инструмента");
+                    return Ok(reply);
+                }
+                return Err(e);
+            }
+        };
         let answer = r.get("answer").or(r.get("Answer")).and_then(Value::as_str).unwrap_or("").trim().to_string();
         let calls = r.get("calls").or(r.get("Calls")).and_then(Value::as_array).cloned().unwrap_or_default();
         if calls.is_empty() {
             if answer.is_empty() {
+                if let Some(reply) = recover_after_tools(&executed, &music_turn) {
+                    return Ok(reply);
+                }
                 return Err("модель ничего не ответила".into());
             }
             let close_dialog = music_turn.should_close(&answer);
@@ -513,11 +619,18 @@ pub async fn ask_codex_with_history_detail(host: &Host, auth: Value, p: &Profile
                     format!("Не успел: инструмент не ответил за {limit} с.")
                 }
             };
+            executed.push(result.clone());
             music_turn.observe_tool(name, args, &result);
+            if name == "end_conversation" && tools.is_stop_requested() {
+                return Ok(BrainReply { text: String::new(), close_dialog: false });
+            }
             log::info!("подписка: {name}({args}) → {result}");
             if full_output.is_none(){input.push(json!({"type": "function_call", "name": c["name"], "arguments": c["arguments"], "call_id": c["call_id"]}));}
             input.push(json!({"type": "function_call_output", "call_id": c["call_id"], "output": result}));
         }
+    }
+    if let Some(reply) = recover_after_tools(&executed, &music_turn) {
+        return Ok(reply);
     }
     Err("модель не закончила за 5 шагов".into())
 }
@@ -585,5 +698,20 @@ mod tests {
         });
         let _ = sess;
 
+    }
+
+    #[test]
+    fn recover_after_tools_preserves_smartlife_and_youtube_results() {
+        let mut tracker = crate::music::MusicTurnTracker::default();
+        assert!(super::recover_after_tools(&[], &tracker).is_none());
+
+        let reply = super::recover_after_tools(&["Готово: «Шторы».".into()], &tracker).unwrap();
+        assert_eq!(reply.text, "Готово: «Шторы».");
+        assert!(!reply.close_dialog);
+
+        tracker.observe_tool("play_music", r#"{"query":"track"}"#, "Включил с YouTube: Track.");
+        let music_reply = super::recover_after_tools(&["Включил с YouTube: Track.".into()], &tracker).unwrap();
+        assert_eq!(music_reply.text, "Включил с YouTube: Track.");
+        assert!(music_reply.close_dialog);
     }
 }

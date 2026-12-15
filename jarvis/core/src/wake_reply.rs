@@ -24,7 +24,14 @@ pub(super) const PHRASES: &[&str] = &[
     "Хм?",
     "М?",
 ];
-pub(super) const FOLLOW_ON_GAP: Duration = Duration::from_millis(70);
+/// Сколько тишины после слова ждать перед откликом: микрофон отдаёт кадры по 80 мс,
+/// за это время слитное «Джарвис, выключи свет» успевает показать, что фраза продолжается.
+pub(super) enum WakeCue {
+    Voice(voice_preview::Sample),
+    Alice,
+}
+
+pub(super) const FOLLOW_ON_GAP: Duration = Duration::from_millis(150);
 const MAX_REPLY: Duration = Duration::from_millis(1400);
 const CACHE_BUDGET: u64 = 2 << 20;
 
@@ -67,6 +74,16 @@ fn identity(profile: &Profile) -> (&str, &str, &str, &str) {
     (engine, voice, model, &profile.tts_model)
 }
 
+fn profile_by_id(settings: &Settings, id: &str) -> Profile {
+    let id = id.trim();
+    settings
+        .profiles
+        .iter()
+        .find(|p| !id.is_empty() && p.id == id)
+        .cloned()
+        .unwrap_or_else(|| settings.active_profile())
+}
+
 fn identity_key(profile: &Profile) -> String {
     let (engine, voice, model, tts_model) = identity(profile);
     format!("{engine}|{voice}|{model}|{tts_model}")
@@ -92,15 +109,27 @@ fn count_ready(directory: &Path, profile: &Profile) -> usize {
         .count()
 }
 
+fn tts_missing_for_replies(host: &crate::plugins::Host, settings: &Settings, profile: &Profile) -> String {
+    if profile.is_classic() && profile.effective_tts_engine() == "none" {
+        return "Озвучка отключена (выбран режим «Без озвучки»)".into();
+    }
+    crate::engine::tts_missing(host, settings, profile)
+}
+
 impl Engine {
     /// Текущий статус кеша и ручной генерации быстрых откликов для активного ассистента.
     pub fn wake_reply_status(&self) -> Value {
+        self.wake_reply_status_for("")
+    }
+
+    /// Статус откликов для профиля по ID (пусто или неизвестный ID — активный профиль).
+    pub fn wake_reply_status_for(&self, profile_id: &str) -> Value {
         let settings = self.store.get();
-        let profile = settings.active_profile();
+        let profile = profile_by_id(&settings, profile_id);
         let (engine, voice, model, _) = identity(&profile);
         let dir = self.data.join("wake-replies");
         let ready = count_ready(&dir, &profile);
-        let missing = crate::engine::tts_missing(&self.host, &settings, &profile);
+        let missing = tts_missing_for_replies(&self.host, &settings, &profile);
         let running = self.wake_replies.running.load(Ordering::Acquire);
         let id_key = identity_key(&profile);
         let st = self.wake_replies.state.lock().unwrap();
@@ -118,15 +147,16 @@ impl Engine {
             "error_code": if same_profile { &st.error_code } else { "" },
             "can_generate": missing.is_empty(),
             "missing": missing,
+            "profile": profile.id,
         })
     }
 
     /// Явный запуск генерации недостающих фраз по команде из панели.
     /// Без фоновых циклов и без прожига запасных ключей: при первом лимите сразу стоп.
-    pub fn start_wake_reply_generation(self: &Arc<Self>) -> Result<Value, String> {
+    pub fn start_wake_reply_generation(self: &Arc<Self>, profile_id: &str) -> Result<Value, String> {
         let settings = self.store.get();
-        let profile = settings.active_profile();
-        let missing = crate::engine::tts_missing(&self.host, &settings, &profile);
+        let profile = profile_by_id(&settings, profile_id);
+        let missing = tts_missing_for_replies(&self.host, &settings, &profile);
         if !missing.is_empty() {
             return Err(missing);
         }
@@ -153,7 +183,7 @@ impl Engine {
             })
             .collect();
         if pending.is_empty() {
-            return Ok(self.wake_reply_status());
+            return Ok(self.wake_reply_status_for(&profile.id));
         }
         if self
             .wake_replies
@@ -177,6 +207,8 @@ impl Engine {
         }
 
         let engine = self.clone();
+        let profile_id = profile.id.clone();
+        let status_id = profile.id.clone();
         std::thread::Builder::new()
             .name("wake-reply-gen".into())
             .stack_size(512 * 1024)
@@ -192,7 +224,7 @@ impl Engine {
                     engine.wake_replies.generation.load(Ordering::SeqCst) != gen_id
                         || engine.talking()
                         || engine.player.playing()
-                        || engine.store.with(|s| identity_key(&s.active_profile()) != id_key)
+                        || engine.store.with(|s| identity_key(&profile_by_id(s, &profile_id)) != id_key)
                 };
                 log::info!(
                     "Отклики на активацию: начинаю генерацию {} недостающих фраз (уже готово {initial_ready} из {}, движок={})",
@@ -242,16 +274,16 @@ impl Engine {
             })
             .map_err(|e| format!("не запустить поток генерации: {e}"))?;
 
-        Ok(self.wake_reply_status())
+        Ok(self.wake_reply_status_for(&status_id))
     }
 
     pub fn cancel_wake_reply_generation(&self) {
         self.wake_replies.generation.fetch_add(1, Ordering::SeqCst);
     }
 
-    pub fn clear_wake_reply_cache(&self) -> usize {
+    pub fn clear_wake_reply_cache(&self, profile_id: &str) -> usize {
         self.cancel_wake_reply_generation();
-        let profile = self.store.with(|s| s.active_profile());
+        let profile = self.store.with(|s| profile_by_id(s, profile_id));
         let dir = self.data.join("wake-replies");
         let mut removed = 0;
         for &phrase in PHRASES {
@@ -315,21 +347,43 @@ impl Engine {
         let mut skipped = 0usize;
         let mut consecutive_timeouts = 0usize;
         let mut last_skip_err = String::new();
+        // Бесплатный ElevenLabs держит один ответ на разговор: следующую фразу в ту же сессию
+        // он отклоняет («Conversation already has an active response»). Поэтому каждая фраза — в
+        // своей сессии, а предыдущую закрываем и даём серверу её отпустить.
+        let fresh_session = profile.engine.starts_with("eleven");
         let pacing = if profile.engine == "gemini" {
             Duration::from_millis(750)
+        } else if fresh_session {
+            Duration::from_millis(900)
         } else {
             Duration::from_millis(150)
         };
+        let wait = |d: Duration| -> Result<(), (String, String)> {
+            let wait_until = Instant::now() + d;
+            while Instant::now() < wait_until {
+                if cancelled() {
+                    return Err(("cancelled".into(), INTERRUPTED.into()));
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Ok(())
+        };
+        let mut retried = false;
+        let mut reopen = false; // сессия уже закрыта, перед фразой открыть новую
         let result = (|| {
-            for (idx, (phrase, path)) in pending.iter().enumerate() {
-                if idx > 0 {
-                    let wait_until = Instant::now() + pacing;
-                    while Instant::now() < wait_until {
-                        if cancelled() {
-                            return Err(("cancelled".into(), INTERRUPTED.into()));
-                        }
-                        std::thread::sleep(Duration::from_millis(50));
+            let mut idx = 0usize;
+            while idx < pending.len() {
+                let (phrase, path) = &pending[idx];
+                if idx > 0 && !reopen {
+                    if fresh_session {
+                        session.close();
+                        reopen = true;
                     }
+                    wait(pacing)?;
+                }
+                if reopen {
+                    (session, output) = self.open_wake_reply_session(&settings, profile, cancelled)?;
+                    reopen = false;
                 }
                 let sample = match voice_preview::capture_phrase(
                     &*session,
@@ -345,6 +399,15 @@ impl Engine {
                             return Err(("cancelled".into(), INTERRUPTED.into()));
                         }
                         if let Some(failure) = session.last_failure() {
+                            let busy = failure.detail.contains("already has an active response");
+                            if busy && !retried {
+                                log::info!("Отклики на активацию: сервер ещё занят прошлой фразой, повторяю «{phrase}»");
+                                retried = true;
+                                session.close();
+                                wait(Duration::from_millis(2500))?;
+                                reopen = true;
+                                continue;
+                            }
                             return Err((failure.code().to_string(), failure.detail));
                         }
                         consecutive_timeouts += 1;
@@ -357,14 +420,13 @@ impl Engine {
                         if consecutive_timeouts >= 3 {
                             return Err(("generate".into(), err));
                         }
-                        if idx + 1 < pending.len() {
-                            (session, output) =
-                                self.open_wake_reply_session(&settings, profile, cancelled)?;
-                        }
+                        reopen = idx + 1 < pending.len();
+                        idx += 1;
                         continue;
                     }
                 };
                 consecutive_timeouts = 0;
+                retried = false;
                 if short_enough(&sample) {
                     recorded += 1;
                     crate::settings::write_atomic(path, &sample.encode(), 0o600)
@@ -379,6 +441,7 @@ impl Engine {
                         MAX_REPLY.as_millis()
                     );
                 }
+                idx += 1;
             }
             if recorded == 0 && skipped > 0 {
                 return Err(("generate".into(), last_skip_err));
@@ -401,18 +464,56 @@ impl Engine {
         })
     }
 
+    /// Чем откликнуться на слово: звуком Алисы (всегда есть) или фразой из кеша голоса.
+    pub(super) fn wake_cue(&self, settings: &Settings, profile: &Profile) -> Option<WakeCue> {
+        if settings.wake_reply_sound == "alice" {
+            return Some(WakeCue::Alice);
+        }
+        self.cached_wake_reply(profile).map(WakeCue::Voice)
+    }
+
+    pub(super) fn play_wake_cue(&self, cue: &WakeCue, engine: &str, opening_at: Instant) {
+        match cue {
+            WakeCue::Voice(sample) => self.play_wake_reply(sample, engine, opening_at),
+            WakeCue::Alice => {
+                let sound = crate::sounds::load(crate::sounds::Sound::SpotterStart, crate::sounds::NATIVE_RATE);
+                if self.player.start(sound.rate).is_err() {
+                    return;
+                }
+                self.player.set_direct(sound.native);
+                self.leds.set(Mode::Listening);
+                if self.player.write(trim_lead(&sound.pcm, sound.rate)).is_ok() {
+                    log::info!("Отклик на активацию звуком Алисы за {:.2} с", opening_at.elapsed().as_secs_f64());
+                    self.player.finish(MAX_REPLY + Duration::from_millis(200));
+                } else {
+                    self.player.stop(true);
+                }
+            }
+        }
+    }
+
     pub(super) fn play_wake_reply(&self, sample: &voice_preview::Sample, engine: &str, opening_at: Instant) {
         if self.player.start(sample.rate).is_err() {
             return;
         }
         self.player.set_boost(sample.boost * 0.65);
         self.leds.set(Mode::Listening);
-        if self.player.write(&sample.pcm).is_ok() {
+        if self.player.write(trim_lead(&sample.pcm, sample.rate)).is_ok() {
             log::info!("Отклик на активацию из кеша ({engine}) за {:.2} с", opening_at.elapsed().as_secs_f64());
             self.player.finish(MAX_REPLY + Duration::from_millis(200));
         } else {
             self.player.stop(true);
         }
+    }
+}
+
+/// Голоса моделей начинают запись с тишины (до 0.3 с): отрезаем её, оставляя 10 мс до звука.
+fn trim_lead(pcm: &[i16], rate: usize) -> &[i16] {
+    let peak = pcm.iter().map(|v| v.unsigned_abs()).max().unwrap_or(0);
+    let threshold = (peak / 20).max(300);
+    match pcm.iter().position(|v| v.unsigned_abs() > threshold) {
+        Some(at) => &pcm[at.saturating_sub(rate / 100)..],
+        None => pcm,
     }
 }
 
@@ -443,6 +544,15 @@ mod tests {
         // Для Gemini отклики переиспользуются при переключении на запасную модель.
         profile.live_model = "gemini-2.5-flash-native-audio-preview-12-2025".into();
         assert_eq!(reply_name(&profile, PHRASES[0]), original);
+    }
+
+    #[test]
+    fn reply_starts_without_leading_silence() {
+        let mut pcm = vec![0i16; 4800]; // 200 мс тишины при 24 кГц
+        pcm.extend([5000, -5000, 4000]);
+        let trimmed = trim_lead(&pcm, 24_000);
+        assert_eq!(trimmed.len(), 240 + 3); // 10 мс до звука
+        assert_eq!(trim_lead(&[0, 0, 0], 24_000).len(), 3);
     }
 
     #[test]

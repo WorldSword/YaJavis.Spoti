@@ -120,11 +120,26 @@ fn permitted(url: &reqwest::Url, allowed: &[String]) -> bool {
                 .is_some_and(|suffix| host.ends_with(&format!(".{suffix}")))
     })
 }
+/// Корневой сертификат Минцифры (Russian Trusted Root CA, SHA-256 D2:6D:2D:02…:8E:CF:31).
+/// Его нет в списке Mozilla, поэтому без него не открываются GigaChat и другие сервисы Сбера.
+const RUSSIAN_TRUSTED_ROOT: &[u8] = include_bytes!("../../certs/russian_trusted_root_ca.pem");
+
+fn extra_roots(names: &[String]) -> mlua::Result<Vec<reqwest::Certificate>> {
+    names
+        .iter()
+        .map(|name| match name.as_str() {
+            "russian_trusted" => reqwest::Certificate::from_pem(RUSSIAN_TRUSTED_ROOT).map_err(fail),
+            other => Err(fail(format!("неизвестный корень сертификатов «{other}»"))),
+        })
+        .collect()
+}
+
 fn resolve_http_client(
     host: &Weak<Host>,
     runtime: &tokio::runtime::Handle,
     plugin_id: &str,
     is_service: bool,
+    tls_roots: &[String],
     cached_client: &Mutex<Option<(Value, reqwest::Client)>>,
 ) -> mlua::Result<reqwest::Client> {
     let host_arc = host.upgrade().ok_or_else(|| fail("хост завершился"))?;
@@ -149,7 +164,15 @@ fn resolve_http_client(
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(Duration::from_secs(if is_service { 5 } else { 8 }))
-        .timeout(Duration::from_secs(if is_service { 10 } else { 25 }));
+        .timeout(Duration::from_secs(if is_service { 10 } else { 25 }))
+        .pool_idle_timeout(Duration::from_secs(30))
+        .pool_max_idle_per_host(2)
+        .tcp_keepalive(Duration::from_secs(20))
+        .http2_keep_alive_interval(Some(Duration::from_secs(15)))
+        .http2_keep_alive_timeout(Duration::from_secs(8));
+    for root in extra_roots(tls_roots)? {
+        builder = builder.add_root_certificate(root);
+    }
     if let Some(socks) = route["socks"].as_str() {
         let address: std::net::SocketAddr = socks.parse().map_err(|_| fail("неверный SOCKS VPN"))?;
         let user = route["user"].as_str().unwrap_or("");
@@ -181,10 +204,14 @@ pub fn install(
     runtime: tokio::runtime::Handle,
     cpu: Arc<Mutex<Instant>>,
     wall: Arc<Mutex<Instant>>,
-) -> mlua::Result<Timers> {
+) -> mlua::Result<(Timers, Option<Arc<crate::mp3_stream::Mp3StreamPlayer>>)> {
     api.set(
         "now",
         lua.create_function(|_, ()| Ok(jiff::Timestamp::now().as_millisecond()))?,
+    )?;
+    api.set(
+        "md5",
+        lua.create_function(|_, s: String| Ok(crate::mp3_stream::md5_hex(s.as_bytes())))?,
     )?;
     api.set(
         "normalize",
@@ -283,6 +310,7 @@ pub fn install(
         let allowed = m.network_allow.clone();
         let stop = stopped.clone();
         let plugin_id = m.id.clone();
+        let tls_roots = m.tls_roots.clone();
         let is_service = super::super::modules::official_lua_service(&m.id)
             && host.upgrade().is_some_and(|h| h.official(&m.id));
         let cached_client: Arc<Mutex<Option<(Value, reqwest::Client)>>> = Arc::new(Mutex::new(None));
@@ -291,10 +319,11 @@ pub fn install(
             let runtime = runtime.clone();
             let plugin_id = plugin_id.clone();
             let cached_client = cached_client.clone();
+            let tls_roots = tls_roots.clone();
             api.set(
                 "network_check",
                 lua.create_function(move |_, ()| {
-                    resolve_http_client(&host, &runtime, &plugin_id, true, &cached_client)?;
+                    resolve_http_client(&host, &runtime, &plugin_id, true, &tls_roots, &cached_client)?;
                     Ok(true)
                 })?,
             )?;
@@ -336,11 +365,11 @@ pub fn install(
             let resp_enc=options.get("response_encoding").and_then(Value::as_str).unwrap_or("utf8");
             if !matches!(resp_enc,"utf8"|"base64"){return Err(fail("неверный response_encoding"));}
             let headers: BTreeMap<String,String>=options.get("headers").filter(|v|!v.is_null()).map(|v|serde_json::from_value(v.clone())).transpose().map_err(fail)?.unwrap_or_default();
-            let client = resolve_http_client(&fetch_host, &fetch_runtime, &plugin_id, is_service, &cached_client)?;
-            let result=fetch_runtime.block_on(async {
+            let client = resolve_http_client(&fetch_host, &fetch_runtime, &plugin_id, is_service, &tls_roots, &cached_client)?;
+            let result: Result<Value, (mlua::Error, bool)>=fetch_runtime.block_on(async {
                 let operation=async {
                     for redirect in 0..=5 {
-                        if !permitted(&url,&allowed){return Err(fail("переход на запрещённый домен"));}
+                        if !permitted(&url,&allowed){return Err((fail("переход на запрещённый домен"),false));}
                         let mut request=client.request(method.clone(),url.clone()).body(raw_body.clone());
                         if let Some(t) = req_timeout {
                             request = request.timeout(t);
@@ -349,33 +378,42 @@ pub fn install(
                             request=request.header("Content-Type",ct);
                         }
                         for (key,value) in &headers {request=request.header(key,value);}
-                        let mut response=request.send().await.map_err(|e|fail(crate::net::short(&e)))?;
+                        let mut response=request.send().await.map_err(|e|(fail(crate::net::short(&e)),true))?;
                         if response.status().is_redirection() {
-                            if redirect==5 || !matches!(method,reqwest::Method::GET|reqwest::Method::HEAD){return Err(fail("HTTP redirect отклонён"));}
-                            let next=response.headers().get(reqwest::header::LOCATION).and_then(|v|v.to_str().ok()).ok_or_else(||fail("redirect без Location"))?;
-                            let next=url.join(next).map_err(fail)?;
-                            if url.scheme()=="https" && next.scheme()!="https" {return Err(fail("небезопасный HTTP redirect"));}
+                            if redirect==5 || !matches!(method,reqwest::Method::GET|reqwest::Method::HEAD){return Err((fail("HTTP redirect отклонён"),false));}
+                            let next=response.headers().get(reqwest::header::LOCATION).and_then(|v|v.to_str().ok()).ok_or_else(||(fail("redirect без Location"),false))?;
+                            let next=url.join(next).map_err(|e|(fail(e),false))?;
+                            if url.scheme()=="https" && next.scheme()!="https" {return Err((fail("небезопасный HTTP redirect"),false));}
                             // Credentials cannot cross origins, even if both hosts are allowed.
-                            if next.origin()!=url.origin() && !headers.is_empty(){return Err(fail("redirect с заголовками на другой домен"));}
+                            if next.origin()!=url.origin() && !headers.is_empty(){return Err((fail("redirect с заголовками на другой домен"),false));}
                             url=next;continue;
                         }
                         let status=response.status().as_u16();let mut bytes=Vec::new();
                         let limit=if resp_enc=="base64" || is_service {4*1024*1024}else{1024*1024};
-                        while let Some(chunk)=response.chunk().await.map_err(|e|fail(crate::net::short(&e)))? {
-                            if bytes.len()+chunk.len()>limit{return Err(fail(if limit>1024*1024{"HTTP ответ больше 4 МБ"}else{"HTTP ответ больше 1 МБ"}));}bytes.extend_from_slice(&chunk);
+                        while let Some(chunk)=response.chunk().await.map_err(|e|(fail(crate::net::short(&e)),true))? {
+                            if bytes.len()+chunk.len()>limit{return Err((fail(if limit>1024*1024{"HTTP ответ больше 4 МБ"}else{"HTTP ответ больше 1 МБ"}),false));}bytes.extend_from_slice(&chunk);
                         }
                         if resp_enc=="base64" {
                             return Ok(json!({"status":status,"ok":(200..300).contains(&status),"body_base64":B64.encode(&bytes)}));
                         }
-                        return Ok(json!({"status":status,"ok":(200..300).contains(&status),"body":String::from_utf8(bytes).map_err(fail)?}));
+                        return Ok(json!({"status":status,"ok":(200..300).contains(&status),"body":String::from_utf8(bytes).map_err(|e|(fail(e),false))?}));
                     }
-                    Err(fail("слишком много redirect"))
+                    Err((fail("слишком много redirect"),false))
                 };
                 tokio::select! {
                     value=operation=>value,
-                    _=async {loop {if stop.load(Ordering::Relaxed) || Instant::now()>=until {break;}tokio::time::sleep(Duration::from_millis(25)).await;}}=>Err(fail("HTTP прерван или превышено время")),
+                    _=async {loop {if stop.load(Ordering::Relaxed) || Instant::now()>=until {break;}tokio::time::sleep(Duration::from_millis(25)).await;}}=>Err((fail("HTTP прерван или превышено время"),!stop.load(Ordering::Relaxed))),
                 }
             });
+            let result = match result {
+                Ok(v) => Ok(v),
+                Err((e, reset)) => {
+                    if reset {
+                        *cached_client.lock().unwrap() = None;
+                    }
+                    Err(e)
+                }
+            };
             *fetch_cpu.lock().unwrap()+=started.elapsed();
             lua.to_value(&result?)
         })?)?;
@@ -520,7 +558,64 @@ pub fn install(
             })?,
         )?;
     }
-    Ok(timers)
+    let audio = if m.provides("music") && m.permissions.iter().any(|p| p == "network") {
+        let host_arc = host.upgrade().ok_or_else(|| fail("хост завершился"))?;
+        let player = Arc::new(crate::mp3_stream::Mp3StreamPlayer::new(
+            m.id.clone(),
+            host_arc.data_dir.clone(),
+            m.network_allow.clone(),
+        ));
+        let table = lua.create_table()?;
+        let p_play = player.clone();
+        let play_host = host.clone();
+        let play_rt = runtime.clone();
+        let play_stop = stopped.clone();
+        table.set(
+            "play",
+            lua.create_function(move |lua, (url, options): (String, Option<Table>)| {
+                if play_stop.load(Ordering::Relaxed) {
+                    return Err(fail("плагин остановлен"));
+                }
+                let opts = options
+                    .map(|t| lua.from_value::<Value>(mlua::Value::Table(t)))
+                    .transpose()?
+                    .unwrap_or(json!({}));
+                let start_sec = opts["start_sec"].as_f64().unwrap_or(0.0);
+                let duration = opts["duration"].as_f64().unwrap_or(0.0);
+                let host_arc = play_host.upgrade().ok_or_else(|| fail("хост завершился"))?;
+                let route = (host_arc.hooks.network)();
+                let _enter = play_rt.enter();
+                let generation = p_play.play(&url, start_sec, duration, route).map_err(fail)?;
+                lua.to_value(&json!({"ok": true, "generation": generation}))
+            })?,
+        )?;
+        let p_stop = player.clone();
+        table.set(
+            "stop",
+            lua.create_function(move |_, ()| {
+                p_stop.stop();
+                Ok(true)
+            })?,
+        )?;
+        let p_gain = player.clone();
+        table.set(
+            "set_gain",
+            lua.create_function(move |_, v: f64| {
+                p_gain.set_gain(v as f32);
+                Ok(true)
+            })?,
+        )?;
+        let p_state = player.clone();
+        table.set(
+            "state",
+            lua.create_function(move |lua, ()| lua.to_value(&p_state.state()))?,
+        )?;
+        api.set("audio", table)?;
+        Some(player)
+    } else {
+        None
+    };
+    Ok((timers, audio))
 }
 static STORE_LOCK: Mutex<()> = Mutex::new(());
 fn read_store(path: &std::path::Path) -> mlua::Result<Map<String, Value>> {
@@ -537,4 +632,16 @@ fn read_store(path: &std::path::Path) -> mlua::Result<Map<String, Value>> {
         return Err(fail("хранилище больше 256 КБ"));
     }
     serde_json::from_slice(&bytes).map_err(fail)
+}
+
+#[cfg(test)]
+mod tls_tests {
+    use super::*;
+
+    #[test]
+    fn russian_root_is_embedded_and_parses() {
+        assert_eq!(extra_roots(&["russian_trusted".into()]).unwrap().len(), 1);
+        assert!(extra_roots(&[]).unwrap().is_empty());
+        assert!(extra_roots(&["other".into()]).is_err());
+    }
 }

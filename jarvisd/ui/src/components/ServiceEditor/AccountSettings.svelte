@@ -3,8 +3,10 @@
   import VpnSwitch from "./VpnSwitch.svelte";
   import ChatGptAccount from "./ChatGptAccount.svelte";
 
-  let { id, state, action, keydown } = $props();
-  let account = $derived(state[id] || {});
+  let { id, state: snapshot, action, keydown } = $props();
+  let account = $derived(snapshot[id] || {});
+  let ym = $derived(snapshot.yandex_music || {});
+  const ymAuthUrl = "https://oauth.yandex.ru/authorize?response_type=token&client_id=23cabbbdc6cd418abb4b39c32c41195d";
   let login = $derived(account.login || {});
   let devices = $derived(account.devices || []);
   let local = $derived(devices.filter((device) => device.local).length);
@@ -16,6 +18,7 @@
       .join(" · "),
   );
   let smartLife = $derived(id === "smartlife");
+  let youtubeCookies = $state("");
 </script>
 
 {#if id === "chatgpt"}
@@ -37,7 +40,7 @@
     <div class="row"><button type="button" class="btn primary" id="cg-in" onclick={action}>Добавить аккаунт</button></div>
   {/if}
   <p class="note">Повторный вход в тот же аккаунт обновляет его авторизацию. Переключение закрывает текущий разговор. Локальная память колонки общая; облачные сессии разделены по аккаунтам.</p>
-  <VpnSwitch {id} {state} {action} />
+  <VpnSwitch {id} state={snapshot} {action} />
 {:else if id === "youtube"}
   {#if youtube.code}
     <div class="ycode">
@@ -73,10 +76,40 @@
     <details class="mini">
       <summary>Не получается кодом? Куки браузера</summary>
       <ol class="how"><li>Расширение «Get cookies.txt LOCALLY» → окно инкогнито → войдите на youtube.com.</li><li>Export (Netscape) → скопируйте весь текст сюда → закройте окно, не выходя из аккаунта.</li></ol>
-      <textarea id="yt-cookies" class="code" placeholder="# Netscape HTTP Cookie File…" spellcheck="false" aria-label="Куки YouTube"></textarea>
-      <div class="row"><button type="button" class="btn sm" id="yt-save" onclick={action}>{account.set ? "Заменить" : "Сохранить и проверить"}</button></div>
+      <textarea id="yt-cookies" class="code" placeholder="# Netscape HTTP Cookie File…" spellcheck="false" aria-label="Куки YouTube" bind:value={youtubeCookies}></textarea>
+      <div class="row"><button type="button" class="btn sm primary save" id="yt-save" disabled={!youtubeCookies.trim()} onclick={action}>{account.set ? "Заменить" : "Сохранить и проверить"}</button></div>
     </details>
-    <VpnSwitch {id} {state} {action} />
+    <VpnSwitch {id} state={snapshot} {action} />
+  {/if}
+{:else if id === "yandex-music"}
+  {#if ym.configured}
+    <div class="cn-ok">
+      {@html icon("done")}
+      <span>
+        Данные входа сохранены
+        {#if ym.status}<small>{ym.status}</small>{/if}
+      </span>
+    </div>
+    <div class="row">
+      <button type="button" class="btn primary" id="ym-wave" onclick={action}>Включить Мою волну</button>
+      <button type="button" class="btn" id="ym-check" onclick={action}>Проверить вход</button>
+    </div>
+    <details class="mini">
+      <summary>Войти в другой аккаунт</summary>
+      {@render yandexSignIn()}
+    </details>
+    <details class="mini">
+      <summary>Качество звука</summary>
+      <div class="f">
+        <label for="ym-quality">Качество звука</label>
+        <select id="ym-quality" value={ym.quality || "high"} onchange={action}>
+          <option value="high">Высокое (до 320 кбит/с)</option>
+          <option value="normal">Обычное (192 кбит/с)</option>
+        </select>
+      </div>
+    </details>
+  {:else}
+    {@render yandexSignIn()}
   {/if}
 {:else if account.signed_in}
   <div class="cn-ok">{@html icon("done")}<span>Колонка вошла в {smartLife ? "Smart Life" : "Xiaomi Home"}{#if !smartLife && account.region}
@@ -101,7 +134,7 @@
     <p class="note">Устройств не нашлось. Если они есть в {smartLife ? "Smart Life" : "Mi Home"} — нажмите «Обновить устройства».</p>
   {/if}
   <div class="row"><button type="button" class="btn" id={smartLife ? "sl-refresh" : "xm-refresh"} onclick={action}>Обновить устройства</button></div>
-  <VpnSwitch {id} {state} {action} />
+  <VpnSwitch {id} state={snapshot} {action} />
 {:else if login.code}
   <div class="xm-qr">
     <img src={`/api/${id}/qr?t=${login.at || 0}`} alt={`QR-код для входа в ${smartLife ? "Smart Life" : "Xiaomi"}`} width="220" height="220">
@@ -133,8 +166,22 @@
     <div class="row"><button type="button" class="btn primary" id="xm-in" onclick={action}>Войти по QR-коду</button></div>
     <p class="note">Пароль колонка не видит: вы подтверждаете вход на телефоне. Устройства берутся из того же аккаунта, что и в Mi Home.</p>
   {/if}
-  <VpnSwitch {id} {state} {action} />
+  <VpnSwitch {id} state={snapshot} {action} />
 {/if}
+
+{#snippet yandexSignIn()}
+  <div class="row">
+    <a class="btn primary" href={ymAuthUrl} target="_blank" rel="noopener noreferrer">Войти в Яндекс</a>
+  </div>
+  <p class="note">Разрешите доступ на странице Яндекса. Скопируйте всю ссылку из адресной строки после входа, вернитесь сюда и вставьте её в поле.</p>
+  <div class="f">
+    <label for="ym-token">Ссылка после входа</label>
+    <div class="row">
+      <input type="password" id="ym-token" placeholder="Вставьте ссылку" autocomplete="off" spellcheck="false" onkeydown={keydown}>
+      <button type="button" class="btn" id="ym-save" onclick={action}>Подключить</button>
+    </div>
+  </div>
+{/snippet}
 
 <style>
 .cg-accounts {display:grid;gap:8px;margin-bottom:18px}

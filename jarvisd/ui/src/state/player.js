@@ -109,6 +109,14 @@ export function setArt(img, art, fallback) {
   img.src = art;
 }
 
+// Где сейчас звук на колонке: по этим часам видео в панели догоняет колонку.
+export function playbackClock() {
+  if (!M) return null;
+  const playing = mPlaying() && !M.loading;
+  const pos = playing ? Math.min(M.dur || Infinity, M.pos + (Date.now() - mAt) / 1000) : M.pos ?? 0;
+  return { id: M.track?.ID || "", pos, playing };
+}
+
 // управление музыкой — общее для главной и страницы «Плеер»
 export function musicAct(a, b, { disableControl = true } = {}) {
   if (!M) return;
@@ -123,18 +131,20 @@ export function musicAct(a, b, { disableControl = true } = {}) {
     return music({ action: `spotify_${a}` }, control);
   }
   if (a === "radio") {
-    return music({ action: "radio", on: !M.radio }, control)
+    return music({ action: "radio", on: !M.radio, source: M.source }, control)
       .then((ok) => ok && toast(M.radio ? "Радио: после очереди — похожее" : "Радио выключено: после очереди тишина"));
   }
   if (a === "repeat") {
     return music({ action: "repeat", on: !M.repeat }, control)
       .then((ok) => ok && toast(M.repeat ? "Повтор трека включён" : "Повтор выключен"));
   }
-  if (a === "prev" && M.source !== "yandex" && M.source !== "spotify") {
-    const previous = M.history?.[1];
+  if (a === "prev" && (!M.source || M.source === "youtube")) {
+    const ytHistory = (M.history || []).filter((t) => !t?.source || t.source === "youtube");
+    const previous = ytHistory.find((t) => t?.ID && t.ID !== M.track?.ID) || ytHistory[1];
     if (previous) {
       return music({
         action: "id",
+        source: "youtube",
         query: previous.ID,
         title: previous.Title || "",
         author: previous.Author || "",
@@ -258,8 +268,8 @@ export function refreshVolume() {
   for (const listener of volumeListeners) listener(level);
 }
 
-export function setVolume(level) {
-  const request = { level };
+export function setVolume(level, button = false) {
+  const request = { level, button };
   pendingVolume = request;
   refreshVolume();
   clearTimeout(volumeTimer);
@@ -294,7 +304,15 @@ export async function music(body, btn) {
 
 export async function playMusicAction(body) {
   const before = M;
-  const loading = { ...before, loading: true };
+  const source = typeof body?.source === "string" ? body.source.trim() : "";
+  const resolvedName =
+    before?.sources?.find((s) => s.id === source)?.name ||
+    (source === "youtube" ? "YouTube" : source === "yandex-music" ? "Яндекс Музыка" : before?.source_name);
+  const loading = {
+    ...before,
+    loading: true,
+    ...(source ? { source, source_name: resolvedName } : {}),
+  };
   M = loading;
   renderMusic();
   const ok = await music(body);
@@ -305,8 +323,8 @@ export async function playMusicAction(body) {
   return ok;
 }
 
-export async function playMusicQuery(query) {
-  return playMusicAction({ action: "play", query });
+export async function playMusicQuery(query, source = "") {
+  return playMusicAction(source ? { action: "play", query, source } : { action: "play", query });
 }
 
 export function youtubeLibrary(refresh = false) {
@@ -317,6 +335,26 @@ export function youtubePlaylistItems(id, refresh = false) {
   return api("GET", `/api/youtube/playlist/${encodeURIComponent(id)}${refresh ? "?refresh=1" : ""}`);
 }
 
+export function musicSearch({
+  source = "",
+  q,
+  type = "",
+  sort = "relevance",
+  date = "",
+  duration = "",
+  live = false,
+} = {}, { signal } = {}) {
+  const params = new URLSearchParams();
+  if (source) params.set("source", source);
+  params.set("q", String(q || "").trim());
+  if (type) params.set("type", type);
+  if (sort) params.set("sort", sort);
+  if (date) params.set("date", date);
+  if (duration && type !== "playlist") params.set("duration", duration);
+  if (live && type !== "playlist") params.set("live", "1");
+  return api("GET", `/api/music/search?${params.toString()}`, undefined, { signal });
+}
+
 export function youtubeSearch({
   q,
   type = "video",
@@ -325,14 +363,22 @@ export function youtubeSearch({
   duration = "",
   live = false,
 } = {}, { signal } = {}) {
-  const params = new URLSearchParams();
-  params.set("q", String(q || "").trim());
-  if (type) params.set("type", type);
-  if (sort) params.set("sort", sort);
-  if (date) params.set("date", date);
-  if (duration && type !== "playlist") params.set("duration", duration);
-  if (live && type !== "playlist") params.set("live", "1");
-  return api("GET", `/api/youtube/search?${params.toString()}`, undefined, { signal });
+  return musicSearch({ source: "youtube", q, type, sort, date, duration, live }, { signal });
+}
+
+export async function setMusicLike(source, id, liked, track = null, btn = null) {
+  if (!source || source === "youtube") {
+    return setYoutubeLike(id, liked, track, btn);
+  }
+  const ok = await music({
+    action: liked ? "like" : "unlike",
+    source,
+    id: id || "",
+    title: track?.Title || "",
+    author: track?.Author || "",
+  }, btn);
+  if (ok) toast(liked ? "Лайк поставлен" : "Лайк убран");
+  return ok ? { id, liked: Boolean(liked) } : null;
 }
 
 export async function setYoutubeLike(id, liked, track = null, btn = null) {
@@ -359,9 +405,9 @@ export async function setYoutubeLike(id, liked, track = null, btn = null) {
 }
 
 export function artOf(track, big, state = M) {
-  if (!track?.ID) return "";
-  if (state?.source === "yandex") return state.cover || "";
-  if (state?.source === "spotify") return state.cover || track.Art || "";
+  if (track?.Art || track?.art) return track.Art || track.art;
+  if (!track?.ID) return state?.cover || "";
+  if (state?.source && state.source !== "youtube") return state.cover || "";
   return `https://i.ytimg.com/vi/${encodeURIComponent(track.ID)}/${big ? "maxresdefault" : "mqdefault"}.jpg`;
 }
 
@@ -370,5 +416,10 @@ export function musicLink(state = M) {
     const id = /^spotify:track:([A-Za-z0-9]+)$/.exec(state.track?.ID || "");
     return id ? `https://open.spotify.com/track/${id[1]}` : "";
   }
-  return state?.track?.ID ? state.link || `https://youtu.be/${encodeURIComponent(state.track.ID)}` : "";
+  const url = state?.link || state?.track?.Url || state?.track?.url;
+  if (url) return url;
+  if ((!state?.source || state.source === "youtube") && state?.track?.ID) {
+    return `https://youtu.be/${encodeURIComponent(state.track.ID)}`;
+  }
+  return "";
 }

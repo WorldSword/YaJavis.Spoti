@@ -28,10 +28,10 @@ impl Engine {
         let command = command.as_str();
         if fastcmd::is_stop(command) {
             let e = self.clone();
-            let all = !self.talking() && fastcmd::is_stop_all(command);
+            let all = fastcmd::is_stop_all(command);
             let _ = tokio::task::spawn_blocking(move || {
                 if all {
-                    e.stop("написали стоп")
+                    e.stop_voice("написали стоп")
                 } else {
                     e.end_chat("написали стоп")
                 }
@@ -48,8 +48,10 @@ impl Engine {
             llm_model
         } else if !llm_engine.is_empty() {
             llm_engine
-        } else {
+        } else if !p.backend_model.is_empty() {
             &p.backend_model
+        } else {
+            &p.engine
         };
         let id = self.journal.new_turn("текст", model);
         self.journal.update(id, |t| {
@@ -59,6 +61,15 @@ impl Engine {
         let epoch = self.speech_epoch.load(Ordering::SeqCst);
         let iot_sound = Arc::new(std::sync::Mutex::new(None::<String>));
         let work = async {
+            if crate::music::is_set_current_track_as_alarm(command) {
+                return Ok(crate::music::set_current_track_as_default_alarm(
+                    &self.music,
+                    &self.host,
+                    &self.store,
+                    &self.data,
+                )
+                .await);
+            }
             if let Some(question) = fastcmd::clarification(command) {
                 return Ok(question.into());
             }
@@ -72,6 +83,9 @@ impl Engine {
             match self.host.command_outcome(command, skip_plugin.as_deref()).await {
                 crate::plugins::CommandOutcome::Handled(answer) => return Ok(answer),
                 crate::plugins::CommandOutcome::Passthrough => {
+                    if p.is_classic() && p.effective_llm_engine() == "local" {
+                        return Ok("Локальный режим: команда не распознана.".into());
+                    }
                     let (context, defs) = self.tools.prepare_except(skip_plugin.as_deref()).await;
                     let instructions = format!(
                         "{}{}{}\n{context}",
@@ -109,28 +123,60 @@ impl Engine {
             if (s.native_timers || s.standalone_no_alice)
                 && let Some(answer) = self.tools.timers.as_ref().and_then(|tm| {
                     let now = s.now();
-                    tm.handle_voice(command, &now)
+                    let default_dismiss = if s.alarm_button_only {
+                        crate::timers::DismissMode::Button
+                    } else {
+                        crate::timers::DismissMode::Both
+                    };
+                    tm.handle_voice_with(command, &now, default_dismiss)
                 })
             {
                 return Ok(answer);
             }
+            if let Some(va) = crate::speakervol::parse_volume_command(command) {
+                return Ok(match va {
+                    crate::speakervol::VolumeAction::Mute(m) => {
+                        let _ = crate::speakervol::set_mute(m);
+                        self.leds.set_muted(m);
+                        if m { "Микрофон выключен.".into() } else { "Микрофон включён.".into() }
+                    }
+                    crate::speakervol::VolumeAction::Set(lvl) => {
+                        let _ = crate::speakervol::set_alice_volume(lvl);
+                        self.leds.flash_volume(lvl);
+                        format!("Громкость {lvl}.")
+                    }
+                    crate::speakervol::VolumeAction::Step(d) => {
+                        let next = (crate::speakervol::speaker_volume().unwrap_or(5) + d).clamp(0, 10);
+                        let _ = crate::speakervol::set_alice_volume(next);
+                        self.leds.flash_volume(next);
+                        format!("Громкость {next}.")
+                    }
+                });
+            }
             if let Some(answer) = self.tools.ha_vacuum(command).await {
                 return Ok(answer);
             }
-            if let Some((_, answer)) = self.tools.fast_smart_home(command).await {
-                if answer == "Готово." {
+            if let Some(r) = self.tools.fast_smart_home(command).await {
+                if r.ok && r.silent {
                     *iot_sound.lock().unwrap() = Some(command.to_string());
                 }
-                return Ok(answer);
+                return Ok(r.answer);
             }
             if !s.standalone_no_alice
-                && let Some(command) = fastcmd::alice_skill_for(command, s.use_home("yandexmusic"))
+                && let Some(command) = fastcmd::alice_skill_for_opts(
+                    command,
+                    crate::music::allow_alice_music(&self.host.music_providers(), s.use_home("yandexmusic"), command),
+                    !s.native_timers,
+                )
             {
                 let answer = format!("Передал Алисе: {command}");
                 tokio::task::spawn_blocking(move || alice::text(&command, false))
                     .await
                     .map_err(|e| e.to_string())??;
                 return Ok(answer);
+            }
+            if p.is_classic() && p.effective_llm_engine() == "local" {
+                return Ok("Локальный режим: команда не распознана.".into());
             }
             let (context, defs) = self.tools.prepare_except(skip_plugin.as_deref()).await;
             let instructions = format!(
@@ -402,11 +448,7 @@ async fn stt_cloud(
     configured_model: &str,
     language: Option<&str>,
 ) -> Result<String, String> {
-    let model = if configured_model.trim().is_empty() {
-        if id == "openai" { "gpt-4o-mini-transcribe" } else { "scribe_v2" }
-    } else {
-        configured_model.trim()
-    };
+    let model = crate::settings::batch_stt_model(id, configured_model);
     let response = host
         .provider(id)?
         .request(

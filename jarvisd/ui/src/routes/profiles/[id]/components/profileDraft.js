@@ -1,6 +1,6 @@
-import { isClassicProfile, voiceEnabled } from "#state/panelState.js";
+import { isClassicProfile, profileWakeWords, voiceEnabled } from "#state/panelState.js";
 
-export const builtInLlm = ["", "openai", "chatgpt", "gemini", "grok"];
+export const builtInLlm = ["", "openai", "chatgpt", "gemini", "grok", "local"];
 export const usesOpenAiModel = (engine) => ["", "openai", "chatgpt"].includes(engine);
 
 export function createProfile(base, state) {
@@ -8,8 +8,10 @@ export function createProfile(base, state) {
     id: "", name: "", color: state.profiles.length % 6 + 1, mode: "live", engine: "", voice: "",
     effort: "low", priority: true, web_search: true, idle_s: 8, stt_silence_s: 0.7, prompt: state.prompts[0]?.id || "",
   });
+  profile.wake_words = profileWakeWords(profile);
+  delete profile.wake_word;
   profile.stt_silence_s ||= 0.7;
-  profile.led ||= { ...state.settings.led };
+  profile.led = profile.led ? { ...profile.led, style: profile.led.style || "" } : { ...state.settings.led, style: "" };
   profile.led.brightness ||= 45;
   profile.volume ||= state.settings.volume || 40;
   profile.city ??= state.settings.city || "";
@@ -40,32 +42,34 @@ export function profilePayload(profile, models) {
   const payload = {
     ...profile,
     name: profile.name.trim(),
+    wake_words: profileWakeWords(profile),
     idle_s: models.idle || 8,
     stt_silence_s: models.sttSilence || 0.7,
     effort: models.effort,
   };
+  delete payload.wake_word;
   if (profile.engine === "classic") {
     payload.mode = "classic";
     payload.stt_model = models.stt;
-    payload.tts_model = models.tts;
+    payload.tts_model = profile.tts_engine === "none" ? "" : models.tts;
     payload.live_model = "";
     payload.gemini_models = [];
     payload.llm_plugin = builtInLlm.includes(profile.llm_engine) ? "" : profile.llm_engine;
     if (usesOpenAiModel(profile.llm_engine)) {
       payload.llm_model = payload.backend_model = models.backend;
     } else {
-      payload.llm_model = models.customLlm;
+      payload.llm_model = profile.llm_engine === "local" ? "" : models.customLlm;
     }
-    if (profile.tts_engine === "openai") payload.voice = payload.tts_voice = profile.tts_voice || "alloy";
+    if (profile.tts_engine === "none") payload.voice = payload.tts_voice = "";
+    else if (profile.tts_engine === "openai") payload.voice = payload.tts_voice = profile.tts_voice || "alloy";
     else if (profile.tts_engine !== "elevenlabs") payload.voice = profile.tts_voice;
   } else {
     payload.mode = "live";
-    payload.llm_model = payload.backend_model = models.backend;
+    // Модель OpenAI нужна только движкам, которые ходят в OpenAI. Gemini и Grok берут свою (#81).
+    payload.llm_model = payload.backend_model = ["gemini", "grok"].includes(profile.engine) ? "" : models.backend;
     payload.llm_engine = payload.llm_plugin = profile.llm_plugin || "";
     payload.live_model = models.live;
     payload.gemini_models = profile.engine === "gemini" ? (models.geminiModels || []) : [];
   }
-  const needsElevenVoice = profile.engine === "eleven_realtime" || (profile.engine === "classic" && profile.tts_engine === "elevenlabs");
-  if (needsElevenVoice && !payload.tts_voice) throw new Error("Выберите голос ElevenLabs");
   return payload;
 }

@@ -25,25 +25,31 @@ pub async fn preview_cancel(State(app): State<App>) -> Response {
     ok()
 }
 
-pub async fn wake_replies(State(app): State<App>) -> Response {
-    reply(StatusCode::OK, app.engine.wake_reply_status())
+type ProfileQuery = axum::extract::Query<std::collections::HashMap<String, String>>;
+
+fn profile_arg(query: &ProfileQuery) -> &str {
+    query.get("profile").map(String::as_str).unwrap_or("")
 }
 
-pub async fn wake_replies_generate(State(app): State<App>) -> Response {
-    match app.engine.clone().start_wake_reply_generation() {
+pub async fn wake_replies(State(app): State<App>, query: ProfileQuery) -> Response {
+    reply(StatusCode::OK, app.engine.wake_reply_status_for(profile_arg(&query)))
+}
+
+pub async fn wake_replies_generate(State(app): State<App>, query: ProfileQuery) -> Response {
+    match app.engine.clone().start_wake_reply_generation(profile_arg(&query)) {
         Ok(status) => reply(StatusCode::OK, status),
         Err(error) => super::bad(error),
     }
 }
 
-pub async fn wake_replies_cancel(State(app): State<App>) -> Response {
+pub async fn wake_replies_cancel(State(app): State<App>, query: ProfileQuery) -> Response {
     app.engine.cancel_wake_reply_generation();
-    reply(StatusCode::OK, app.engine.wake_reply_status())
+    reply(StatusCode::OK, app.engine.wake_reply_status_for(profile_arg(&query)))
 }
 
-pub async fn wake_replies_clear(State(app): State<App>) -> Response {
-    let removed = app.engine.clear_wake_reply_cache();
-    let mut status = app.engine.wake_reply_status();
+pub async fn wake_replies_clear(State(app): State<App>, query: ProfileQuery) -> Response {
+    let removed = app.engine.clear_wake_reply_cache(profile_arg(&query));
+    let mut status = app.engine.wake_reply_status_for(profile_arg(&query));
     if let Some(obj) = status.as_object_mut() {
         obj.insert("removed".into(), json!(removed));
     }
@@ -67,13 +73,17 @@ pub async fn stop(State(app): State<App>) -> Response {
 }
 
 /// Громкость колонки 0..10 из панели.
-pub async fn volume(body: axum::body::Bytes) -> Response {
-    let Some(lvl) = serde_json::from_slice::<serde_json::Value>(&body).ok().and_then(|v| v.get("level").or(v.get("Level")).and_then(|x| x.as_i64())) else {
+pub async fn volume(State(app): State<App>, body: axum::body::Bytes) -> Response {
+    let input: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+    let Some(lvl) = input.get("level").or(input.get("Level")).and_then(|v| v.as_i64()) else {
         return super::bad("пустой запрос");
     };
     let lvl = lvl.clamp(0, 10);
     match tokio::task::spawn_blocking(move || crate::speakervol::set_alice_volume(lvl)).await.unwrap_or_else(|e| Err(e.to_string())) {
-        Ok(()) => reply(StatusCode::OK, json!({"volume": lvl})),
+        Ok(()) => {
+            if input["button"] == true { app.engine.volume_button_feedback(lvl); }
+            reply(StatusCode::OK, json!({"volume": lvl}))
+        }
         Err(e) => super::bad(e),
     }
 }

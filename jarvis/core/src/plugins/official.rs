@@ -49,6 +49,7 @@ impl Official {
         let output = child.stdout.take().ok_or("Нет stdout плагина")?;
         let id = manifest.id.clone();
         let exit_host = host.clone();
+        let exit_manifest = manifest.clone();
         let peer = Peer::open(
             output,
             input,
@@ -60,15 +61,13 @@ impl Official {
                     if !host.official(&manifest.id) {
                         return Err("Требуется официальный плагин".into());
                     }
-                    if matches!(
-                        (manifest.id.as_str(), method.as_str()),
-                        ("chatgpt", "voice.event")
-                            | (
-                                "youtube",
+                    if (manifest.id == "chatgpt" && method == "voice.event")
+                        || ((manifest.provides("youtube") || manifest.provides("music") || (manifest.id == "spotify" && manifest.provides("spotify")))
+                            && matches!(
+                                method.as_str(),
                                 "music.state" | "music.play" | "music.related_end"
-                            )
-                            | ("spotify", "music.state" | "music.play")
-                    ) {
+                            ))
+                    {
                         (host.hooks.event)(&manifest, &method, params);
                         return Ok(Value::Null);
                     }
@@ -87,6 +86,9 @@ impl Official {
             done.send_replace(true);
             if let Some(host) = exit_host.upgrade() {
                 host.refresh_wake_training();
+                if exit_manifest.provides("music") || exit_manifest.provides("youtube") || (exit_manifest.id == "spotify" && exit_manifest.provides("spotify")) {
+                    (host.hooks.event)(&exit_manifest, "exit", Value::Null);
+                }
             }
         });
         let handshake = peer

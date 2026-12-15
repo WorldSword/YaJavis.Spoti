@@ -120,7 +120,19 @@ impl State {
             .collect();
         let mut history: Vec<_> = self.history.values().collect();
         history.sort_by_key(|entry| std::cmp::Reverse(&entry.updated));
-        let history: Vec<_> = history.iter().take(30).map(|entry| &entry.track).collect();
+        let history: Vec<_> = history
+            .iter()
+            .take(30)
+            .map(|entry| {
+                let mut item = json!(entry.track);
+                if let Some(obj) = item.as_object_mut()
+                    && !entry.updated.is_empty()
+                {
+                    obj.insert("Updated".into(), json!(entry.updated));
+                }
+                item
+            })
+            .collect();
         let liked = active && self.liked_ids.contains(&self.track.id);
         let liked_ids: Vec<_> = self.liked_ids.iter().cloned().collect();
         json!({
@@ -161,7 +173,7 @@ impl Youtube {
             save_lock: Arc::new(AsyncMutex::default()),
             wake: Notify::new(),
             closed: AtomicBool::new(false),
-            gain: AtomicU32::new(0.95f32.to_bits()),
+            gain: AtomicU32::new(0.475f32.to_bits()),
         }
     }
 
@@ -668,10 +680,12 @@ impl Youtube {
             let repeat_source = source.clone();
             let mut sent = false;
             // The audio task owns aplay. Dropping it on pause or stop closes the pipe and kills the child.
+            let helper = media::mini1_helper(&self.host.data);
             let outcome = media::play(
                 client,
                 source,
                 start,
+                helper.as_deref(),
                 |pos| {
                     let (first, save_bytes) = {
                         let mut state = self.state.lock().unwrap();
@@ -1254,6 +1268,7 @@ impl Youtube {
                 Ok(json!(track))
             }
             "like" => self.like_op(args).await,
+            "dislike" => self.dislike_op(args).await,
             "search" => self.search_op(args).await,
             "unqueue" => {
                 if let Some(index) = args["index"].as_u64().and_then(|v| usize::try_from(v).ok()) {
@@ -1670,20 +1685,27 @@ impl Youtube {
         }
     }
 
-    async fn like_op(&self, args: &Value) -> Result<Value, String> {
+    fn resolve_rating_target(&self, args: &Value) -> Result<(String, bool, bool), String> {
         let raw_id = text(&args["id"]).trim().to_string();
-        let id = if !raw_id.is_empty() {
-            video_id(&raw_id)
+        if !raw_id.is_empty() {
+            let id = video_id(&raw_id)
                 .or_else(|| valid_id(&raw_id).then_some(raw_id))
-                .ok_or("Неверный ID видео YouTube")?
+                .ok_or("Неверный ID видео YouTube")?;
+            let st = self.state.lock().unwrap();
+            let is_current = st.phase != Phase::Idle && st.track.id == id;
+            Ok((id, st.playing(), is_current))
         } else {
             let st = self.state.lock().unwrap();
             if st.phase != Phase::Idle && valid_id(&st.track.id) {
-                st.track.id.clone()
+                Ok((st.track.id.clone(), st.playing(), true))
             } else {
-                return Err("Сейчас ничего не играет".into());
+                Err("Сейчас ничего не играет".into())
             }
-        };
+        }
+    }
+
+    async fn like_op(&self, args: &Value) -> Result<Value, String> {
+        let (id, _, _) = self.resolve_rating_target(args)?;
         let headers = self.auth_headers().await?;
         if headers.is_empty() {
             return Err("Войдите в аккаунт YouTube в настройках".into());
@@ -1749,6 +1771,31 @@ impl Youtube {
             }
         }
         Ok(json!({"id": id, "liked": liked, "track": track}))
+    }
+
+    async fn dislike_op(self: &Arc<Self>, args: &Value) -> Result<Value, String> {
+        let (id, was_playing, is_current) = self.resolve_rating_target(args)?;
+        let headers = self.auth_headers().await?;
+        if headers.is_empty() {
+            return Err("Войдите в аккаунт YouTube в настройках".into());
+        }
+        self.remote.set_rating(&id, "dislike", headers).await?;
+        {
+            let mut st = self.state.lock().unwrap();
+            st.liked_ids.remove(&id);
+            self.wake.notify_one();
+        }
+        {
+            let mut cache = self.library_cache.lock().await;
+            if let Some((at, list)) = cache.liked.as_mut() {
+                list.retain(|t| t.id != id);
+                *at = Instant::now();
+            }
+        }
+        if is_current && was_playing {
+            let _ = self.launch_query("next", &Value::Null).await;
+        }
+        Ok(json!({"id": id, "disliked": true}))
     }
 
     async fn search_op(&self, args: &Value) -> Result<Value, String> {

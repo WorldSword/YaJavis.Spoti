@@ -2,6 +2,8 @@
 //! Модули Rust включаются при сборке, Lua исполняется в песочнице внутри ядра.
 
 pub mod catalog;
+pub mod card;
+pub mod wake_access;
 pub mod coresvc;
 pub mod install;
 mod builtin;
@@ -33,8 +35,13 @@ pub fn compiled_modules() -> Vec<String> { modules::manifests().into_iter().map(
 
 pub fn command_text(text: &str) -> String {
     let normalized = crate::fastcmd::norm_text(text);
-    normalized.strip_prefix("джарвис ").or_else(|| normalized.strip_prefix("jarvis "))
-        .unwrap_or(&normalized).trim().into()
+    normalized
+        .strip_prefix("джарвис ")
+        .or_else(|| normalized.strip_prefix("jarvis "))
+        .or_else(|| normalized.strip_prefix("алиса "))
+        .unwrap_or(&normalized)
+        .trim()
+        .into()
 }
 
 pub fn valid_id(id: &str) -> bool {
@@ -106,6 +113,11 @@ pub struct Page {
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Manifest {
+    /// A word already recognized by the station command spotter.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub wake_phrase: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub command_prefixes: Vec<String>,
     pub id: String,
     pub name: String,
     pub version: String,
@@ -127,6 +139,8 @@ pub struct Manifest {
     pub provides: Vec<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub settings: Vec<Setting>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub actions: Vec<card::CardAction>,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub min_core: String,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
@@ -138,7 +152,15 @@ pub struct Manifest {
     pub permissions: Vec<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub network_allow: Vec<String>,
+    /// Дополнительные корневые сертификаты для jarvis.fetch этого плагина. Пока только
+    /// "russian_trusted" — корень Минцифры (GigaChat, Сбер, Госуслуги). Остальным плагинам и
+    /// самому ядру он не доверяется.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub tls_roots: Vec<String>,
 }
+
+/// Корни, которые плагин может запросить в tls_roots.
+pub const TLS_ROOTS: &[&str] = &["russian_trusted"];
 
 fn is_zero(v: &i64) -> bool {
     *v == 0
@@ -154,6 +176,7 @@ impl Manifest {
         if !valid_id(&self.id) {
             return Err("id плагина: латиница в нижнем регистре, цифры и дефис, 2–32 символа".into());
         }
+        card::validate(&self.actions)?;
         if self.name.trim().is_empty() {
             return Err("у плагина нет name".into());
         }
@@ -163,6 +186,19 @@ impl Manifest {
             } else {
                 "В plugin.json укажите kind: lua или kind: rust"
             }.into());
+        }
+        if !self.wake_phrase.is_empty() {
+            if self.wake_phrase.chars().count() > 48 || !self.wake_phrase.chars().any(char::is_alphabetic)
+                || self.wake_phrase != crate::fastcmd::norm_text(&self.wake_phrase)
+                || matches!(self.wake_phrase.as_str(), "джарвис" | "алиса")
+            {
+                return Err("wake_phrase должна содержать слово и совпадать с нормализованной фразой (до 48 знаков)".into());
+            }
+        }
+        if self.command_prefixes.len() > 32 || self.command_prefixes.iter().any(|prefix|
+            prefix.is_empty() || prefix.chars().count() > 64 || !prefix.chars().any(char::is_alphabetic)
+            || *prefix != crate::fastcmd::norm_text(prefix)) {
+            return Err("command_prefixes допускает до 32 нормализованных фраз длиной до 64 знаков".into());
         }
         if !valid_category(&self.category) {
             let ids: Vec<_> = CATEGORIES.iter().map(|c| c.0).collect();
@@ -192,6 +228,9 @@ impl Manifest {
         }
         if self.kind == "module" && (self.id != self.main || self.provides != [self.main.clone()]) {
             return Err("Манифест встроенного модуля должен указывать его собственные id, main и provides".into());
+        }
+        if let Some(root) = self.tls_roots.iter().find(|r| !TLS_ROOTS.contains(&r.as_str())) {
+            return Err(format!("tls_roots: неизвестный корень «{root}», доступен только russian_trusted"));
         }
         if self.api > PLUGIN_API {
             return Err(format!("плагин написан под API {}, а этот Джарвис знает {PLUGIN_API} — обновите Джарвиса", self.api));
@@ -223,6 +262,10 @@ pub fn newer(a: &str, b: &str) -> bool {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PluginState {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub wake_access: Option<wake_access::Grant>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub approved_prefixes: Vec<String>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub removed: bool,
     pub enabled: bool,
@@ -235,7 +278,7 @@ pub struct PluginState {
 
 impl Default for PluginState {
     fn default() -> Self {
-        PluginState { removed: false, enabled: true, source: "file".into(), official: false, installed_at: now_rfc3339(), settings: Map::new() }
+        PluginState { approved_prefixes: Vec::new(), wake_access: None, removed: false, enabled: true, source: "file".into(), official: false, installed_at: now_rfc3339(), settings: Map::new() }
     }
 }
 
@@ -354,6 +397,22 @@ impl Runtime {
     pub async fn command(&self, text: &str) -> Option<String> {
         self.command_outcome(text).await.into_option()
     }
+    /// Как command_outcome, плюс `state` из ответа: музыкальный плагин сообщает, что включил сам (#58).
+    pub async fn command_outcome_state(&self, text: &str) -> (CommandOutcome, Option<Value>) {
+        let raw = match self {
+            Runtime::Process(n) => n.request("command", command_text(text).into(), Duration::from_secs(2)).await.ok(),
+            #[cfg(feature = "native-plugins")]
+            Runtime::Native(n) => n.request("command", command_text(text).into(), Duration::from_secs(2)).await.ok(),
+            _ => return (self.command_outcome(text).await, None),
+        };
+        match raw {
+            Some(v) => {
+                let state = v.get("state").filter(|s| s.is_object()).cloned();
+                (parse_command_value(v), state)
+            }
+            None => (CommandOutcome::None, None),
+        }
+    }
     pub fn configure(&self, settings: Map<String, Value>) {
         match self {
             Runtime::Builtin(_) | Runtime::Official(_) => {},
@@ -404,7 +463,15 @@ impl Runtime {
             #[cfg(feature = "native-plugins")]
             Self::Native(n)=>n.request(method,params,timeout).await,
             #[cfg(feature="lua")]
+            Self::Lua(s) if method == "voice.command" => s.voice_command(params, timeout).await,
+            #[cfg(feature="lua")]
             Self::Lua(s) if s.supports_service() => s.service(method, params, timeout).await,
+            #[cfg(feature="lua")]
+            Self::Lua(s) if method == "music" && s.supports_music() => s.music(params, timeout).await,
+            #[cfg(feature="lua")]
+            Self::Lua(s) if method == "volume" && s.supports_music() => {
+                s.music_volume(params).await.map(|()| Value::Null)
+            }
             #[cfg(feature="lua")]
             Self::Lua(_)=>Err("Lua-плагин не является провайдером подключения".into()),
         }
@@ -413,6 +480,24 @@ impl Runtime {
         match self {
             _=>self.request(method,params,Duration::from_secs(3)).await.map(|_|()),
         }
+    }
+
+    fn supports_music(&self, manifest: &Manifest) -> bool {
+        match self {
+            Self::Builtin(_) => manifest.provides("youtube") || manifest.provides("music") || (manifest.id == "spotify" && manifest.provides("spotify")),
+            Self::Official(n) => {
+                n.running() && (manifest.provides("youtube") || manifest.provides("music") || (manifest.id == "spotify" && manifest.provides("spotify")))
+            }
+            Self::Process(n) => n.supports_music(),
+            #[cfg(feature = "native-plugins")]
+            Self::Native(n) => n.supports_music(),
+            #[cfg(feature = "lua")]
+            Self::Lua(s) => s.supports_music(),
+        }
+    }
+
+    fn pushes_music_state(&self) -> bool {
+        matches!(self, Self::Official(_) | Self::Builtin(_))
     }
 
     fn supports_chat(&self) -> bool {
@@ -471,6 +556,14 @@ impl Runtime {
     }
 }
 
+#[derive(Clone)]
+pub struct MusicProvider {
+    pub id: String,
+    pub name: String,
+    pub runtime: Runtime,
+    pub pushes_state: bool,
+}
+
 pub struct Plugin {
     pub manifest: Manifest,
     pub dir: PathBuf,
@@ -491,6 +584,7 @@ pub struct Host {
     install_lock: tokio::sync::Mutex<()>,
     pub catalog: catalog::Cache,
     wake_training_cached: AtomicBool,
+    pub(crate) wake_access_active: AtomicBool,
     self_weak: std::sync::OnceLock<std::sync::Weak<Host>>,
     builtins: Mutex<BTreeMap<String, Arc<builtin::Builtin>>>,
 }
@@ -534,6 +628,7 @@ impl Host {
             install_lock: tokio::sync::Mutex::new(()),
             catalog: catalog::Cache::default(),
             wake_training_cached: AtomicBool::new(false),
+            wake_access_active: AtomicBool::new(false),
             self_weak: std::sync::OnceLock::new(),
             builtins: Mutex::default(),
         });
@@ -558,6 +653,7 @@ impl Host {
                 p.manifest.provides("training") && p.rt.as_ref().is_some_and(Runtime::is_service)
             });
         self.wake_training_cached.store(on, Ordering::Release);
+        self.sync_wake_access(g);
     }
 
     pub(crate) fn refresh_wake_training(&self) {
@@ -709,7 +805,7 @@ impl Host {
                     Err("Это имя зарезервировано для официального плагина".into())
                 }
             }
-            "rust" => process::Process::start(&m, &dir, (self.hooks.info)(), settings).await.map(Runtime::Process),
+            "rust" => process::Process::start(&m, &dir, Arc::downgrade(self), (self.hooks.info)(), settings).await.map(Runtime::Process),
             "module" => {
                 #[cfg(feature = "native-plugins")]
                 let custom = native_addon::entries().find(|(manifest, _)| manifest.id == id).map(|(_, entry)| entry);
@@ -751,14 +847,25 @@ impl Host {
     }
 
     pub async fn stop(&self, id: &str) {
-        let rt = {
+        let (rt, music_manifest) = {
             let mut g = self.inner.lock().unwrap();
-            let rt = g.plugins.get_mut(id).and_then(|p| p.rt.take());
+            let (rt, music_manifest) = match g.plugins.get_mut(id) {
+                Some(p) => {
+                    let rt = p.rt.take();
+                    let mm = (p.manifest.provides("music") || p.manifest.provides("youtube"))
+                        .then(|| p.manifest.clone());
+                    (rt, mm)
+                }
+                None => (None, None),
+            };
             self.sync_wake_training(&g);
-            rt
+            (rt, music_manifest)
         };
         if let Some(rt) = rt {
             rt.stop().await;
+            if let Some(manifest) = music_manifest {
+                (self.hooks.event)(&manifest, "exit", Value::Null);
+            }
         }
     }
 
@@ -827,6 +934,41 @@ impl Host {
         let installed = self.inner.lock().unwrap();
         installed.plugins.values().filter(|plugin| plugin.rt.as_ref().is_some_and(Runtime::supports_tts))
             .map(|plugin| json!({"id": plugin.manifest.id, "name": plugin.manifest.name})).collect()
+    }
+
+    /// Запущенные музыкальные провайдеры (с `provides: ["music"]` или `["youtube"]`).
+    pub fn music_providers(&self) -> Vec<MusicProvider> {
+        let installed = self.inner.lock().unwrap();
+        let mut out: Vec<MusicProvider> = installed
+            .plugins
+            .values()
+            .filter_map(|plugin| {
+                let runtime = plugin.rt.as_ref()?;
+                if !runtime.supports_music(&plugin.manifest) {
+                    return None;
+                }
+                Some(MusicProvider {
+                    id: plugin.manifest.id.clone(),
+                    name: plugin.manifest.name.clone(),
+                    runtime: runtime.clone(),
+                    pushes_state: runtime.pushes_music_state(),
+                })
+            })
+            .collect();
+        out.sort_by(|a, b| (a.id != "youtube").cmp(&(b.id != "youtube")).then_with(|| a.id.cmp(&b.id)));
+        out
+    }
+
+    pub fn has_music_provider(&self) -> bool {
+        let installed = self.inner.lock().unwrap();
+        installed
+            .plugins
+            .values()
+            .any(|plugin| plugin.rt.as_ref().is_some_and(|rt| rt.supports_music(&plugin.manifest)))
+    }
+
+    pub fn music_provider(&self, id: &str) -> Option<MusicProvider> {
+        self.music_providers().into_iter().find(|p| p.id == id)
     }
 
     pub async fn plugin_chat(&self, id: &str, request: Value) -> Result<Value, String> {
@@ -957,25 +1099,34 @@ impl Host {
     }
 
     pub async fn command_outcome(&self, text: &str, skip_id: Option<&str>) -> CommandOutcome {
-        let running: Vec<Runtime> = {
+        self.command_outcome_detail(text, skip_id).await.0
+    }
+
+    /// Быстрая команда плагинов и кто её выполнил: (id плагина, его `state`, если прислал).
+    pub async fn command_outcome_detail(
+        &self,
+        text: &str,
+        skip_id: Option<&str>,
+    ) -> (CommandOutcome, Option<(String, Option<Value>)>) {
+        let running: Vec<(String, Runtime)> = {
             let g = self.inner.lock().unwrap();
             g.plugins
                 .iter()
-                .filter_map(|(id, p)| (skip_id != Some(id.as_str())).then(|| p.rt.clone()).flatten())
+                .filter_map(|(id, p)| (skip_id != Some(id.as_str())).then(|| p.rt.clone().map(|rt| (id.clone(), rt))).flatten())
                 .collect()
         };
         let mut passthrough = false;
-        for rt in running {
-            match rt.command_outcome(text).await {
-                CommandOutcome::Handled(a) => return CommandOutcome::Handled(a),
-                CommandOutcome::Passthrough => passthrough = true,
-                CommandOutcome::None => {}
+        for (id, rt) in running {
+            match rt.command_outcome_state(text).await {
+                (CommandOutcome::Handled(a), state) => return (CommandOutcome::Handled(a), Some((id, state))),
+                (CommandOutcome::Passthrough, _) => passthrough = true,
+                (CommandOutcome::None, _) => {}
             }
         }
         if passthrough {
-            CommandOutcome::Passthrough
+            (CommandOutcome::Passthrough, None)
         } else {
-            CommandOutcome::None
+            (CommandOutcome::None, None)
         }
     }
 
@@ -1059,6 +1210,11 @@ impl Host {
     }
 
     /// Сохранить настройки плагина. Пустой пароль — оставить прежний (панель не видит ключи целиком).
+    /// Настройки плагина с умолчаниями из манифеста (официальным плагинам ядро передаёт их в запросах).
+    pub fn settings(&self, id: &str) -> Map<String, Value> {
+        self.inner.lock().unwrap().settings_of(id)
+    }
+
     pub fn set_settings(&self, id: &str, input: &Map<String, Value>) -> Result<(), String> {
         let (settings, rt) = {
             let mut g = self.inner.lock().unwrap();
@@ -1068,6 +1224,10 @@ impl Host {
             for s in &defs {
                 let Some(v) = input.get(&s.key) else { continue };
                 if s.kind == "password" {
+                    if v.is_null() {
+                        st.settings.remove(&s.key);
+                        continue;
+                    }
                     if let Some(text) = v.as_str() {
                         let trimmed = text.trim();
                         if trimmed.is_empty() {
@@ -1104,6 +1264,11 @@ impl Host {
         }
         let mut g = self.inner.lock().unwrap();
         g.plugins.remove(id);
+        for state in g.state.values_mut() {
+            if state.wake_access.as_ref().is_some_and(|grant| grant.stt == id) {
+                state.wake_access = None;
+            }
+        }
         match g.state.get(id).cloned() {
             Some(st) if st.official => {
                 g.state.insert(id.into(), PluginState { removed: true, enabled: false, source: st.source, official: true, ..Default::default() });
@@ -1288,6 +1453,24 @@ pub const SHUTDOWN_WAIT: Duration = Duration::from_secs(2);
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tls_roots_accept_only_the_known_root() {
+        let mut m = Manifest {
+            id: "gigachat".into(),
+            name: "GigaChat".into(),
+            kind: "lua".into(),
+            main: "main.lua".into(),
+            category: "assistant".into(),
+            tls_roots: vec!["russian_trusted".into()],
+            ..Default::default()
+        };
+        assert_eq!(m.validate(), Ok(()));
+        m.tls_roots = vec!["any".into()];
+        assert!(m.validate().unwrap_err().contains("tls_roots"));
+        let parsed: Manifest = serde_json::from_value(json!({"id":"x1","tls_roots":["russian_trusted"]})).unwrap();
+        assert_eq!(parsed.tls_roots, ["russian_trusted"]);
+    }
 
     #[test]
     fn ids_and_versions() {

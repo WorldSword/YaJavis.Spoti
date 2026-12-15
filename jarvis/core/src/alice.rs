@@ -168,17 +168,48 @@ fn extract_alice_event(envelope: &[u8]) -> Option<u64> {
     }
 }
 
-/// Отправить Алисе текстовый запрос. silent=false — она ответит голосом, как обычно. Блокирует ~0,2 с.
+/// Отправить Алисе текстовый запрос. silent=false — она ответит голосом, как обычно. Блокирует ~0,25 с.
 pub fn text(text: &str, silent: bool) -> Result<(), String> {
+    let addr: SocketAddr = "127.0.0.1:9875".parse().unwrap();
+    text_on(addr, text, silent)
+}
+
+fn text_on(addr: SocketAddr, text: &str, silent: bool) -> Result<(), String> {
     if crate::fastcmd::alice_schedule(text) == crate::fastcmd::AliceSchedule::Pending {
         return Err(crate::fastcmd::ALICE_TIME_QUESTION.into());
     }
-    let addr = "127.0.0.1:9875".parse().unwrap();
-    let mut c = std::net::TcpStream::connect_timeout(&addr, Duration::from_secs(1)).map_err(|e| format!("Алиса недоступна: {e}"))?;
+    let mut c = std::net::TcpStream::connect_timeout(&addr, Duration::from_secs(1))
+        .map_err(|e| format!("Алиса недоступна: {e}"))?;
     let _ = c.set_write_timeout(Some(Duration::from_secs(2)));
-    let r = c.write_all(&frame(text, silent)).map_err(|e| e.to_string());
-    std::thread::sleep(Duration::from_millis(150)); // дать aliced прочитать кадр до закрытия
-    r
+    c.write_all(&frame(text, silent)).map_err(|e| e.to_string())?;
+    let _ = c.flush();
+    // Дать aliced (в т.ч. на Станции 3 / orion) прочитать запрос и слить ответ до close(),
+    // чтобы ядро Linux отправило чистый FIN, а не RST (Connection reset by peer).
+    let _ = c.set_read_timeout(Some(Duration::from_millis(50)));
+    let deadline = Instant::now() + Duration::from_millis(250);
+    let mut buf = [0u8; 512];
+    let mut got_bytes = false;
+    while Instant::now() < deadline {
+        match c.read(&mut buf) {
+            Ok(0) => break,
+            Ok(_) => got_bytes = true,
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) => {}
+            Err(e) => {
+                if !got_bytes {
+                    return Err(format!("Алиса сбросила соединение: {e}"));
+                }
+                break;
+            }
+        }
+    }
+    let _ = c.shutdown(std::net::Shutdown::Write);
+    let _ = c.set_read_timeout(Some(Duration::from_millis(20)));
+    let _ = c.read(&mut buf);
+    Ok(())
 }
 
 /// Дословно озвучить фразу штатным голосом Алисы через `AliceCapability.START_VOCALIZE`.
@@ -524,44 +555,98 @@ fn misses_tap(mounts: &str, maps: &[String]) -> bool {
     mounts.contains(&format!(" {LAUNCH} ")) && !maps.is_empty() && !maps.iter().any(|m| m.contains("vqe_tap"))
 }
 
-pub(crate) fn platformd_maps() -> Vec<String> {
-    let mut out = vec![];
-    for d in std::fs::read_dir("/proc").into_iter().flatten().flatten() {
-        let p = d.path();
-        if !p.file_name().is_some_and(|n| n.to_string_lossy().bytes().all(|c| c.is_ascii_digit())) {
-            continue;
-        }
-        let Ok(cmd) = std::fs::read(p.join("cmdline")) else { continue };
-        let cmd = String::from_utf8_lossy(&cmd);
-        if cmd.contains("maind") && cmd.contains("--platformd")
-            && let Ok(m) = std::fs::read_to_string(p.join("maps"))
-        {
-            out.push(m);
-        }
-    }
-    out
+fn is_voice_daemon(cmdline: &[u8]) -> bool {
+    let mut args = cmdline.split(|&byte| byte == 0);
+    args.next().is_some_and(jarvis_station::quasar::is_voice_daemon)
+        && args.any(jarvis_station::quasar::is_voice_role)
 }
 
-fn skip_mic_restart(model_id: &str, has_hifi_dsp: bool) -> bool {
-    model_id == "street" || has_hifi_dsp
+fn voice_daemon_processes() -> impl Iterator<Item = (std::path::PathBuf, bool)> {
+    std::fs::read_dir("/proc").into_iter().flatten().flatten().filter_map(|entry| {
+        let path = entry.path();
+        if !path.file_name().is_some_and(|name| name.to_string_lossy().bytes().all(|c| c.is_ascii_digit())) {
+            return None;
+        }
+        let cmd = std::fs::read(path.join("cmdline")).ok()?;
+        if !is_voice_daemon(&cmd) {
+            return None;
+        }
+        let factory_midi = cmd.split(|&byte| byte == 0).skip(1).any(|arg| arg == b"--cucumber");
+        Some((path, factory_midi))
+    })
+}
+
+pub(crate) fn voice_daemon_running() -> bool {
+    voice_daemon_processes().next().is_some()
+}
+
+pub(crate) fn voice_daemon_maps() -> Vec<String> {
+    voice_daemon_processes()
+        .filter_map(|(path, _)| std::fs::read_to_string(path.join("maps")).ok())
+        .collect()
+}
+
+fn skip_mic_restart(model_id: &str) -> bool {
+    model_id == "street"
+}
+
+#[cfg(target_os = "linux")]
+fn stalled_capture_daemon(mic: &crate::audio::Mic, model_id: &str) -> Option<i32> {
+    use std::{fs, path::Path};
+    if !matches!(model_id, "lite" | "mini2") || mic.is_muted() || !mic.received_frames() {
+        return None;
+    }
+    let uptime = fs::read_to_string("/proc/uptime").ok()?;
+    if uptime.split_whitespace().next()?.parse::<f64>().ok()? > 180.0 {
+        return None;
+    }
+    if fs::read_to_string("/proc/asound/card0/pcm1c/sub0/status").ok()?.trim() != "closed" {
+        return None;
+    }
+    voice_daemon_processes().find_map(|(path, factory_midi)| {
+        let cmdline = fs::read(path.join("cmdline")).ok()?;
+        if factory_midi || !fs::read_to_string(path.join("maps")).ok()?.lines()
+            .any(|line| line.ends_with("/vqe_tap.so"))
+            || !cmdline.split(|byte| *byte == 0).any(|arg| arg == b"--platformd")
+        {
+            return None;
+        }
+        let status = fs::read_to_string(path.join("status")).ok()?;
+        let parent = status.lines().find_map(|line| line.strip_prefix("PPid:"))?.trim();
+        let launcher = fs::read_link(Path::new("/proc").join(parent).join("exe")).ok()?;
+        if !launcher.starts_with("/system") || launcher.file_name()?.to_str()? != "quasar_launcher2" {
+            return None;
+        }
+        path.file_name()?.to_str()?.parse().ok()
+    })
 }
 
 /// На Midi/Mini Алиса стартует раньше нас со штатным профилем — микрофона нет, пока её не перезапустить.
 pub fn watch_mic(mic: std::sync::Arc<crate::audio::Mic>) {
     std::thread::spawn(move || {
         std::thread::sleep(Duration::from_secs(25));
-        if mic.online() {
+        if mic.online() || mic.is_muted() || std::path::Path::new("/data/opt/jarvisd/no-alice").exists()
+            || std::path::Path::new("/data/opt/jarvisd/no-mic").exists()
+        {
             return;
         }
         let mounts = std::fs::read_to_string("/proc/mounts").unwrap_or_default();
-        if !misses_tap(&mounts, &platformd_maps()) {
+        let model_id = crate::hardware::station_model().id;
+        #[cfg(target_os = "linux")]
+        let stalled = stalled_capture_daemon(&mic, model_id);
+        #[cfg(not(target_os = "linux"))]
+        let stalled: Option<i32> = None;
+        if stalled.is_none() && !misses_tap(&mounts, &voice_daemon_maps()) {
             return;
         }
-        let model_id = crate::hardware::station_model().id;
-        let has_hifi_dsp = std::path::Path::new("/dev/hifi4dsp0").exists();
-        if skip_mic_restart(model_id, has_hifi_dsp) {
+        // The restart sequence below is for the current Quasar launcher.
+        if voice_daemon_processes().any(|(_, factory_midi)| factory_midi) {
+            log::info!("микрофон: на заводской прошивке Миди подключение завершится после перезагрузки колонки");
+            return;
+        }
+        if skip_mic_restart(model_id) {
             log::info!(
-                "микрофон: на колонке с HiFi-DSP ({model_id}) автоперезапуск Алисы отключён, чтобы не нарушать работу dsp_service"
+                "микрофон: на Станции Стрит автоперезапуск Алисы отключён, чтобы не нарушать работу dsp_service"
             );
             return;
         }
@@ -569,16 +654,33 @@ pub fn watch_mic(mic: std::sync::Arc<crate::audio::Mic>) {
             log::info!("микрофон: Алиса снова без vqe_tap.so — второй раз не перезапускаю, нужна перезагрузка колонки");
             return;
         }
-        if !std::path::Path::new(RUN_SCRIPT).exists() {
+        if stalled.is_none() && !std::path::Path::new(RUN_SCRIPT).exists() {
             log::info!("микрофон: Алиса запустилась раньше Джарвиса, а {RUN_SCRIPT} нет — перезапускать не рискую, перезагрузите колонку");
             return;
         }
-        let _ = std::fs::write(RESTART_MARK, "1");
-        log::info!("микрофон: Алиса запустилась раньше Джарвиса (без vqe_tap.so) — перезапускаю Алису");
-        match std::process::Command::new("/bin/sh").args(["-c", RESTART_SHELL]).output() {
-            Ok(o) if o.status.success() => {}
-            Ok(o) => return log::info!("микрофон: перезапуск Алисы не удался: {}", String::from_utf8_lossy(&o.stderr).trim()),
-            Err(e) => return log::info!("микрофон: перезапуск Алисы не удался: {e}"),
+        if std::fs::OpenOptions::new().create_new(true).write(true).open(RESTART_MARK).is_err() {
+            return;
+        }
+        if let Some(pid) = stalled {
+            #[cfg(target_os = "linux")]
+            {
+                if mic.online() || mic.is_muted() || stalled_capture_daemon(&mic, model_id) != Some(pid) {
+                    return;
+                }
+                log::info!("микрофон: штатный захват закрылся после первых кадров, перезапускаю только platformd");
+                if unsafe { libc::kill(pid, libc::SIGTERM) } != 0 {
+                    return log::info!("микрофон: platformd не перезапустился: {}", std::io::Error::last_os_error());
+                }
+            }
+            #[cfg(not(target_os = "linux"))]
+            let _ = pid;
+        } else {
+            log::info!("микрофон: Алиса запустилась раньше Джарвиса (без vqe_tap.so) — перезапускаю Алису");
+            match std::process::Command::new("/bin/sh").args(["-c", RESTART_SHELL]).output() {
+                Ok(o) if o.status.success() => {}
+                Ok(o) => return log::info!("микрофон: перезапуск Алисы не удался: {}", String::from_utf8_lossy(&o.stderr).trim()),
+                Err(e) => return log::info!("микрофон: перезапуск Алисы не удался: {e}"),
+            }
         }
         for i in 1..=60 {
             std::thread::sleep(Duration::from_secs(1));
@@ -598,6 +700,16 @@ mod tests {
         Arc,
         atomic::{AtomicBool, Ordering},
     };
+
+    #[test]
+    fn voice_daemon_match_requires_the_stock_daemon_and_exact_argument() {
+        assert!(is_voice_daemon(b"/system/vendor/quasar/maind\0--platformd\0"));
+        assert!(is_voice_daemon(b"/system/vendor/quasar/maind\0--cucumber\0"));
+        assert!(!is_voice_daemon(b"/system/vendor/quasar/maind\0--cucumber-test\0"));
+        assert!(!is_voice_daemon(b"/system/vendor/quasar/maind\0--mediad\0"));
+        assert!(!is_voice_daemon(b"/bin/sh\0-c\0maind --platformd\0"));
+        assert!(!is_voice_daemon(b"/bin/sh\0--cucumber\0"));
+    }
 
     fn make_event_frame(tag: u64, event_code: u64) -> Vec<u8> {
         let mut ev = vec![];
@@ -702,10 +814,49 @@ mod tests {
     }
 
     #[test]
-    fn skip_mic_restart_protects_street_and_hifi_dsp() {
-        assert!(super::skip_mic_restart("street", false));
-        assert!(super::skip_mic_restart("unknown", true));
-        assert!(!super::skip_mic_restart("lite", false));
-        assert!(!super::skip_mic_restart("mini2", false));
+    fn skip_mic_restart_only_protects_street() {
+        assert!(super::skip_mic_restart("street"));
+        assert!(!super::skip_mic_restart("midi"));
+        assert!(!super::skip_mic_restart("lite"));
+        assert!(!super::skip_mic_restart("mini2"));
+        assert!(!super::skip_mic_restart("unknown"));
+    }
+
+    #[test]
+    fn text_on_delivers_frame_without_rst_when_server_writes_back() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let _ = sock.set_read_timeout(Some(Duration::from_secs(2)));
+            let mut len_buf = [0u8; 4];
+            sock.read_exact(&mut len_buf).unwrap();
+            let size = u32::from_le_bytes(len_buf) as usize;
+            let mut body = vec![0u8; size];
+            sock.read_exact(&mut body).unwrap();
+            sock.write_all(&make_event_frame(210, 6)).unwrap();
+            let _ = sock.flush();
+            let mut extra = [0u8; 16];
+            sock.read(&mut extra)
+        });
+        super::text_on(addr, "привет", false).unwrap();
+        let eof = server.join().unwrap().unwrap();
+        assert_eq!(eof, 0);
+    }
+
+    #[test]
+    fn text_on_returns_err_when_peer_resets_before_reply() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (sock, _) = listener.accept().unwrap();
+            // Не читаем входящий кадр клиента и ждём его отправки: закрытие сокета
+            // с непрочитанными данными в буфере даёт TCP RST (Connection reset by peer).
+            std::thread::sleep(Duration::from_millis(30));
+            drop(sock);
+        });
+        let err = super::text_on(addr, "привет", false).unwrap_err();
+        server.join().unwrap();
+        assert!(err.contains("Алиса сбросила соединение"), "unexpected err: {err}");
     }
 }

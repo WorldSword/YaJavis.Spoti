@@ -39,7 +39,7 @@ fn reboot_origin(data_dir: &Path) -> Result<String, String> {
     #[cfg(target_os = "linux")]
     if data_dir == Path::new("/data/opt/jarvisd")
         && unsafe { libc::geteuid() } == 0
-        && Path::new("/etc/init.d/S98jarvisd").is_file()
+        && (Path::new("/etc/init.d/S98jarvisd").is_file() || Path::new("/etc/init.d/S96jarvisd").is_file())
         && Path::new("/sbin/reboot").is_file()
         && Path::new("/system/vendor/quasar/launch.json").is_file()
         && let Some(id) = boot_id()
@@ -259,6 +259,19 @@ impl Host {
         if raw.len() > ZIP_MAX {
             return Err(format!("архив плагина больше {} МБ", ZIP_MAX >> 20));
         }
+        // An offline maintenance build can pin one trusted training ZIP.
+        if source == "file" && option_env!("JARVIS_OFFLINE_TRAINING_SHA256").is_some_and(|expected| {
+            use sha2::{Digest, Sha256};
+            expected == hex::encode(Sha256::digest(raw))
+        }) {
+            let request = InstallRequest {
+                id: "training".into(),
+                repo: crate::DEFAULT_REPO.into(),
+                expected_version: String::new(),
+                update: false,
+            };
+            return self.install_reader(std::io::Cursor::new(raw), crate::DEFAULT_REPO, true, Some(&request), || true).await;
+        }
         self.install_reader(std::io::Cursor::new(raw), source, official, None, || true).await
     }
 
@@ -476,7 +489,13 @@ impl Host {
         };
         let api = super::catalog::github_api();
         let rel_url = format!("{api}/repos/{repo}/releases/latest");
-        let rel = crate::net::get_json(&rel_url).await.map_err(|e| format!("релиз {repo}: {e}"))?;
+        let rel = crate::net::get_json(&rel_url).await.map_err(|e| {
+            if e.contains("404") {
+                format!("у репозитория {repo} ещё нет опубликованного релиза")
+            } else {
+                format!("релиз {repo}: {e}")
+            }
+        })?;
         let assets = rel.get("assets").and_then(|a| a.as_array()).cloned().unwrap_or_default();
         let link = names.iter().find_map(|want| {
             assets.iter().find_map(|a| {

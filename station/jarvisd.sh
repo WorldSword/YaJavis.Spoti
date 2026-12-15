@@ -29,6 +29,7 @@ no_alice_on() {
         mount --bind "$EMPTY_LAUNCH" "$LAUNCH"
     fi
     if ! running "$VQE_PID" && [ -x "$D/jarvis-vqe" ]; then
+        LD_LIBRARY_PATH="/system/vendor/quasar/libs${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
         start-stop-daemon -S -b -m -p "$VQE_PID" -x "$D/jarvis-vqe" -- \
             --mic-sock "$RUN/mic.sock" --raw-sock "$RAW_SOCK" --ctl-sock "$CTL_SOCK" \
             >>"$LOG" 2>&1
@@ -37,9 +38,13 @@ no_alice_on() {
 
 mic_on() {
     # В автономном режиме (no-alice) микрофон ведёт jarvis-vqe без Алисы.
+    # Без jarvis-vqe Алису не выключаем: иначе колонка остаётся совсем без микрофона.
     if [ -f "$NO_ALICE" ]; then
-        no_alice_on
-        return 0
+        if [ -x "$D/jarvis-vqe" ]; then
+            no_alice_on
+            return 0
+        fi
+        echo "no-alice: нет jarvis-vqe, оставляю микрофон через Алису" >>"$LOG"
     fi
     # профиль запуска Алисы с нашим vqe_tap.so; если не получилось — Джарвис работает без микрофона
     [ -f "$D/no-mic" ] && return 0
@@ -51,24 +56,88 @@ mic_on() {
     fi
 }
 
+# Старые установки (до 0.10.16) обновляются из панели без jarvis-supervisor: ядро кладёт
+# новую версию в $RUN/jarvisd.next и выходит, а цикл ниже подменяет файл. Этот скрипт
+# приходит на такие колонки обновлением, поэтому без supervisor он обязан работать по-старому,
+# иначе после перезагрузки Джарвис не запускается (issue #101).
+apply_update() {
+    [ -f "$RUN/jarvisd.next" ] || return 0
+    echo "$(date) обновление: ставлю новую версию" >>"$LOG"
+    rm -f "$D/jarvisd"
+    if cp "$RUN/jarvisd.next" "$D/jarvisd" && chmod 755 "$D/jarvisd"; then
+        rm -f "$RUN/jarvisd.next"
+    else
+        echo "$(date) обновление: не удалось скопировать — пробую ещё раз" >>"$LOG"
+        sleep 2
+        rm -f "$D/jarvisd"
+        cp "$RUN/jarvisd.next" "$D/jarvisd" && chmod 755 "$D/jarvisd" && rm -f "$RUN/jarvisd.next"
+    fi
+    sync
+}
+
+legacy_loop() {
+    while [ ! -f "$D/disabled" ]; do
+        [ -f "$LOG" ] && [ "$(wc -c < "$LOG")" -gt 1048576 ] && mv -f "$LOG" "$LOG.1"
+        apply_update
+        "$D/jarvisd" -data "$D" -mic "$RUN/mic.sock" >>"$LOG" 2>&1 &
+        echo $! > "$PID"
+        wait $!
+        sleep 3
+    done
+}
+
 loop() {
-    exec "$D/jarvis-supervisor" "$D" "$RUN" >>"$RUN/supervisor.log" 2>&1
+    if [ -x "$D/jarvis-supervisor" ]; then
+        exec "$D/jarvis-supervisor" "$D" "$RUN" >>"$RUN/supervisor.log" 2>&1
+    fi
+    echo "$(date) запуск без jarvis-supervisor (старая установка)" >>"$LOG"
+    legacy_loop
 }
 
 start() {
     mkdir -p "$RUN"
-    [ -f "$NO_ALICE" ] && no_alice_on
+    [ -f "$NO_ALICE" ] && [ -x "$D/jarvis-vqe" ] && ! pidof maind >/dev/null 2>&1 && no_alice_on
     running "$LOOP" && return 0
-    [ -x "$D/jarvis-supervisor" ] || return 1
+    [ -x "$D/jarvis-supervisor" ] || [ -x "$D/jarvisd" ] || return 1
     # отдельный сеанс: не умирает вместе с adb/ssh, из которых запущен
     start-stop-daemon -S -b -m -p "$LOOP" -x /bin/sh -- "$D/jarvisd.sh" loop
 }
 
 stop() {
-    running "$LOOP" && kill "$(cat "$LOOP")" 2>/dev/null
-    running "$PID" && kill "$(cat "$PID")" 2>/dev/null
-    running "$VQE_PID" && kill "$(cat "$VQE_PID")" 2>/dev/null
-    rm -f "$LOOP" "$PID" "$VQE_PID"
+    pids=""
+    for f in "$LOOP" "$PID" "$VQE_PID"; do
+        if [ -f "$f" ]; then
+            p=$(cat "$f" 2>/dev/null)
+            if [ -n "$p" ] && kill -0 "$p" 2>/dev/null; then
+                kill "$p" 2>/dev/null
+                pids="$pids $p"
+            fi
+        fi
+    done
+    if [ -n "$pids" ]; then
+        i=0
+        while [ "$i" -lt 5 ]; do
+            alive=0
+            for p in $pids; do
+                if kill -0 "$p" 2>/dev/null; then
+                    alive=1
+                    break
+                fi
+            done
+            [ "$alive" -eq 0 ] && break
+            sleep 1
+            i=$((i + 1))
+        done
+        killed=0
+        for p in $pids; do
+            if kill -0 "$p" 2>/dev/null; then
+                kill -9 "$p" 2>/dev/null
+                killed=1
+            fi
+        done
+        [ "$killed" -eq 1 ] && sleep 1
+    fi
+    rm -f "$LOOP" "$PID" "$VQE_PID" "$RUN/port" "$RUN/rust.ready"
 }
 
 mic_state() {
@@ -88,7 +157,11 @@ mic_state() {
     state="не загружен (нужна перезагрузка)"
     for p in /proc/[0-9]*; do
         [ -r "$p/cmdline" ] || continue
-        if tr '\0' ' ' <"$p/cmdline" 2>/dev/null | grep -q -- '--platformd'; then
+        if tr '\0' '\n' <"$p/cmdline" 2>/dev/null | awk -F/ '
+            NR == 1 { maind = ($NF == "maind"); next }
+            maind && /^--(platformd|cucumber)$/ { found = 1 }
+            END { exit !found }
+        '; then
             if grep -q 'vqe_tap\.so (deleted)' "$p/maps" 2>/dev/null; then
                 echo "устарел (нужна перезагрузка)"
                 return
@@ -114,8 +187,12 @@ boot)
     ;;
 start) start ;;
 loop) loop ;;
-stop) stop ;;
-restart) stop; sleep 1; start ;;
+stop)
+    stop
+    # /tmp живёт в памяти: при перезагрузке (rcK зовёт S98jarvisd stop) журнал иначе пропадает.
+    [ -s "$LOG" ] && tail -c 524288 "$LOG" > "$D/jarvisd.prev.log" 2>/dev/null && sync
+    ;;
+restart) stop; start ;;
 no-alice)
     case "$2" in
     on)
@@ -147,7 +224,7 @@ uninstall)
     touch "$D/disabled"
     while mounted "$LAUNCH"; do umount "$LAUNCH" || break; done
     mount -o remount,rw / 2>/dev/null
-    rm -f "$INIT"
+    rm -f "$INIT" /etc/init.d/S96jarvisd
     mount -o remount,ro / 2>/dev/null
     rm -rf "$D" "$RUN"
     sync

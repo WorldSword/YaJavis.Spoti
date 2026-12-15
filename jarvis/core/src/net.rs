@@ -21,6 +21,21 @@ pub fn direct() -> &'static reqwest::Client {
     })
 }
 
+/// Прямой клиент без редиректов для быстрой проверки релизов в каталоге по заголовку Location.
+pub fn direct_no_redirect() -> &'static reqwest::Client {
+    static C: OnceLock<reqwest::Client> = OnceLock::new();
+    C.get_or_init(|| {
+        reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .user_agent(user_agent())
+            .connect_timeout(Duration::from_secs(10))
+            .timeout(Duration::from_secs(15))
+            .pool_max_idle_per_host(8)
+            .build()
+            .expect("http")
+    })
+}
+
 /// Клиент через SOCKS5 туннеля VPN (socks — «127.0.0.1:port»).
 pub fn via_socks(socks: &str, user: &str, pass: &str, timeout: Duration) -> Result<reqwest::Client, String> {
     let proxy = reqwest::Proxy::all(format!("socks5h://{socks}")).map_err(|e| e.to_string())?.basic_auth(user, pass);
@@ -42,6 +57,15 @@ pub async fn get_json(url: &str) -> Result<Value, String> {
         .await
         .map_err(|e| short(&e))?;
     let code = resp.status().as_u16();
+    if code == 403
+        && resp
+            .headers()
+            .get("x-ratelimit-remaining")
+            .and_then(|v| v.to_str().ok())
+            == Some("0")
+    {
+        return Err("GitHub ограничил запросы с этого IP (403 rate limit). Подождите или смените IP/VPN".into());
+    }
     if code != 200 {
         return Err(format!("GitHub ответил {code}"));
     }

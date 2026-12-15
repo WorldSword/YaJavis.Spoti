@@ -32,6 +32,7 @@ export function connDefs() {
   const vpn = S.vless || {};
   const chatgpt = S.chatgpt;
   const youtube = S.youtube || {};
+  const ym = S.yandex_music || {};
   const account = youtube.account || {};
   const ytLabel = [
     account.name && account.name !== "Аккаунт Google" ? account.name : "",
@@ -46,7 +47,7 @@ export function connDefs() {
   });
   return [
     { id: "homeassistant", group: "home", plugin: servicePlugin("homeassistant"), mono: "HA", name: "Home Assistant",
-      about: "Устройства дома, Xiaomi Home и уборка выбранных комнат",
+      about: "Полное управление умным домом, WebSocket-состояния, скрипты, климат и обратная связь HA → Джарвис",
       on: Boolean(S.home_assistant?.configured), state: S.home_assistant?.configured ? "подключено" : "не подключено" },
     { id: "chatgpt", plugin: "", group: "voice", mono: "GP", name: "Подписка ChatGPT",
       about: "Голос Джарвиса за счёт подписки Plus или Pro — без оплаты API за минуты",
@@ -55,7 +56,7 @@ export function connDefs() {
       state: chatgpt.signed_in ? ["вход выполнен", chatgpt.plan].filter(Boolean).join(" · ")
         : chatgpt.login?.code ? "ждёт код" : "не подключено" },
     key("openai", { mono: "AI", name: "OpenAI", place: "sk-…", about: "Голос и «мозг» Джарвиса. Живой разговор — примерно 5 центов в минуту" }),
-    key("gemini", { mono: "Ge", name: "Google Gemini", place: "AIza…", optional: true,
+    key("gemini", { mono: "Ge", name: "Google Gemini", place: "AQ.… / AIza…", optional: true,
       about: "Gemini Live — примерно вдвое дешевле GPT-Live, есть бесплатный уровень. Можно добавить несколько ключей: у каждого свой бесплатный лимит",
       more: "Какой движок отвечает, выбирается у ассистента." }),
     key("grok", { mono: "xA", name: "xAI Grok", place: "xai-…", optional: true, about: "Grok Voice — сам ищет в интернете",
@@ -72,10 +73,15 @@ export function connDefs() {
       more: "Там, где YouTube заблокирован (Россия), включите «Через VPN»",
       on: Boolean(account.signed_in || youtube.set), wait: !account.signed_in && Boolean(account.code),
       state: account.signed_in ? (ytLabel || "вход выполнен") : youtube.set ? (ytLabel ? `${ytLabel} · куки` : "куки загружены") : account.code ? "ждёт код" : "не подключено" },
+    { id: "yandex-music", group: "media", plugin: "yandex-music", mono: "ЯМ", name: "Яндекс Музыка",
+      about: "Поиск треков, Моя волна, Мне нравится и плейлисты напрямую без Алисы",
+      more: "Войдите в аккаунт Яндекса, чтобы открыть свою музыку",
+      on: Boolean(ym.configured), need: !ym.configured,
+      state: ym.configured ? (ym.status || "вход сохранён") : "войдите в Яндекс" },
     { id: "vpn", group: "system", plugin: "vpn", icon: "shield", name: "VPN для Джарвиса",
       about: "Через VPN идёт только сам Джарвис, Алиса — всегда напрямую. Что именно пускать через VPN — галочки ниже",
-      on: Boolean(vpn.set) && !vpn.error, bad: Boolean(vpn.error), need: !vpn.set,
-      state: vpn.set ? (vpn.error ? "ошибка" : vpn.name || vpn.host) : "не задан" },
+      on: Boolean(vpn.set) && !vpn.error && vpn.tcp_tunnel_health?.status === "traffic_ok", bad: Boolean(vpn.error) || ["setup_failed", "setup_timeout"].includes(vpn.tcp_tunnel_health?.status), need: !vpn.set,
+      state: vpn.set ? (vpn.error ? "ошибка" : ["setup_failed", "setup_timeout"].includes(vpn.tcp_tunnel_health?.status) ? "последнее TCP-подключение не удалось" : vpn.tcp_tunnel_health?.status === "traffic_ok" ? vpn.name || vpn.host : "настроен, связь не подтверждена") : (S.vpn_subscriptions?.length ? `подписок: ${S.vpn_subscriptions.length}` : "не задан") },
   ];
 }
 
@@ -385,6 +391,21 @@ export async function uploadConnectionPlugin(file) {
 
 export async function serviceAction(t, root, redraw) {
   const field = (selector) => root.querySelector(selector);
+  async function saveInput(button, input, write, message) {
+    input.disabled = true;
+    try {
+      await act(button, async () => {
+        await write();
+        input.value = "";
+        input.dispatchEvent(new Event("input"));
+        await redraw();
+      }, message);
+    } finally {
+      input.disabled = false;
+      button.disabled = !input.value.trim();
+    }
+  }
+
   if (t.matches("input[data-vpn]")) {
     const svc = t.dataset.vpn, on = t.checked;
     try { await api("PUT", "/api/settings", { vpn: { [svc]: on } }); delete CONN.net[svc]; await redraw(); toast(`${VPN_NAMES.find(([id]) => id === svc)?.[1] || svc}: ${on ? "через VPN" : "напрямую"}`); }
@@ -433,11 +454,28 @@ export async function serviceAction(t, root, redraw) {
   const b = t.closest("[data-key]"), c = t.closest("[data-clear]");
   if (b) {
     const input = field("#k-" + b.dataset.key);
+    const errEl = field("[data-key-err]");
+    if (errEl) errEl.textContent = "";
     const val = input.value.trim();
     if (!val) return toast("Сначала вставьте ключ в поле", true);
-    return act(b, async () => { await api("PUT", "/api/keys", { [b.dataset.key]: val }); input.value = ""; delete CONN.net[b.dataset.key]; await redraw(); }, (b.dataset.key === "elevenlabs" && (S.eleven_keys || []).length > 1) || (b.dataset.key === "gemini" && (S.gemini_keys || []).length > 1) ? "Ключ добавлен в запас" : "Ключ сохранён");
+    return saveInput(b, input, async () => {
+      try {
+        await api("PUT", "/api/keys", { [b.dataset.key]: val });
+        delete CONN.net[b.dataset.key];
+      } catch (err) {
+        if (errEl) errEl.textContent = err.message;
+        throw err;
+      }
+    }, (b.dataset.key === "elevenlabs" && (S.eleven_keys || []).length > 1) || (b.dataset.key === "gemini" && (S.gemini_keys || []).length > 1) ? "Ключ добавлен в запас" : "Ключ сохранён");
   }
   if (c) { if (confirm(c.dataset.clear === "elevenlabs" && (S.eleven_keys || []).length > 1 ? "Убрать все ключи ElevenLabs с колонки?" : c.dataset.clear === "gemini" && (S.gemini_keys || []).length > 1 ? "Убрать все ключи Google с колонки?" : "Убрать этот ключ с колонки?")) act(c, async () => { await api("PUT", "/api/keys", { [c.dataset.clear]: "" }); delete CONN.net[c.dataset.clear]; await redraw(); }); return; }
+  if (t.id === "ym-quality") {
+    const quality = t.value;
+    return act(t, async () => {
+      await api("POST", "/api/plugins/yandex-music/settings", { quality });
+      await redraw();
+    }, quality === "normal" ? "Качество: 192 кбит/с" : "Качество: до 320 кбит/с");
+  }
   const btn = t.closest("button[id]");
   if (!btn) return;
   switch (btn.id) {
@@ -459,12 +497,56 @@ export async function serviceAction(t, root, redraw) {
       const input = field("#yt-cookies");
       const txt = input.value.trim();
       if (!txt) return toast("Сначала вставьте текст файла cookies.txt", true);
-      return act(btn, async () => { await api("PUT", "/api/youtube", { cookies: txt }); input.value = ""; await redraw(); }, "YouTube принял вход");
+      return saveInput(btn, input, () => api("PUT", "/api/youtube", { cookies: txt }), "YouTube принял вход");
     }
     case "yt-clear": if (confirm("Убрать вход в YouTube с колонки?")) act(btn, async () => { await api("DELETE", "/api/youtube"); await redraw(); }); return;
+    case "ym-save": {
+      const input = field("#ym-token");
+      const pasted = input?.value.trim() || "";
+      let token = pasted.replace(/^(OAuth|Bearer)\s+/i, "");
+      if (pasted.startsWith("https://")) {
+        try {
+          const url = new URL(pasted);
+          token = new URLSearchParams(url.hash.slice(1)).get("access_token") || url.searchParams.get("access_token") || "";
+        } catch { token = ""; }
+      }
+      if (!/^[\w.~-]{20,512}$/.test(token)) {
+        return toast("Войдите в Яндекс и скопируйте всю ссылку из адресной строки после входа.", true);
+      }
+      return act(btn, async () => {
+        await api("POST", "/api/plugins/yandex-music/settings", { token });
+        input.value = "";
+        try {
+          const result = await api("POST", "/api/plugins/yandex-music/actions/check", {});
+          toast(result?.message || "Вход в Яндекс Музыку проверен");
+        } catch {
+          toast("Вход сохранён, но Яндекс Музыка его не подтвердила. Проверьте связь или войдите заново.", true);
+        } finally {
+          await redraw();
+        }
+      });
+    }
+    case "ym-check": return act(btn, async () => {
+      const r = await api("POST", "/api/plugins/yandex-music/actions/check", {});
+      await redraw();
+      if (r?.message) toast(r.message);
+    });
+    case "ym-wave": return act(btn, async () => {
+      const r = await api("POST", "/api/plugins/yandex-music/actions/wave", {});
+      await redraw();
+      if (r?.message) toast(r.message);
+    });
+    case "ym-clear": if (confirm("Выйти из Яндекс Музыки на колонке?")) {
+      return act(btn, async () => {
+        await api("POST", "/api/plugins/yandex-music/settings", { token: null });
+        await redraw();
+      }, "Вышли из Яндекс Музыки");
+    } return;
     case "vless-save": {
       const input = field("#vless");
-      return act(btn, async () => { await api("PUT", "/api/vless", { link: input.value }); input.value = ""; await redraw(); }, "Ссылка сохранена — проверьте связь");
+      const link = input.value.trim();
+      if (!link) return;
+      return saveInput(btn, input, () => api("PUT", "/api/vless", { link }), "Ссылка сохранена — проверьте связь");
     }
     case "vless-clear": if (confirm("Убрать VPN? Колонка пойдёт в интернет напрямую.")) act(btn, async () => { await api("PUT", "/api/vless", { link: "" }); await redraw(); }); return;
   }

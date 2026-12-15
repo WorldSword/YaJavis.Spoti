@@ -13,6 +13,21 @@ use std::{
 };
 use tokio::io::AsyncWriteExt;
 
+const MAX_NOTES_CHARS: usize = 32_000;
+
+/// Обрезает текст релиза по границе строки, не разрывая Markdown-разметку посередине.
+fn trim_release_notes(raw: &str, max_chars: usize) -> String {
+    if raw.chars().count() <= max_chars {
+        return raw.to_owned();
+    }
+    let head: String = raw.chars().take(max_chars).collect();
+    if let Some(pos) = head.rfind('\n').filter(|&p| p > 0) {
+        format!("{}\n\n…", head[..pos].trim_end())
+    } else {
+        format!("{}…", head.trim_end())
+    }
+}
+
 #[derive(Deserialize)]
 struct Release {
     tag_name: String,
@@ -45,6 +60,44 @@ struct Candidate {
     url: String,
     digest: String,
     notes: String,
+    tap: Option<(String, String)>,
+    vqe: Option<(String, String)>,
+    bio: Option<(String, String)>,
+    jarvisd_sh: Option<(String, String)>,
+}
+
+fn valid_direct_version(v: &str) -> bool {
+    !v.is_empty()
+        && v.len() <= 32
+        && !v.contains("..")
+        && v.bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'-' | b'_'))
+}
+
+fn detect_userland_in(paths: &[&Path]) -> Option<&'static str> {
+    for candidate in paths {
+        let Ok(mut f) = std::fs::File::open(candidate) else {
+            continue;
+        };
+        let mut hdr = [0u8; 5];
+        if std::io::Read::read_exact(&mut f, &mut hdr).is_ok() && &hdr[..4] == b"\x7fELF" {
+            match hdr[4] {
+                1 => return Some("armhf"),
+                2 => return Some("arm64"),
+                _ => {}
+            }
+        }
+    }
+    None
+}
+
+fn detect_userland(data: &Path) -> Option<&'static str> {
+    let tap = data.join("vqe_tap.so");
+    detect_userland_in(&[
+        Path::new("/system/vendor/quasar/libs/libyandex_evil.so"),
+        Path::new("/system/vendor/quasar/maind"),
+        tap.as_path(),
+    ])
 }
 
 #[derive(Default)]
@@ -154,6 +207,29 @@ impl Updater {
         if !plugins::catalog::valid_repo(&repo) {
             return Err("Репозиторий должен быть в формате владелец/имя".into());
         }
+        let userland = detect_userland(&self.data);
+        match self.candidate_api(&repo, &required, userland).await {
+            Ok(candidate) => Ok(candidate),
+            Err(api_err) => {
+                if plugins::catalog::github_api() == "https://api.github.com" {
+                    match candidate_direct_from("https://github.com", &repo, &required, userland).await {
+                        Ok(candidate) => return Ok(candidate),
+                        Err(direct_err) => {
+                            log::debug!("обновление (прямой fallback): {direct_err}");
+                        }
+                    }
+                }
+                Err(api_err)
+            }
+        }
+    }
+
+    async fn candidate_api(
+        &self,
+        repo: &str,
+        required: &[String],
+        userland: Option<&str>,
+    ) -> Result<Candidate, String> {
         let release: Release = serde_json::from_value(
             net::get_json(&format!(
                 "{}/repos/{repo}/releases/latest",
@@ -176,14 +252,21 @@ impl Updater {
         if release.tag_name.trim_start_matches('v') != builds.version {
             return Err("Версия каталога не совпадает с релизом".into());
         }
-        let build = select(&builds.builds, jarvis_station::arch(), &required)
+        let build = select(&builds.builds, jarvis_station::arch(), required)
             .ok_or("В релизе нет сборки ровно с выбранными Rust-модулями")?;
         let catalog = net::download(find("SHA256SUMS")?, 256 << 10).await?;
-        let digest = jarvis_station::checksum(
-            std::str::from_utf8(&catalog).map_err(|_| "Некорректный SHA256SUMS")?,
-            &build.asset,
-        )
-        .ok_or("В SHA256SUMS нет контрольной суммы сборки")?;
+        let catalog_str = std::str::from_utf8(&catalog).map_err(|_| "Некорректный SHA256SUMS")?;
+        let digest = jarvis_station::checksum(catalog_str, &build.asset)
+            .ok_or("В SHA256SUMS нет контрольной суммы сборки")?;
+        let opt_asset = |name: &str| -> Option<(String, String)> {
+            let url = find(name).ok()?;
+            let sum = jarvis_station::checksum(catalog_str, name)?;
+            Some((url.into(), sum))
+        };
+        let tap = userland.and_then(|ul| opt_asset(&format!("vqe_tap-{ul}.so")));
+        let vqe = userland.and_then(|ul| opt_asset(&format!("jarvis-vqe-{ul}")));
+        let bio = userland.and_then(|ul| opt_asset(&format!("jarvis-bio-{ul}")));
+        let jarvisd_sh = opt_asset("jarvisd.sh");
         Ok(Candidate {
             image: Image {
                 format: IDENTITY.into(),
@@ -193,13 +276,98 @@ impl Updater {
             },
             url: find(&build.asset)?.into(),
             digest,
-            notes: release
-                .body
-                .unwrap_or_default()
-                .chars()
-                .take(4000)
-                .collect(),
+            notes: trim_release_notes(release.body.as_deref().unwrap_or(""), MAX_NOTES_CHARS),
+            tap,
+            vqe,
+            bio,
+            jarvisd_sh,
         })
+    }
+
+    fn write_companion_atomic(
+        &self,
+        target: &Path,
+        bytes: &[u8],
+        expected_digest: &str,
+    ) -> bool {
+        let fname = target.file_name().and_then(|s| s.to_str()).unwrap_or("companion");
+        let part = self.data.join(format!("{fname}.new"));
+        let wrote = (|| -> std::io::Result<()> {
+            use std::io::Write;
+            let mut opts = std::fs::OpenOptions::new();
+            opts.write(true).create(true).truncate(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o755);
+            }
+            let mut f = opts.open(&part)?;
+            f.write_all(bytes)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                f.set_permissions(std::fs::Permissions::from_mode(0o755))?;
+            }
+            f.sync_all()
+        })();
+        if wrote.is_err() {
+            let _ = std::fs::remove_file(&part);
+            return false;
+        }
+        let ok_digest = jarvis_station::sha256(&part).is_ok_and(|got| got == expected_digest);
+        if !ok_digest || std::fs::rename(&part, target).is_err() {
+            let _ = std::fs::remove_file(&part);
+            return false;
+        }
+        let _ = jarvis_station::sync_dir(&self.data);
+        true
+    }
+
+    async fn update_elf_companion(
+        &self,
+        target_name: &str,
+        url: &str,
+        expected_digest: &str,
+        max_bytes: usize,
+        log_msg: &str,
+    ) {
+        let target = self.data.join(target_name);
+        if jarvis_station::sha256(&target).is_ok_and(|cur| cur == expected_digest) {
+            return;
+        }
+        let Ok(bytes) = net::download(url, max_bytes).await else {
+            return;
+        };
+        if bytes.len() < 5 || &bytes[..4] != b"\x7fELF" {
+            return;
+        }
+        if self.write_companion_atomic(&target, &bytes, expected_digest) {
+            log::info!("{log_msg}");
+        }
+    }
+
+    async fn update_script_companion(
+        &self,
+        target_name: &str,
+        url: &str,
+        expected_digest: &str,
+    ) {
+        let target = self.data.join(target_name);
+        if !target.is_file() {
+            return;
+        }
+        if jarvis_station::sha256(&target).is_ok_and(|cur| cur == expected_digest) {
+            return;
+        }
+        let Ok(bytes) = net::download(url, 128 << 10).await else {
+            return;
+        };
+        if !bytes.starts_with(b"#!/bin/sh") || bytes.contains(&b'\r') {
+            return;
+        }
+        if self.write_companion_atomic(&target, &bytes, expected_digest) {
+            log::info!("обновление: скрипт {target_name} обновлён");
+        }
     }
 
     pub async fn check(&self) -> Result<(), String> {
@@ -265,6 +433,44 @@ impl Updater {
                 }
                 file.flush().await.map_err(|e| e.to_string())?;
                 drop(file);
+                if module.is_none()
+                    && (std::env::var_os("JARVIS_READY_PATH").is_some()
+                        || self.data.join("jarvisd.sh").is_file())
+                {
+                    if let Some((tap_url, tap_digest)) = &candidate.tap {
+                        self.update_elf_companion(
+                            "vqe_tap.so",
+                            tap_url,
+                            tap_digest,
+                            512 << 10,
+                            "микрофон: vqe_tap.so обновлён — перезагрузите колонку, чтобы применить",
+                        )
+                        .await;
+                    }
+                    if let Some((vqe_url, vqe_digest)) = &candidate.vqe {
+                        self.update_elf_companion(
+                            "jarvis-vqe",
+                            vqe_url,
+                            vqe_digest,
+                            512 << 10,
+                            "автономный режим: jarvis-vqe установлен/обновлён",
+                        )
+                        .await;
+                    }
+                    if let Some((bio_url, bio_digest)) = &candidate.bio {
+                        self.update_elf_companion(
+                            "jarvis-bio",
+                            bio_url,
+                            bio_digest,
+                            512 << 10,
+                            "биометрия: jarvis-bio установлен/обновлён",
+                        )
+                        .await;
+                    }
+                    if let Some((sh_url, sh_digest)) = &candidate.jarvisd_sh {
+                        self.update_script_companion("jarvisd.sh", sh_url, sh_digest).await;
+                    }
+                }
                 self.stage(&path, Some(&candidate), module).await
             }
             .await;
@@ -422,6 +628,59 @@ impl Updater {
     }
 }
 
+async fn candidate_direct_from(
+    base: &str,
+    repo: &str,
+    required: &[String],
+    userland: Option<&str>,
+) -> Result<Candidate, String> {
+    let base = base.trim_end_matches('/');
+    let manifest = net::download(
+        &format!("{base}/{repo}/releases/latest/download/rust-builds.json"),
+        256 << 10,
+    )
+    .await?;
+    let builds: Builds =
+        serde_json::from_slice(&manifest).map_err(|_| "Некорректный каталог Rust-сборок")?;
+    if !valid_direct_version(&builds.version) {
+        return Err("Некорректная версия каталога".into());
+    }
+    let ver = &builds.version;
+    let build = select(&builds.builds, jarvis_station::arch(), required)
+        .ok_or("В релизе нет сборки ровно с выбранными Rust-модулями")?;
+    let catalog = net::download(
+        &format!("{base}/{repo}/releases/download/v{ver}/SHA256SUMS"),
+        256 << 10,
+    )
+    .await?;
+    let catalog_str = std::str::from_utf8(&catalog).map_err(|_| "Некорректный SHA256SUMS")?;
+    let digest = jarvis_station::checksum(catalog_str, &build.asset)
+        .ok_or("В SHA256SUMS нет контрольной суммы сборки")?;
+    let opt_direct = |name: &str| -> Option<(String, String)> {
+        let sum = jarvis_station::checksum(catalog_str, name)?;
+        Some((format!("{base}/{repo}/releases/download/v{ver}/{name}"), sum))
+    };
+    let tap = userland.and_then(|ul| opt_direct(&format!("vqe_tap-{ul}.so")));
+    let vqe = userland.and_then(|ul| opt_direct(&format!("jarvis-vqe-{ul}")));
+    let bio = userland.and_then(|ul| opt_direct(&format!("jarvis-bio-{ul}")));
+    let jarvisd_sh = opt_direct("jarvisd.sh");
+    Ok(Candidate {
+        image: Image {
+            format: IDENTITY.into(),
+            version: ver.clone(),
+            arch: build.arch.clone(),
+            modules: build.modules.clone(),
+        },
+        url: format!("{base}/{repo}/releases/download/v{ver}/{}", build.asset),
+        digest,
+        notes: String::new(),
+        tap,
+        vqe,
+        bio,
+        jarvisd_sh,
+    })
+}
+
 pub(crate) fn same_modules(left: &[String], right: &[String]) -> bool {
     left.len() == right.len()
         && left.iter().all(|id| right.contains(id))
@@ -479,6 +738,16 @@ async fn identify(path: &Path) -> Result<Image, String> {
 mod tests {
     use super::*;
     #[test]
+    fn published_jarvisd_sh_still_runs_legacy_installs() {
+        // Ядро 0.10.36+ ставит этот скрипт обновлением и на колонки без jarvis-supervisor (#101).
+        let script = include_str!("../../../station/jarvisd.sh");
+        assert!(script.contains("apply_update") && script.contains("jarvisd.next"), "старая схема обновления");
+        assert!(script.contains("legacy_loop"), "запуск без jarvis-supervisor");
+        assert!(script.contains("no_alice_on") && script.contains("jarvis-vqe"), "режим без Алисы");
+        assert!(!script.contains('\r'));
+    }
+
+    #[test]
     fn selects_only_the_exact_installed_module_set() {
         let mk = |arch: &str, bytes, ids: &[&str]| Build {
             arch: arch.into(),
@@ -527,5 +796,191 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn detects_elf_userland_and_validates_versions() {
+        let dir = std::env::temp_dir().join(format!("jarvis-elf-{}", crate::settings::rand_hex(6)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let bin = dir.join("vqe_tap.so");
+        std::fs::write(&bin, b"\x7fELF\x01\x01\x01\x00").unwrap();
+        assert_eq!(detect_userland_in(&[bin.as_path()]), Some("armhf"));
+        std::fs::write(&bin, b"\x7fELF\x02\x01\x01\x00").unwrap();
+        assert_eq!(detect_userland_in(&[bin.as_path()]), Some("arm64"));
+        std::fs::write(&bin, b"not-elf").unwrap();
+        assert_eq!(detect_userland_in(&[bin.as_path()]), None);
+        assert!(valid_direct_version("0.10.27"));
+        assert!(valid_direct_version("0.10.27-rc1"));
+        assert!(!valid_direct_version("../0.10.27"));
+        assert!(!valid_direct_version("0.10.27/evil"));
+        assert!(!valid_direct_version(""));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn direct_fallback_resolves_build_and_tap() {
+        use axum::{Router, routing::get};
+
+        let arch = jarvis_station::arch();
+        let asset = format!("jarvisd-{arch}");
+        let hex_core = "a".repeat(64);
+        let hex_tap = "b".repeat(64);
+        let hex_vqe = "c".repeat(64);
+        let hex_bio = "d".repeat(64);
+        let hex_sh = "e".repeat(64);
+        let manifest = json!({
+            "version": "0.10.27",
+            "builds": [{"arch": arch, "asset": asset, "modules": [], "bytes": 1234567}]
+        })
+        .to_string();
+        let sums = format!(
+            "{hex_core}  {asset}\n{hex_tap}  vqe_tap-arm64.so\n{hex_vqe}  jarvis-vqe-arm64\n{hex_bio}  jarvis-bio-arm64\n{hex_sh}  jarvisd.sh\n"
+        );
+
+        let app = Router::new()
+            .route(
+                "/newfpv/YaJarvis/releases/latest/download/rust-builds.json",
+                get(move || async move { manifest }),
+            )
+            .route(
+                "/newfpv/YaJarvis/releases/download/v0.10.27/SHA256SUMS",
+                get(move || async move { sums }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let c = candidate_direct_from(
+            &format!("http://{addr}"),
+            "newfpv/YaJarvis",
+            &[],
+            Some("arm64"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(c.image.version, "0.10.27");
+        assert_eq!(c.digest, hex_core);
+        assert_eq!(
+            c.url,
+            format!("http://{addr}/newfpv/YaJarvis/releases/download/v0.10.27/{asset}")
+        );
+        assert_eq!(
+            c.tap,
+            Some((
+                format!("http://{addr}/newfpv/YaJarvis/releases/download/v0.10.27/vqe_tap-arm64.so"),
+                hex_tap
+            ))
+        );
+        assert_eq!(
+            c.vqe,
+            Some((
+                format!("http://{addr}/newfpv/YaJarvis/releases/download/v0.10.27/jarvis-vqe-arm64"),
+                hex_vqe
+            ))
+        );
+        assert_eq!(
+            c.bio,
+            Some((
+                format!("http://{addr}/newfpv/YaJarvis/releases/download/v0.10.27/jarvis-bio-arm64"),
+                hex_bio
+            ))
+        );
+        assert_eq!(
+            c.jarvisd_sh,
+            Some((
+                format!("http://{addr}/newfpv/YaJarvis/releases/download/v0.10.27/jarvisd.sh"),
+                hex_sh
+            ))
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn companion_updaters_verify_sha256_elf_and_lf_scripts() {
+        use axum::{Router, routing::get};
+        use sha2::{Digest, Sha256};
+
+        let dir = std::env::temp_dir().join(format!("jarvis-comp-{}", crate::settings::rand_hex(6)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Store::open(dir.join("settings.json")).unwrap();
+        let host = crate::plugins::Host::new(dir.clone(), crate::plugins::Hooks::default());
+        let updater = Updater::new(dir.clone(), store, host);
+
+        let valid_elf = b"\x7fELF\x02\x01\x01\x00test-vqe";
+        let valid_elf_hex = format!("{:x}", Sha256::digest(valid_elf));
+        let bad_elf = b"not-elf-binary";
+        let bad_elf_hex = format!("{:x}", Sha256::digest(bad_elf));
+
+        let valid_sh = b"#!/bin/sh\necho ok\n";
+        let valid_sh_hex = format!("{:x}", Sha256::digest(valid_sh));
+        let crlf_sh = b"#!/bin/sh\r\necho crlf\r\n";
+        let crlf_sh_hex = format!("{:x}", Sha256::digest(crlf_sh));
+
+        let app = Router::new()
+            .route("/elf-ok", get(move || async move { valid_elf.as_slice() }))
+            .route("/elf-bad", get(move || async move { bad_elf.as_slice() }))
+            .route("/sh-ok", get(move || async move { valid_sh.as_slice() }))
+            .route("/sh-crlf", get(move || async move { crlf_sh.as_slice() }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let base = format!("http://{addr}");
+
+        // Reject wrong digest
+        updater
+            .update_elf_companion("jarvis-vqe", &format!("{base}/elf-ok"), &"f".repeat(64), 4096, "vqe")
+            .await;
+        assert!(!dir.join("jarvis-vqe").exists());
+
+        // Reject non-ELF payload even with matching digest
+        updater
+            .update_elf_companion("jarvis-vqe", &format!("{base}/elf-bad"), &bad_elf_hex, 4096, "vqe")
+            .await;
+        assert!(!dir.join("jarvis-vqe").exists());
+
+        // Accept valid ELF with matching digest
+        updater
+            .update_elf_companion("jarvis-vqe", &format!("{base}/elf-ok"), &valid_elf_hex, 4096, "vqe")
+            .await;
+        assert_eq!(std::fs::read(dir.join("jarvis-vqe")).unwrap(), valid_elf);
+
+        // Script updater skips if jarvisd.sh does not exist
+        updater
+            .update_script_companion("jarvisd.sh", &format!("{base}/sh-ok"), &valid_sh_hex)
+            .await;
+        assert!(!dir.join("jarvisd.sh").exists());
+
+        // Script updater rejects CRLF and wrong hash, updates on valid LF script
+        std::fs::write(dir.join("jarvisd.sh"), "#!/bin/sh\necho old\n").unwrap();
+        updater
+            .update_script_companion("jarvisd.sh", &format!("{base}/sh-crlf"), &crlf_sh_hex)
+            .await;
+        assert_eq!(std::fs::read_to_string(dir.join("jarvisd.sh")).unwrap(), "#!/bin/sh\necho old\n");
+
+        updater
+            .update_script_companion("jarvisd.sh", &format!("{base}/sh-ok"), &valid_sh_hex)
+            .await;
+        assert_eq!(std::fs::read(dir.join("jarvisd.sh")).unwrap(), valid_sh);
+
+        server.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn trim_release_notes_keeps_long_changelog_and_cuts_at_line_boundary() {
+        let long = format!("# Релиз\n\n{}", "п".repeat(6000));
+        assert_eq!(trim_release_notes(&long, MAX_NOTES_CHARS), long);
+
+        let multi = "Первая строка\n- **Вторая строка полностью**\n- **Недорезанная строка";
+        let cut = trim_release_notes(multi, 52);
+        assert_eq!(cut, "Первая строка\n- **Вторая строка полностью**\n\n…");
+
+        let single = "Длинная строка без переносов";
+        let cut_single = trim_release_notes(single, 14);
+        assert_eq!(cut_single, "Длинная строка…");
     }
 }

@@ -3,6 +3,7 @@
   import AccountSettings from "./AccountSettings.svelte";
   import HomeAssistant from "./HomeAssistant.svelte";
   import KeySettings from "./KeySettings.svelte";
+  import VpnSubscriptions from "./VpnSubscriptions.svelte";
   import VpnSwitch from "./VpnSwitch.svelte";
 
   let { service, state: snapshot, refresh } = $props();
@@ -13,6 +14,7 @@
   let body = $state();
   let homeAssistant = $state();
   let network = $state.raw(null);
+  let vpnLink = $state("");
 
   function action(event) {
     return serviceAction(event.currentTarget, body, refresh);
@@ -22,6 +24,7 @@
     if (event.key !== "Enter") return;
     const target = event.currentTarget;
     if (target.id === "sl-code") body.querySelector("#sl-in")?.click();
+    else if (target.id === "ym-token") body.querySelector("#ym-save")?.click();
     else body.querySelector("[data-key]")?.click();
   }
 </script>
@@ -34,16 +37,27 @@
     <HomeAssistant state={snapshot} {refresh} bind:this={homeAssistant} />
   {:else if id === "vpn"}
     {#if vpn.set && vpn.host}
-      <div class={["vpn", vpn.error ? "bad" : "ok"]}><b>{vpn.name || vpn.host}</b><small>{vpn.host}:{vpn.port} · {vpn.network} + {vpn.security}</small></div>
+      <div class={["vpn", vpn.error || ["setup_failed", "setup_timeout"].includes(vpn.tcp_tunnel_health?.status) ? "bad" : vpn.tcp_tunnel_health?.status === "traffic_ok" ? "ok" : ""]}><b>{vpn.name || vpn.host}</b><small>{vpn.host}:{vpn.port} · {vpn.network} + {vpn.security}</small></div>
     {:else if vpn.set}
       <p class="err">{vpn.error || "VPN запускается…"}</p>
     {:else}
-      <p class="note">Пока не задан — колонка ходит в интернет напрямую. Вставьте ссылку vless://… из вашего VPN (3x-ui, Marzban, Hiddify и т. п.).</p>
+      <p class="note">Пока не задан — колонка ходит в интернет напрямую. Добавьте подписку по URL или вставьте ссылку VLESS (<code>vless://…</code>) либо прокси (<code>socks5://…</code>, <code>http://…</code>, <code>https://…</code>).</p>
     {/if}
     {#if vpn.error}<p class="err">{vpn.error}</p>{/if}
-    <textarea id="vless" class="code" placeholder="vless://…" spellcheck="false" aria-label="Ссылка VLESS"></textarea>
+    {#if vpn.set && vpn.tcp_tunnel_health}
+      {@const health = vpn.tcp_tunnel_health}
+      <p class={["note", health.status === "setup_failed" || health.status === "setup_timeout" ? "err" : ""]}>
+        Последнее TCP-соединение: {health.status === "traffic_ok" ? "получен ответ через туннель" : health.status === "setup_ok" ? "туннель установлен, ответ ещё не получен" : health.status === "setup_failed" ? "ошибка установки туннеля" : health.status === "setup_timeout" ? "таймаут установки туннеля" : "ещё не проверено"}
+        {#if typeof health.age_ms === "number"} · {Math.floor(health.age_ms / 1000)} с назад{/if}
+      </p>
+    {/if}
+    <VpnSubscriptions state={snapshot} {refresh} />
+    <div class="f">
+      <label for="vless">Ссылка VPN или прокси вручную</label>
+      <textarea id="vless" class="code" placeholder="vless://… · socks5://… · http://… · https://…" spellcheck="false" aria-label="Ссылка VPN или прокси" bind:value={vpnLink}></textarea>
+    </div>
     <div class="row">
-      <button type="button" class="btn primary" id="vless-save" onclick={action}>{vpn.set ? "Заменить ссылку" : "Сохранить ссылку"}</button>
+      <button type="button" class="btn primary save" id="vless-save" disabled={!vpnLink.trim()} onclick={action}>{vpn.set ? "Заменить ссылку" : "Сохранить ссылку"}</button>
       <span class="spacer"></span><button type="button" class="btn" data-net
         onclick={(event) => connNetTest(event.currentTarget, (result) => { network = result; })}>Проверить связь</button>
     </div>
@@ -86,4 +100,6 @@
   {@render drop(logout, "Выйти")}
 {:else if id === "youtube" && snapshot.youtube?.set}
   {@render drop("yt-clear", "Убрать куки")}
+{:else if id === "yandex-music" && snapshot.yandex_music?.configured}
+  {@render drop("ym-clear", "Выйти")}
 {/if}

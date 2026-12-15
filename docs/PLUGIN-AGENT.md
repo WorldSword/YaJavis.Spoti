@@ -13,7 +13,7 @@
 
 | Задача плагина | Что выбрать | Почему |
 | :--- | :--- | :--- |
-| HTTP/HTTPS API, парсинг JSON, быстрые голосовые команды, инструменты LLM, таймеры, кеш/состояние, свой LLM / STT / TTS | **`kind: "lua"`** (по умолчанию!) | Один файл `main.lua`, строгая песочница, работает на всех архитектурах (`arm64` и `armv7`), один архив `jarvis-plugin.zip`, сборка не нужна |
+| HTTP/HTTPS API, парсинг JSON, быстрые голосовые команды, инструменты LLM, таймеры, кеш/состояние, свой LLM / STT / TTS, потоковый MP3-стриминг (`jarvis.audio` + `jarvis.md5`, `min_core: "0.10.35"`) | **`kind: "lua"`** (по умолчанию!) | Один файл `main.lua`, строгая песочница, работает на всех архитектурах (`arm64` и `armv7`), один архив `jarvis-plugin.zip`, сборка не нужна (эталон музыки: `plugins/yandex-music/`) |
 | Системные команды Linux, шелл-скрипты, `iptables`, сокеты, бинарные протоколы, локальная ФС, сложная криптография или тяжёлые вычисления | **`kind: "rust"`** | Нативный бинарник с правами `jarvisd` через `jarvis-plugin-sdk`, нужны сборки под `arm64` и `armv7` |
 
 **Правило:** всегда начинай с **`kind: "lua"`**, если задача решается через HTTP-запросы, таймеры и JSON. Переходи на **`kind: "rust"`** только если без доступа к ОС/сокетам/библиотекам Rust не обойтись.
@@ -25,8 +25,8 @@
 Эти 15 пунктов закрывают почти все реальные ошибки, из-за которых плагины не устанавливаются, не видятся в каталоге или молча не работают на колонке:
 
 1. **NEVER** используй устаревшие `kind: "js"` или `kind: "native"`. Допустимы только `"lua"` и `"rust"`, поле `"api"` всегда равно `1`.
-2. **NEVER** занимай зарезервированные ID официальных плагинов: `chatgpt`, `openai`, `gemini`, `grok`, `elevenlabs`, `homeassistant`, `yandexhome`, `smartlife`, `xiaomi`, `vpn`, `youtube`, `training`.
-3. **NEVER** называй инструменты именами из `CORE_TOOLS`: `smart_home`, `play_music`, `music_control`, `alice_command`, `recall_conversation`, `edit_memory`, `home_assistant`, `xiaomi_home`, `smart_life`.
+2. **NEVER** занимай зарезервированные ID официальных плагинов: `chatgpt`, `openai`, `gemini`, `grok`, `elevenlabs`, `homeassistant`, `yandexhome`, `smartlife`, `xiaomi`, `vpn`, `youtube`, `training`, `vosk`.
+3. **NEVER** называй инструменты именами из `CORE_TOOLS`: `smart_home`, `play_music`, `music_control`, `alice_command`, `recall_conversation`, `edit_memory`, `switch_profile`, `review_current_wake`, `home_assistant`, `xiaomi_home`, `smart_life`.
 4. **NEVER** используй вложенный ключ `"function": {...}` в Rust `Plugin::tools()`! Ядро проверяет на верхнем уровне `tool["type"] == "function"`, `tool["name"]`, `tool["parameters"].is_object()` и **молча отбрасывает** инструменты с вложенным `"function"`.
 5. **NEVER** рассчитывай на `PATH` или переменные среды в Rust-плагинах: ядро запускает процесс с `.env_clear()`. Всегда вызывай `/bin/sh` по полному пути и передавай `.env("PATH", "/opt/sbin:/opt/bin:/usr/sbin:/usr/bin:/sbin:/bin")`.
 6. **NEVER** выполняй скачивание, установку или долгие команды синхронно внутри Rust `init` (таймаут **5 с**), `command` (таймаут **2 с**) или `tool` (таймаут **15 с**). При превышении таймаута ядро **убивает процесс плагина**. Выноси долгую работу в `tokio::spawn` и используй `tokio::process::Command` вместо блокирующего `std::process::Command`.
@@ -39,13 +39,15 @@
     - есть `command` -> нужен `"commands"` в `permissions`;
     - есть `jarvis.fetch` -> нужен `"network"` в `permissions` и домены в `network_allow` (важно: `*.example.com` НЕ включает корневой `example.com`, при необходимости укажи оба);
     - есть `jarvis.store` -> нужен `"storage"`, `jarvis.timers` -> `"timers"`, `jarvis.say` -> `"say"`;
-    - строгий паритет `provides`: `"llm"` <-> `chat`, `"stt"` <-> `transcribe`, `"tts"` <-> `speak` (если указал в `provides`, обязан экспортировать функцию, и наоборот).
+    - строгий паритет `provides`: `"llm"` <-> `chat`, `"stt"` <-> `transcribe`, `"tts"` <-> `speak`, `"music"` <-> `music` (если указал в `provides`, обязан экспортировать функцию, и наоборот).
 12. **NEVER** перехватывай в `command(text)` слишком широкие подстроки (например `text:find("погода")` перехватит фразу `"переведи слово погода"`). Если фраза не ваша, возвращай `nil` (Lua) или `Ok(Value::Null)` (Rust).
 13. **MUST** возвращать короткий естественный текст для озвучки голосом (без Markdown-разметки, звёздочек, ссылок, таблиц и эмодзи).
 14. **MUST** выбирать `icon` строго из списка 20 встроенных иконок панели (любое другое имя откатывается к `puzzle`).
 15. **MUST** публиковать плагин в **обычном публичном не-архивном репозитории (НЕ форке!)** с темой `yajarvis-plugin` + темой категории (`yajarvis-...`), обычным (не Draft / не Pre-release) GitHub Release и точным именем ассета: `jarvis-plugin.zip` (Lua) или `jarvis-plugin-arm64.zip` / `jarvis-plugin-armv7.zip` (Rust).
 
 ---
+
+Для интерактивной настройки из карточки используйте `actions` в манифесте и обработчик `panel_action` (Lua) или `panel.action` (RPC). Формат кнопок, списков и одноразовых полей описан в [PLUGINS.md](PLUGINS.md#действия-в-карточке-плагина).
 
 ## 3. Спецификация `plugin.json`
 
@@ -99,10 +101,11 @@
   - `assistant`, `home`, `media`, `info`, `productivity`, `dev`, `fun`, `system`, `other`.
 - `icon`: строго одно из 20 встроенных имён:
   - `puzzle`, `shield`, `cloud`, `wifi`, `home`, `bolt`, `music`, `radio`, `mic`, `speaker`, `voice`, `moon`, `heart`, `search`, `tune`, `link`, `list`, `refresh`, `play`, `done`.
-- `provides`: массив из `tools`, `commands`, `events`, `llm`, `stt`, `tts`. (НЕ указывай `vpn`, `homeassistant`, `xiaomi`, `smartlife`, `yandexhome` - они зарезервированы для официальных пакетов.)
+- `provides`: массив из `tools`, `commands`, `events`, `llm`, `stt`, `tts`, `music`. (НЕ указывай `vpn`, `youtube`, `homeassistant`, `xiaomi`, `smartlife`, `yandexhome` - они зарезервированы для официальных пакетов.)
 - `permissions` (для Lua): массив из `tools`, `commands`, `events`, `say`, `network`, `storage`, `timers`, `ask`, `transcribe`.
 - `network_allow` (для Lua с `network`): массив точных хостов (`api.example.com`), origin (`https://api.example.com:8443`) или поддоменов (`*.example.com`).
-- `settings[].type`: `text`, `password`, `bool`, `number`, `select` (требует `"options": ["..."]`), `textarea`.
+- `tls_roots` (для Lua с `network`, необязательно): `["russian_trusted"]`, если API работает на сертификате Минцифры (GigaChat `ngw.devices.sberbank.ru`, `gigachat.devices.sberbank.ru` и другие сервисы Сбера). Без него `jarvis.fetch` ответит ошибкой сертификата. Других значений нет, проверку TLS отключить нельзя.
+- `settings[].type`: `text`, `password`, `bool`, `number`, `select` (требует `"options": ["..."]`), `textarea`. Для `password`: отправка `""` сохраняет прежний секрет, а передача `null` удаляет его.
 
 ---
 
@@ -120,9 +123,10 @@
   - `jarvis.info` - `{ city, timezone, room, language, model, assistant }`.
   - `jarvis.log(text)` - запись в журнал колонки (до 600 символов).
   - `jarvis.status(text)` - короткий статус в карточке панели (до 200 символов).
-  - `jarvis.json.encode(val)` / `jarvis.json.decode(str)` - JSON (при ошибке бросают Lua-ошибку -> оборачивай `decode` в `pcall`!).
+  - `jarvis.json.encode(val)` / `jarvis.json.decode(str)` - JSON (при ошибке бросают Lua-ошибку -> оборачивай `decode` в `pcall`!). **Важно про пустые массивы:** пустая таблица Lua `{}` в `jarvis.json.encode` и в возвратах из Lua сериализуется в JSON-объект `{}`, а не `[]`; для гарантированно пустых массивов (`next`, `items`, `playlists`, `tracks` и т.п.) используй `jarvis.json.decode("[]")`.
   - `jarvis.now()` - Unix timestamp в **миллисекундах** (integer).
-  - `jarvis.normalize(text)` - нижний регистр, `ё -> е`, без пунктуации, без ведущего `джарвис` / `jarvis`.
+  - `jarvis.md5(str)` - строчный 32-символьный hex MD5 (RFC 1321, `min_core: "0.10.35"`).
+  - `jarvis.normalize(text)` - нижний регистр, `ё -> е`, без пунктуации, без ведущего `джарвис` / `jarvis` / `алиса`.
   - `jarvis.norm(text)` - нижний регистр, `ё -> е`, без пунктуации (без удаления `джарвис`).
   - `jarvis.urlencode(text)` - percent-encoding для query-строк.
   - `jarvis.random(min, max)` - криптографически стойкое целое в `[min, max]`.
@@ -143,6 +147,11 @@
     - Возвращает `{ status = number, ok = boolean, body = string }` (или `body_base64` при `response_encoding = "base64"`).
     - **Важно:** HTTP 4xx/5xx НЕ бросают исключение (`res.ok == false`), а ошибки сети/VPN/таймаута/редиректа/allowlist БРОСАЮТ Lua-ошибку -> всегда оборачивай `jarvis.fetch` и `jarvis.json.decode` в `pcall`!
     - Редиректы: до 5 для `GET`/`HEAD`, запрещён переход `https -> http`, запрещён редирект с пользовательскими `headers` на другой origin, запрещены URL с `user:pass@`.
+  - **`jarvis.audio.*`** (автоматически доступен при `"provides": ["music"]` и `"network"` в `permissions`, `min_core: "0.10.35"`):
+    - `jarvis.audio.play(url, { start_sec?, duration? })` -> `{ ok = true, generation = <u64> }` - фоновое потоковое декодирование MP3 (`nanomp3`) -> ресемплинг 48 кГц -> `aplay`/`mini1-pcm`; URL проверяется по `network_allow` на всех редиректах (до 5, без понижения `HTTPS -> HTTP` и без `user:pass@`), трафик идёт через VPN-маршрут «Плагины»; `connect_timeout = 10 с`, `read_timeout = 20 с`, без общего таймаута на весь поток, 1x автопереподключение по `Range`; при `start_sec > 0.5` и `duration > 1.0` выполняет `Range`-перемотку.
+    - `jarvis.audio.stop()` -> `true` (также вызывается ядром автоматически при отключении/остановке плагина и уничтожении VM).
+    - `jarvis.audio.set_gain(v)` -> `true` (`0.0..1.0`, по умолчанию `0.475`; ядро автоматически применяет ducking `volume({ v })` напрямую к `jarvis.audio`, даже если функция `volume` в `main.lua` не экспортирована).
+    - `jarvis.audio.state()` -> `{ active, playing, buffering, ended, pos, dur, error, generation }`.
 
 ### Возвращаемая таблица `main.lua`
 
@@ -207,6 +216,7 @@ return {
 - `"llm"` -> `chat(req)`: `req = { messages, model, tools }`; вернуть строку или `{ text = "", tool_calls = { { id = "call_1", name = "...", arguments = "{...}" } } }`.
 - `"stt"` -> `transcribe(req)`: `req = { audio_b64, format = "wav", rate = 16000, model, language }`; вернуть `{ text = "..." }` или строку.
 - `"tts"` -> `speak(req)` (+ опционально `voices()`): `req = { text, voice, model, language }`; вернуть `{ audio = "<base64 PCM16 mono LE>", rate = 16000|24000|48000 }`. `voices()` возвращает `{ { id = "...", name = "...", note = "..." }, ... }`.
+- `"music"` -> `music(req)` (+ опционально `volume(req)`): `req = { op, args }` (подключает `play_music`, `music_control`, голосовое управление и веб-плеер; `min_core: "0.10.28"`, а для встроенного MP3-стриминга `jarvis.audio.*` и `jarvis.md5()` - `min_core: "0.10.35"`). Для `op == "next" | "related"` возвращай `"Включил «<Title>»."` или объект `Track`, чтобы ядро распознало переключение трека и автоматически закрыло диалог после короткого подтверждения. Эталонный официальный Lua-плагин: [`plugins/yandex-music/`](../plugins/yandex-music). См. раздел `5.6b` в [PLUGINS.md](PLUGINS.md).
 
 ---
 
@@ -244,6 +254,8 @@ strip = true
 | `"llm.chat"` | `{ messages, model, tools }` | строка или `{ text, tool_calls }` | **30 с** |
 | `"stt.transcribe"` | `{ audio_b64, format, rate, model, language }` | `{ text }` или строка | **45 с** |
 | `"tts.speak"` | `{ text, voice, model, language }` | `{ audio, rate }` | **45 с** |
+| `"music"` | `{ op, args }` (`play`, `pause`, `resume`, `stop`, `state`, `snapshot`, `next`, `prev`, `seek`, `enqueue`, `like`, ...) | `{ value, state }` или `{ error, state }` (`play` не блокируется, звук в `tokio::spawn`) | **10–70 с** |
+| `"volume"` | `{ v: 0.18 \| 0.95 }` (приглушение при речи) | `Ok(Value::Null)` (опционально) | **3 с** |
 | `"shutdown"` | вызывает `Plugin::stop(&self)` | выход из процесса | **1 с** |
 
 ### Среда исполнения процесса
@@ -482,7 +494,9 @@ jobs:
    - нет `os`, `io`, `require`, `package`, `debug`, `coroutine`, `load`, `dofile`, `loadfile`, `string.lower` по кириллице;
    - все используемые `jarvis.fetch` / `jarvis.store` / `jarvis.timers` / `jarvis.say` / `tools` / `command` имеют соответствующие права в `permissions`, а все хосты URL есть в `network_allow`;
    - `jarvis.fetch` и `jarvis.json.decode` обёрнуты в `pcall`;
-   - `provides` строго совпадает с экспортами `chat` / `transcribe` / `speak`;
+   - `provides` строго совпадает с экспортами `chat` / `transcribe` / `speak` / `music`;
+   - для гарантированно пустых JSON-массивов (`next`, `items`, `playlists`, `tracks`) используется `jarvis.json.decode("[]")`, а не `{}`;
+   - при использовании `jarvis.audio.*` или `jarvis.md5()` в `plugin.json` указан `"min_core": "0.10.35"`;
    - `command(text)` возвращает `nil` на чужие фразы и не перехватывает случайные подстроки.
 3. **Для Rust**:
    - `Plugin::tools()` возвращает **плоский** JSON без вложенного `"function"`;
@@ -495,3 +509,5 @@ jobs:
    - `build.sh` / CI подставляет `"arch": "armv7"` в `jarvis-plugin-armv7.zip` и `"arch": "arm64"` в `jarvis-plugin-arm64.zip`.
 4. **Инструкция для пользователя в конце ответа**:
    - напомни создать **новый публичный репозиторий (не форк!)** с именем `yajarvis-<id>`, добавить в **About -> Topics** темы `yajarvis-plugin` и `yajarvis-<category>`, и опубликовать обычный **GitHub Release** (не Draft / не Pre-release) с `jarvis-plugin.zip` или `jarvis-plugin-arm64.zip` / `jarvis-plugin-armv7.zip`.
+
+Для голосового доступа объявите `command_prefixes` для запросов после штатного вызова, `wake_phrase` для отдельного слова из словаря станции или оба поля. Реализуйте `voice.command` (Rust) или `voice_command` (Lua с правом `commands`). Обработчик получает одну расшифрованную команду после разрешения владельца. Используйте `local_stt` только для распознавателя, который обрабатывает звук на устройстве или внутри домашней сети. [Формат запросов и правила выдачи доступа](PLUGINS.md#голосовой-доступ-плагинов).

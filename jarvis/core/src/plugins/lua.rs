@@ -30,10 +30,13 @@ pub struct Script {
     stt: bool,
     tts: bool,
     tts_voices: bool,
+    music: bool,
+    volume: bool,
     service: bool,
     events: bool,
     status: Arc<Mutex<String>>,
     stopped: Arc<AtomicBool>,
+    audio: Option<Arc<crate::mp3_stream::Mp3StreamPlayer>>,
     /// Закрывается, когда поток плагина завершился: после stop() таймеры уже ничего не пишут.
     exited: Mutex<Option<oneshot::Receiver<()>>>,
 }
@@ -45,8 +48,11 @@ struct Capabilities {
     stt: bool,
     tts: bool,
     tts_voices: bool,
+    music: bool,
+    volume: bool,
     service: bool,
     events: bool,
+    audio: Option<Arc<crate::mp3_stream::Mp3StreamPlayer>>,
 }
 
 struct Vm {
@@ -56,6 +62,7 @@ struct Vm {
     deadline: Arc<Mutex<Instant>>,
     wall: Arc<Mutex<Instant>>,
     timers: api::Timers,
+    audio: Option<Arc<crate::mp3_stream::Mp3StreamPlayer>>,
 }
 
 impl Vm {
@@ -109,7 +116,7 @@ impl Vm {
             },
         )?;
         let api = lua.create_table()?;
-        let timers = api::install(
+        let (timers, audio) = api::install(
             &lua,
             &api,
             &m,
@@ -210,8 +217,15 @@ impl Vm {
                 }
             }
         }
+        if !m.actions.is_empty() && exports.get::<Option<Function>>("panel_action")?.is_none() {
+            return Err(mlua::Error::external("Для actions нужна функция panel_action"));
+        }
         let commands = exports.get::<Option<Function>>("command")?.is_some();
-        if commands && !m.permissions.iter().any(|p| p == "commands") {
+        let voice_command = exports.get::<Option<Function>>("voice_command")?.is_some();
+        if voice_command != (!m.wake_phrase.is_empty() || !m.command_prefixes.is_empty()) {
+            return Err(mlua::Error::external("Для голосового маршрута нужна функция voice_command"));
+        }
+        if (commands || voice_command) && !m.permissions.iter().any(|p| p == "commands") {
             return Err(mlua::Error::external("нужно право commands"));
         }
         let events = exports.get::<Option<Function>>("on_event")?.is_some();
@@ -231,6 +245,11 @@ impl Vm {
             return Err(mlua::Error::external("Для провайдера озвучки нужны provides: [\"tts\"] и функция speak"));
         }
         let tts_voices = tts && exports.get::<Option<Function>>("voices")?.is_some();
+        let music = exports.get::<Option<Function>>("music")?.is_some();
+        if music != m.provides("music") {
+            return Err(mlua::Error::external("Для музыкального провайдера нужны provides: [\"music\"] и функция music"));
+        }
+        let volume = music && exports.get::<Option<Function>>("volume")?.is_some();
         let service = exports.get::<Option<Function>>("service")?.is_some();
         if service
             && !(super::modules::official_lua_service(&m.id)
@@ -246,6 +265,7 @@ impl Vm {
             deadline,
             wall,
             timers,
+            audio: audio.clone(),
         };
         vm.lifecycle("init")?;
         Ok((
@@ -257,8 +277,11 @@ impl Vm {
                 stt,
                 tts,
                 tts_voices,
+                music,
+                volume,
                 service,
                 events,
+                audio,
             },
         ))
     }
@@ -287,6 +310,14 @@ impl Vm {
     }
     fn call(&self, name: &str, args: Value) -> mlua::Result<Value> {
         let f = match name {
+            "panel.action" => {
+                self.budget_for(20);
+                self.exports.get::<Function>("panel_action")?
+            }
+            "voice.command" => {
+                self.budget();
+                self.exports.get::<Function>("voice_command")?
+            }
             "stt.transcribe" => {
                 self.budget_for(30);
                 self.exports.get::<Function>("transcribe")?
@@ -306,6 +337,14 @@ impl Vm {
             "llm.chat" => {
                 self.budget();
                 self.exports.get::<Function>("chat")?
+            }
+            "music" => {
+                self.budget_for(30);
+                self.exports.get::<Function>("music")?
+            }
+            "music.volume" => {
+                self.budget_for(5);
+                self.exports.get::<Function>("volume")?
             }
             "service" => {
                 self.budget_for(25);
@@ -430,10 +469,13 @@ impl Script {
             stt: caps.stt,
             tts: caps.tts,
             tts_voices: caps.tts_voices,
+            music: caps.music,
+            volume: caps.volume,
             service: caps.service,
             events: caps.events,
             status,
             stopped,
+            audio: caps.audio,
             exited: Mutex::new(Some(exited)),
         }))
     }
@@ -455,6 +497,9 @@ impl Script {
         } else {
             self.tools.clone()
         }
+    }
+    pub(super) async fn panel_action(&self, args: Value) -> Result<Value, String> {
+        self.request("panel.action", args).await
     }
     async fn request(&self, name: &str, args: Value) -> Result<Value, String> {
         self.request_timeout(name, args, Duration::from_secs(21)).await
@@ -489,11 +534,46 @@ impl Script {
         self.tts_voices && !self.stopped.load(Ordering::Relaxed)
     }
 
+    pub fn supports_music(&self) -> bool {
+        self.music && !self.stopped.load(Ordering::Relaxed)
+    }
+
+    pub async fn music(&self, params: Value, timeout: Duration) -> Result<Value, String> {
+        if !self.supports_music() {
+            return Err("Музыкальный плагин отключён".into());
+        }
+        self.request_timeout("music", params, timeout).await
+    }
+
+    pub async fn music_volume(&self, params: Value) -> Result<(), String> {
+        if !self.supports_music() {
+            return Err("Музыкальный плагин отключён".into());
+        }
+        if let Some(audio) = &self.audio
+            && let Some(v) = params["v"].as_f64()
+        {
+            audio.set_gain(v as f32);
+            if !self.volume {
+                return Ok(());
+            }
+        }
+        if !self.volume {
+            return Ok(());
+        }
+        self.request_timeout("music.volume", params, Duration::from_secs(3))
+            .await
+            .map(|_| ())
+    }
+
     pub async fn chat(&self, args: Value) -> Result<Value, String> {
         if !self.supports_chat() {
             return Err("Текстовый плагин отключён".into());
         }
         self.request("llm.chat", args).await
+    }
+
+    pub(super) async fn voice_command(&self, args: Value, timeout: Duration) -> Result<Value, String> {
+        self.request_timeout("voice.command", args, timeout).await
     }
 
     pub async fn transcribe(&self, args: Value) -> Result<Value, String> {
@@ -575,6 +655,9 @@ impl Script {
     }
     pub async fn stop(&self) {
         self.stopped.store(true, Ordering::Relaxed);
+        if let Some(audio) = &self.audio {
+            audio.stop();
+        }
         let _ = self.tx.try_send(Request::Stop);
         // дождаться, пока поток доработает текущий вызов или таймер (их время и так ограничено)
         let exited = self.exited.lock().unwrap().take();
@@ -587,6 +670,9 @@ impl Script {
 impl Drop for Vm {
     fn drop(&mut self) {
         self.timers.lock().unwrap().clear();
+        if let Some(audio) = &self.audio {
+            audio.stop();
+        }
     }
 }
 
@@ -626,7 +712,7 @@ mod tests {
         assert!(host.call_tool("flip_coin", "{}").await.is_some());
         host.uninstall("lua-coin").await.unwrap();
         assert!(host.tools().is_empty());
-        std::fs::remove_dir_all(dir).unwrap();
+        let _ = std::fs::remove_dir_all(dir);
     }
     async fn fixture(source: &str, permissions: Vec<&str>) -> (Arc<Host>, PathBuf) {
         fixture_hooks(source, permissions, Hooks::default()).await
@@ -645,6 +731,39 @@ mod tests {
         let host = Host::new(dir.clone(), hooks);
         host.load().await;
         (host, dir)
+    }
+    #[tokio::test]
+    async fn panel_pairing_uses_only_declared_actions_and_ephemeral_input() {
+        let dir = std::env::temp_dir().join(format!("jarvis-panel-{}", crate::settings::rand_hex(6)));
+        let plugin = dir.join("plugins/remote");
+        std::fs::create_dir_all(&plugin).unwrap();
+        std::fs::write(plugin.join("plugin.json"), json!({"id":"remote","name":"Remote",
+            "kind":"lua","category":"home","main":"main.lua","actions":[{"id":"pair","label":"Подключить"}]
+        }).to_string()).unwrap();
+        std::fs::write(plugin.join("main.lua"), r#"return { panel_action = function(req)
+            if req.step == "" then return {prompt={step="device", type="select", label="Приставка",
+                options={{value="tv",label="Гостиная"}}}} end
+            if req.step == "device" and req.value == "tv" then
+                return {prompt={step="pin",type="password",label="PIN"}} end
+            if req.step == "pin" and req.value == "0123" then return {message="Готово"} end
+            error("unexpected step")
+        end }"#).unwrap();
+        let host = Host::new(dir.clone(), Hooks::default());
+        host.load().await;
+        let submit = |step, value| serde_json::from_value(json!({"step":step,"value":value})).unwrap();
+        let start = host.card_action("remote", "pair", submit("", "")).await.unwrap();
+        assert_eq!(start["prompt"]["options"][0]["value"], "tv");
+        let pin = host.card_action("remote", "pair", submit("device", "tv")).await.unwrap();
+        assert_eq!(pin["prompt"]["type"], "password");
+        let done = host.card_action("remote", "pair", submit("pin", "0123")).await.unwrap();
+        assert_eq!(done["message"], "Готово");
+        assert!(host.card_action("remote", "other", submit("", "")).await.is_err());
+        assert!(host.tools().is_empty());
+        assert!(!host.list()[0].to_string().contains("0123"));
+        host.set_enabled("remote", false).await.unwrap();
+        assert!(host.card_action("remote", "pair", submit("", "")).await.is_err());
+        host.stop_all().await;
+        let _ = std::fs::remove_dir_all(dir);
     }
     #[tokio::test]
     async fn lifecycle_tools_commands_and_settings() {
@@ -682,7 +801,7 @@ mod tests {
             Some("решка!")
         );
         host.stop_all().await;
-        std::fs::remove_dir_all(dir).unwrap();
+        let _ = std::fs::remove_dir_all(dir);
     }
     #[tokio::test]
     async fn rejects_missing_permissions_and_core_tool_names() {
@@ -698,7 +817,7 @@ mod tests {
             let (host, dir) = fixture(src, perms).await;
             assert_eq!(host.list()[0]["running"], false);
             assert!(!host.list()[0]["error"].as_str().unwrap().is_empty());
-            std::fs::remove_dir_all(dir).unwrap();
+            let _ = std::fs::remove_dir_all(dir);
         }
     }
     #[tokio::test]
@@ -722,7 +841,7 @@ mod tests {
         );
         assert_eq!(host.call_tool("ok", "{}").await.as_deref(), Some("alive"));
         host.stop_all().await;
-        std::fs::remove_dir_all(dir).unwrap();
+        let _ = std::fs::remove_dir_all(dir);
     }
     #[tokio::test]
     async fn storage_persists_and_timer_callbacks_stop_with_plugin() {
@@ -757,7 +876,7 @@ mod tests {
         host.set_enabled("demo", true).await.unwrap();
         assert_eq!(host.call_tool("stored", "{}").await.as_deref(), Some("2"));
         host.stop_all().await;
-        std::fs::remove_dir_all(dir).unwrap();
+        let _ = std::fs::remove_dir_all(dir);
     }
     #[tokio::test]
     async fn http_checks_redirect_permissions_and_honors_blocked_vpn() {
@@ -802,7 +921,7 @@ mod tests {
         );
         server.await.unwrap();
         host.stop_all().await;
-        std::fs::remove_dir_all(dir).unwrap();
+        let _ = std::fs::remove_dir_all(dir);
         let hooks = Hooks {
             network: Box::new(|| json!({"error":"VPN blocked"})),
             ..Default::default()
@@ -815,8 +934,48 @@ mod tests {
                 .contains("VPN blocked")
         );
         host.stop_all().await;
-        std::fs::remove_dir_all(dir).unwrap();
+        let _ = std::fs::remove_dir_all(dir);
     }
+    #[tokio::test]
+    async fn weather_picks_town_by_region_and_accepts_coordinates() {
+        let weather = concat!(
+            r#"
+          jarvis.fetch=function(url)
+            local value
+            if string.find(url,'geocoding',1,true) then
+              assert(not string.find(url,'%2C',1,true),'в поиск ушла область: '..url)
+              value={results={
+                {name='Заречный',latitude=56.8,longitude=61.3,admin1='Свердловская область'},
+                {name='Заречный',latitude=53.2,longitude=45.2,admin1='Пензенская область'}}}
+            else
+              -- температура в ответе = широта из запроса: так видно, какой город выбран
+              local lat=tonumber(url:match('latitude=([%-%d%.]+)'))
+              local lon=tonumber(url:match('longitude=([%-%d%.]+)'))
+              value={current={temperature_2m=lat,apparent_temperature=lon,weather_code=3,wind_speed_10m=5},daily={weather_code={3,61,0},temperature_2m_max={6,8,10},temperature_2m_min={1,2,3},precipitation_probability_max={10,70,0}}}
+            end
+            return {ok=true,status=200,body=jarvis.json.encode(value)}
+          end
+        "#,
+            include_str!("../../../../plugins/weather/main.lua")
+        );
+        let (host, dir) = fixture(weather, vec!["tools", "commands", "storage"]).await;
+        let penza = host
+            .call_tool("get_weather", r#"{"city":"Заречный, Пензенская область"}"#)
+            .await
+            .unwrap();
+        assert!(penza.contains("Заречный") && penza.contains("+53 "), "{penza}");
+        let first = host.call_tool("get_weather", r#"{"city":"Заречный"}"#).await.unwrap();
+        assert!(first.contains("+57 "), "{first}");
+        let missing = host
+            .call_tool("get_weather", r#"{"city":"Заречный, Тверская область"}"#)
+            .await;
+        assert!(format!("{missing:?}").contains("Тверская"), "{missing:?}");
+        let coords = host.call_tool("get_weather", r#"{"city":"55.75, 37.62"}"#).await.unwrap();
+        assert!(coords.contains("+56 ") && coords.contains("+38 "), "{coords}");
+        host.stop_all().await;
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     #[tokio::test]
     async fn bundled_lua_plugins_preserve_commands_and_tool_results() {
         let weather = concat!(
@@ -841,7 +1000,7 @@ mod tests {
         );
         assert_eq!(host.command("переведи слово погода").await, None);
         host.stop_all().await;
-        std::fs::remove_dir_all(dir).unwrap();
+        let _ = std::fs::remove_dir_all(dir);
         let currency = concat!(
             r#"jarvis.fetch=function(url) return {ok=true,status=200,body=jarvis.json.encode({Valute={USD={Value=90,Nominal=1},EUR={Value=100,Nominal=1}}})} end
         "#,
@@ -860,7 +1019,7 @@ mod tests {
                 .contains("90")
         );
         host.stop_all().await;
-        std::fs::remove_dir_all(dir).unwrap();
+        let _ = std::fs::remove_dir_all(dir);
         let (host, dir) = fixture(
             include_str!("../../../../plugins/dice/main.lua"),
             vec!["tools", "commands"],
@@ -879,7 +1038,7 @@ mod tests {
                 .starts_with("Выпало ")
         );
         host.stop_all().await;
-        std::fs::remove_dir_all(dir).unwrap();
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[tokio::test]
@@ -935,7 +1094,7 @@ mod tests {
         assert_eq!(out["body_base64"], "AQIDBA==");
         server.await.unwrap();
         host.stop_all().await;
-        std::fs::remove_dir_all(dir).unwrap();
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[tokio::test]
@@ -973,7 +1132,7 @@ mod tests {
         let voices = host.plugin_tts_voices("custom-av").await.unwrap();
         assert_eq!(voices[0]["id"], "v1");
         host.stop_all().await;
-        std::fs::remove_dir_all(dir).unwrap();
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[tokio::test]
@@ -984,7 +1143,7 @@ mod tests {
             extract::{Path, State as AxumState},
             http::{HeaderMap, StatusCode},
             response::{IntoResponse, Response},
-            routing::{get, post},
+            routing::get,
         };
         use std::sync::atomic::{AtomicU8, AtomicUsize};
 
@@ -994,6 +1153,8 @@ mod tests {
             posts: Arc<Mutex<Vec<(String, Value)>>>,
             gets: Arc<AtomicUsize>,
             mode: Arc<AtomicU8>,
+            device: Arc<Mutex<Value>>,
+            device_gets: Arc<AtomicUsize>,
         }
         fn authorized(h: &HeaderMap) -> bool {
             h.get("authorization").is_some_and(|s| s == "Bearer test-token")
@@ -1004,6 +1165,13 @@ mod tests {
                 return StatusCode::UNAUTHORIZED.into_response();
             }
             Json(s.catalog.lock().unwrap().clone()).into_response()
+        }
+        async fn device_info(AxumState(s): AxumState<Fake>, Path(id): Path<String>, h: HeaderMap) -> Response {
+            s.device_gets.fetch_add(1, Ordering::Relaxed);
+            if !authorized(&h) { return StatusCode::UNAUTHORIZED.into_response(); }
+            if id != "devices/test-climate" { return StatusCode::NOT_FOUND.into_response(); }
+            if s.mode.load(Ordering::Relaxed) == 9 { return StatusCode::SERVICE_UNAVAILABLE.into_response(); }
+            Json(s.device.lock().unwrap().clone()).into_response()
         }
         fn ack(id: &str, actions: &[Value]) -> Value {
             json!({"id": id, "capabilities": actions.iter().map(|a| json!({
@@ -1045,16 +1213,36 @@ mod tests {
             Json(json!({"status": if mode == 6 { "error" } else { "ok" }, "devices": devices})).into_response()
         }
 
-        let catalog_json: Value = serde_json::from_str(include_str!("../../../../jarvis/modules/yandexhome/src/catalog-test.json")).unwrap();
+        let mut catalog_json: Value = serde_json::from_str(include_str!("../../../../jarvis/modules/yandexhome/src/catalog-test.json")).unwrap();
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+        let device = json!({"status":"ok","id":"test-climate","name":"ИК пульт с датчиком","room":"r1",
+            "type":"devices.types.remote.ir","state":"online","properties":[
+                {"type":"devices.properties.float","parameters":{"instance":"temperature","unit":"unit.temperature.celsius"},
+                 "retrievable":false,"state":{"instance":"temperature","value":23.2},"last_updated":now-75},
+                {"type":"devices.properties.float","parameters":{"instance":"humidity","unit":"unit.percent"},
+                 "retrievable":false,"state":{"instance":"humidity","value":45},"last_updated":now-1900},
+                {"type":"devices.properties.float","parameters":{"instance":"battery_level"},"state":null},
+                {"type":"devices.properties.event","parameters":{"instance":"open"},"state":{"instance":"open","value":false}}
+            ],"capabilities":[{"type":"devices.capabilities.range","parameters":{"instance":"temperature"},
+                "state":{"instance":"temperature","value":22}}]});
+        let mut catalog_device = device.clone();
+        catalog_device["properties"][0]["state"]["value"] = 19.into();
+        catalog_json["devices"].as_array_mut().unwrap().extend([
+            catalog_device,
+            json!({"id":"other-climate","name":"Датчик климата","room":"r1","type":"devices.types.sensor.climate",
+                "properties":[{"type":"devices.properties.float","parameters":{"instance":"humidity","unit":"unit.percent"}}]})
+        ]);
         let fake = Fake {
             catalog: Arc::new(Mutex::new(catalog_json)),
             posts: Arc::default(),
             gets: Arc::default(),
             mode: Arc::default(),
+            device: Arc::new(Mutex::new(device)),
+            device_gets: Arc::default(),
         };
         let app = Router::new()
             .route("/v1.0/user/info", get(info))
-            .route("/v1.0/{*path}", post(action))
+            .route("/v1.0/{*path}", get(device_info).post(action))
             .with_state(fake.clone());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}/v1.0/", listener.local_addr().unwrap());
@@ -1161,6 +1349,51 @@ mod tests {
         assert_eq!(call("scenario-match", "Не запускать".into(), false).await.unwrap(), false);
         assert_eq!(call("fast", "Расскажи как включить свет".into(), false).await.unwrap()["handled"], false);
 
+        // Read tools use the same official account, include sensors, and never perform actions.
+        let tool = |name: &str, args: Value| {
+            let host = host.clone();
+            let name = name.to_string();
+            async move { host.call_tool(&name, &args.to_string()).await.unwrap() }
+        };
+        assert!(ctx_s.contains("Датчик климата"));
+        assert!(ctx_s.contains("yandex_home_read_state"));
+        assert!(!ctx_s.contains("test-token"));
+        let reads_before = fake.posts.lock().unwrap().len();
+        let found: Value = serde_json::from_str(&tool("yandex_home_find_devices", json!({"property":"humidity","room":"зале"})).await).unwrap();
+        assert_eq!(found["total"], 2);
+        assert!(found["devices"][0]["properties"][0].get("value").is_none());
+        let none: Value = serde_json::from_str(&tool("yandex_home_find_devices", json!({"query":"несуществующий"})).await).unwrap();
+        assert_eq!(none["devices"], json!([]));
+        let page: Value = serde_json::from_str(&tool("yandex_home_find_devices", json!({"property":"humidity","limit":1})).await).unwrap();
+        assert_eq!(page["next_offset"], 1);
+        let page2: Value = serde_json::from_str(&tool("yandex_home_find_devices", json!({"property":"humidity","limit":1,"offset":1})).await).unwrap();
+        assert_ne!(page["devices"][0]["id"], page2["devices"][0]["id"]);
+        let reading: Value = serde_json::from_str(&tool("yandex_home_read_state", json!({"device_id":"test-climate"})).await).unwrap();
+        assert_eq!(reading["properties"][0]["value"], 23.2); // not the cached catalog's 19
+        assert_eq!(reading["properties"][0]["retrievable"], false); // last reported values remain readable
+        assert!(reading["properties"][0]["age_seconds"].as_u64().unwrap() >= 75);
+        assert_eq!(reading["properties"][1]["stale"], true);
+        assert_eq!(reading["properties"][2]["state_known"], false);
+        assert!(reading["properties"][2].get("value").is_none());
+        assert_eq!(reading["properties"][3]["value"], false);
+        assert_eq!(reading["capabilities"][0]["value"], 22); // setpoints and measurements stay separate
+        assert!(!reading.to_string().contains("test-token"));
+        {
+            let mut d = fake.device.lock().unwrap();
+            d["properties"][0]["state"]["value"] = 0.into();
+            d["state"] = "offline".into();
+        }
+        let again: Value = serde_json::from_str(&tool("yandex_home_read_state", json!({"device_id":"test-climate"})).await).unwrap();
+        assert_eq!(again["properties"][0]["value"], 0);
+        assert_eq!(again["device_state"], "offline");
+        assert_eq!(fake.device_gets.load(Ordering::Relaxed), 2);
+        assert_eq!(fake.posts.lock().unwrap().len(), reads_before);
+        assert!(tool("yandex_home_read_state", json!({"device_id":"../user/info"})).await.contains("Устройство не найдено"));
+        assert_eq!(fake.device_gets.load(Ordering::Relaxed), 2);
+        fake.mode.store(9, Ordering::Relaxed);
+        assert!(tool("yandex_home_read_state", json!({"device_id":"test-climate"})).await.contains("503"));
+        fake.mode.store(0, Ordering::Relaxed);
+
         // Confirmation failures + no POST retry.
         for mode in 1..=8u8 {
             fake.mode.store(mode, Ordering::Relaxed);
@@ -1200,6 +1433,8 @@ mod tests {
         ] {
             *net_route.lock().unwrap() = bad_route.clone();
             assert!(call("control", json!({"device_ids":["l1"],"on":true}).to_string().into(), false).await.is_err(), "{bad_route:?}");
+            let read = tool("yandex_home_read_state", json!({"device_id":"test-climate"})).await;
+            assert!(read.contains("Ошибка Lua-плагина"), "{read}");
         }
         assert_eq!(fake.gets.load(Ordering::Relaxed), gets_before);
         *net_route.lock().unwrap() = json!({"error":"blocked"});
@@ -1214,14 +1449,14 @@ mod tests {
 
         host.stop_all().await;
         server.abort();
-        std::fs::remove_dir_all(dir).unwrap();
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[tokio::test]
     async fn ask_and_transcribe_respect_permissions() {
         let (host_none, dir_none) = fixture("jarvis.ask('x'); return {}", vec![]).await;
         assert_eq!(host_none.list()[0]["running"], false);
-        std::fs::remove_dir_all(dir_none).unwrap();
+        let _ = std::fs::remove_dir_all(dir_none);
 
         let (host_tr_only, dir_tr_only) = fixture(
             r#"return { tools = {{
@@ -1238,7 +1473,7 @@ mod tests {
         let out = host_tr_only.call_tool("probe", "{}").await.unwrap();
         assert!(out.starts_with("false:"), "{out}");
         host_tr_only.stop_all().await;
-        std::fs::remove_dir_all(dir_tr_only).unwrap();
+        let _ = std::fs::remove_dir_all(dir_tr_only);
 
         let hooks = Hooks {
             ask: Box::new(|id, text, speak| {
@@ -1272,7 +1507,7 @@ mod tests {
         let res = host_ask.call_tool("probe", r#"{"q":"привет"}"#).await.unwrap();
         assert_eq!(res, "ogg:T0dH|demo:привет:true|false:нет ключа");
         host_ask.stop_all().await;
-        std::fs::remove_dir_all(dir_ask).unwrap();
+        let _ = std::fs::remove_dir_all(dir_ask);
     }
 
     #[tokio::test]
@@ -1479,7 +1714,91 @@ mod tests {
         assert_eq!(tg_item["values"]["bot_token"], json!("•••абвг"));
 
         server.abort();
-        std::fs::remove_dir_all(dir).unwrap();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn telegram_lua_strips_traceback_and_recovers_after_drop() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            // 1. Immediately drop first connection so reqwest hits a transport error (mlua adds stack traceback).
+            if let Ok((s1, _)) = listener.accept().await {
+                drop(s1);
+            }
+            // 2. Subsequent connections succeed.
+            while let Ok((mut s, _)) = listener.accept().await {
+                let mut buf = [0u8; 2048];
+                let _ = s.read(&mut buf).await;
+                let body = r#"{"ok":true,"result":[]}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = s.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let dir = std::env::temp_dir().join(format!("jarvis-lua-tg-drop-{}", crate::settings::rand_hex(6)));
+        let pdir = dir.join("plugins/telegram");
+        std::fs::create_dir_all(&pdir).unwrap();
+        let mut manifest: Value =
+            serde_json::from_str(include_str!("../../../../plugins/telegram/plugin.json")).unwrap();
+        manifest["network_allow"] = json!(["127.0.0.1", "api.telegram.org"]);
+        std::fs::write(pdir.join("plugin.json"), manifest.to_string()).unwrap();
+        let source = format!(
+            "jarvis.telegram_api_base = \"http://{addr}\"\njarvis.telegram_poll_timeout = 0\n{}",
+            include_str!("../../../../plugins/telegram/main.lua")
+        );
+        std::fs::write(pdir.join("main.lua"), source).unwrap();
+
+        let host = Host::new(dir.clone(), Hooks::default());
+        host.load().await;
+        host.set_settings(
+            "telegram",
+            json!({"bot_token":"SECRET_TOKEN_XYZ","allowed_users":"","poll_interval_s":1})
+                .as_object()
+                .unwrap(),
+        )
+        .unwrap();
+
+        let err_status = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if let Some(tg) = host.list().into_iter().find(|p| p["id"] == "telegram")
+                    && let Some(st) = tg["status"].as_str()
+                    && st.starts_with("Нет связи с Telegram:")
+                {
+                    return st.to_string();
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(!err_status.contains("stack traceback"), "{err_status}");
+        assert!(!err_status.contains("SECRET_TOKEN_XYZ"), "{err_status}");
+
+        let ok_status = tokio::time::timeout(Duration::from_secs(6), async {
+            loop {
+                if let Some(tg) = host.list().into_iter().find(|p| p["id"] == "telegram")
+                    && let Some(st) = tg["status"].as_str()
+                    && st.starts_with("На связи")
+                {
+                    return st.to_string();
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(ok_status.starts_with("На связи"), "{ok_status}");
+
+        host.stop_all().await;
+        server.abort();
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[tokio::test]
@@ -1493,7 +1812,7 @@ mod tests {
         assert_eq!(host.command_outcome("pass me", None).await, super::super::CommandOutcome::Passthrough);
         assert_eq!(host.command("pass me").await, None);
         host.stop_all().await;
-        std::fs::remove_dir_all(dir).unwrap();
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[tokio::test]
@@ -1519,6 +1838,224 @@ mod tests {
         let got = host.call_tool("get_log", "{}").await.unwrap();
         assert_eq!(got, "dialog.listening:слово,dialog.ended:stop");
         host.stop_all().await;
-        std::fs::remove_dir_all(dir).unwrap();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn music_lua_plugins_validate_provides_and_route_multiple_sources() {
+        let dir = std::env::temp_dir().join(format!("jarvis-lua-music-{}", crate::settings::rand_hex(6)));
+        std::fs::create_dir_all(dir.join("plugins/bad-music")).unwrap();
+        std::fs::write(
+            dir.join("plugins/bad-music/plugin.json"),
+            json!({"id":"bad-music","name":"Bad Music","version":"1","kind":"lua","category":"media","main":"main.lua","provides":["music"]}).to_string(),
+        ).unwrap();
+        std::fs::write(dir.join("plugins/bad-music/main.lua"), "return {}").unwrap();
+
+        let make_src = |id: &str| {
+            format!(
+                r#"
+                local playing = false
+                local paused = false
+                local active = false
+                local cur = {{}}
+                local stopped_count = 0
+                local function st()
+                    return {{
+                        playing = playing,
+                        active = active,
+                        paused = paused,
+                        cur = cur,
+                        pos = 0,
+                        status = active and ('Играет «' .. (cur.Title or '') .. '»') or 'Тишина',
+                    }}
+                end
+                return {{
+                    tools = {{{{
+                        name = '{id}_stops',
+                        description = 'read stops',
+                        parameters = {{type='object', properties={{}}}},
+                        handler = function() return tostring(stopped_count) end,
+                    }}}},
+                    music = function(req)
+                        local op = req.op
+                        local args = req.args or {{}}
+                        if op == 'play' then
+                            active = true; playing = true; paused = false
+                            cur = {{ ID = '{id}-1', Title = args.query or 'Трек', Author = '{id}' }}
+                            return {{ value = cur, state = st() }}
+                        elseif op == 'play_liked' then
+                            active = true; playing = true; paused = false
+                            cur = {{ ID = '{id}-like', Title = 'Любимый трек', Author = '{id}' }}
+                            return {{ value = {{ track = cur }}, state = st() }}
+                        elseif op == 'pause' then
+                            playing = false; paused = true
+                            return {{ value = true, state = st() }}
+                        elseif op == 'stop' then
+                            if active then stopped_count = stopped_count + 1 end
+                            active = false; playing = false; paused = false; cur = {{}}
+                            return {{ value = true, state = st() }}
+                        elseif op == 'snapshot' then
+                            return {{ value = {{ source = '{id}', playing = playing, paused = paused, track = cur, pos = 0, dur = 120 }} }}
+                        elseif op == 'state' then
+                            return {{ state = st() }}
+                        end
+                        return {{ error = 'неизвестная команда плеера', state = st() }}
+                    end,
+                }}
+                "#
+            )
+        };
+
+        for (id, name) in [("alpha", "Alpha Music"), ("beta", "Beta VK Music")] {
+            let pdir = dir.join("plugins").join(id);
+            std::fs::create_dir_all(&pdir).unwrap();
+            std::fs::write(
+                pdir.join("plugin.json"),
+                json!({
+                    "id": id,
+                    "name": name,
+                    "version": "1.0.0",
+                    "kind": "lua",
+                    "category": "media",
+                    "main": "main.lua",
+                    "provides": ["music"],
+                    "permissions": ["tools"]
+                })
+                .to_string(),
+            )
+            .unwrap();
+            std::fs::write(pdir.join("main.lua"), make_src(id)).unwrap();
+        }
+
+        let host = Host::new(dir.clone(), Hooks::default());
+        host.load().await;
+
+        let bad = host.list().into_iter().find(|p| p["id"] == "bad-music").unwrap();
+        assert_eq!(bad["running"], false);
+        assert!(bad["error"].as_str().unwrap().contains("music"), "{bad}");
+
+        let providers = host.music_providers();
+        let ids: Vec<_> = providers.iter().map(|p| p.id.as_str()).collect();
+        assert_eq!(ids, vec!["alpha", "beta"]);
+        assert!(host.has_music_provider());
+
+        let store = crate::settings::Store::open(dir.join("settings.json")).unwrap();
+        let music = Arc::new(crate::music::Music::default());
+        let mut tools = crate::tools::Tools::new(host.clone(), store);
+        for (target, queue) in [(&mut tools.music, false), (&mut tools.music_queue, true)] {
+            let (m, h) = (music.clone(), host.clone());
+            *target = Some(Arc::new(move |q, src| {
+                let (m, h) = (m.clone(), h.clone());
+                Box::pin(async move { m.play_with_source(&h, &q, src.as_deref(), queue).await })
+            }));
+        }
+        tools.music_ctl = Some({
+            let (m, h) = (music.clone(), host.clone());
+            Arc::new(move |cmd| {
+                let (m, h) = (m.clone(), h.clone());
+                Box::pin(async move { m.control(&h, &cmd).await.unwrap_or_default() })
+            })
+        });
+
+        let defs = tools.definitions().await;
+        let play_def = defs.iter().find(|d| d["name"] == "play_music").expect("play_music must be registered");
+        assert!(play_def["parameters"]["properties"]["source"].is_object());
+        assert!(defs.iter().any(|d| d["name"] == "music_control"));
+
+        let res_beta = tools
+            .call("play_music", r#"{"query":"Кукушка","source":"beta"}"#)
+            .await;
+        assert_eq!(res_beta, "Включил (Beta VK Music): Кукушка.");
+        assert_eq!(music.active_provider_id().as_deref(), Some("beta"));
+        assert!(music.state().playing);
+
+        // Switching to alpha must automatically send stop to beta first.
+        let res_alpha = tools
+            .call("play_music", r#"{"query":"Jazz","source":"alpha"}"#)
+            .await;
+        assert_eq!(res_alpha, "Включил (Alpha Music): Jazz.");
+        assert_eq!(music.active_provider_id().as_deref(), Some("alpha"));
+        assert_eq!(host.call_tool("beta_stops", "{}").await.as_deref(), Some("1"));
+
+        let snap = music.snapshot(&host).await;
+        assert_eq!(snap["source"], "alpha");
+        assert_eq!(snap["source_name"], "Alpha Music");
+        assert_eq!(snap["sources"].as_array().map(Vec::len), Some(2));
+
+        assert_eq!(music.control(&host, "пауза").await.as_deref(), Some("Пауза."));
+        assert!(music.state().paused);
+
+        let intent_res = music.play_intent(&host, "включи мои лайки в вк").await.unwrap();
+        assert_eq!(intent_res, "Включил понравившиеся (Beta VK Music): Любимый трек.");
+        assert_eq!(music.active_provider_id().as_deref(), Some("beta"));
+
+        music.stop_all(&host).await;
+        assert!(!music.state().active);
+        assert_eq!(music.active_provider_id(), None);
+
+        host.stop_all().await;
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn loads_official_yandex_music_lua_plugin() {
+        let dir = std::env::temp_dir().join(format!(
+            "jarvis-lua-ym-{}",
+            crate::settings::rand_hex(6)
+        ));
+        let pdir = dir.join("plugins").join("yandex-music");
+        std::fs::create_dir_all(&pdir).unwrap();
+        std::fs::write(
+            pdir.join("plugin.json"),
+            include_str!("../../../../plugins/yandex-music/plugin.json"),
+        )
+        .unwrap();
+        std::fs::write(
+            pdir.join("main.lua"),
+            include_str!("../../../../plugins/yandex-music/main.lua"),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("plugins.json"),
+            serde_json::to_string(&serde_json::json!({
+                "yandex-music": {
+                    "enabled": true,
+                    "official": true,
+                    "source": crate::DEFAULT_REPO,
+                    "installed_at": "2026-12-08T12:00:00Z"
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let host = Host::new(dir.clone(), Hooks::default());
+        host.load().await;
+
+        let p = host
+            .music_provider("yandex-music")
+            .expect("yandex-music must register as music provider");
+        let help = host
+            .card_action("yandex-music", "token-help", Default::default())
+            .await
+            .unwrap();
+        assert!(help["message"].as_str().unwrap().contains("oauth.yandex.ru"));
+
+        let snap = p
+            .runtime
+            .request("music", json!({"op": "snapshot", "args": {}}), Duration::from_secs(3))
+            .await
+            .unwrap();
+        assert_eq!(snap["value"]["source"], "yandex-music");
+        assert!(snap["value"]["next"].is_array());
+        assert!(snap["value"]["history"].is_array());
+        assert!(snap["value"]["liked_ids"].is_array());
+        assert!(p.runtime.notify("volume", json!({"v": 0.42})).await.is_ok());
+
+        let need_tok = host.command("включи мою волну").await.unwrap();
+        assert!(need_tok.contains("OAuth-токен"));
+
+        host.stop_all().await;
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

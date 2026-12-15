@@ -11,9 +11,11 @@ const engines = [
 ];
 
 const sttModels = {
+  // Свой пайплайн отправляет готовую фразу целиком: realtime-модели Scribe здесь не работают (#60).
   elevenlabs: [
-    ["scribe_v3_live", "Scribe v3 Live — определяет конец мысли"],
-    ["scribe_v2_realtime", "Scribe v2 Realtime"],
+    ["scribe_v2", "Scribe v2 — быстро и точно"],
+    ["scribe_v3", "Scribe v3 — точнее, чуть медленнее"],
+    ["scribe_v1", "Scribe v1"],
   ],
   openai: [
     ["gpt-4o-mini-transcribe", "GPT-4o mini Transcribe"],
@@ -35,12 +37,16 @@ const realtimeModels = [
   ["eleven_realtime_v1_mini", "Realtime v1 Mini — быстрый разговор"],
   ["eleven_realtime_v1_max", "Realtime v1 Max — сложные задачи и инструменты"],
 ];
-const defaultStt = { elevenlabs: "scribe_v2_realtime", openai: "gpt-4o-mini-transcribe" };
+const defaultStt = { elevenlabs: "scribe_v2", openai: "gpt-4o-mini-transcribe" };
 const defaultTts = { elevenlabs: "eleven_flash_v2_5", openai: "gpt-4o-mini-tts" };
 const textProviders = [
   ["openai", "OpenAI"], ["chatgpt", "ChatGPT по подписке"], ["gemini", "Google Gemini"], ["grok", "xAI Grok"],
 ];
-const defaultTextProvider = ["", "Автовыбор (OpenAI / Gemini / Grok / ChatGPT)"];
+const defaultTextProviders = [
+  ["", "Автовыбор (OpenAI / Gemini / Grok / ChatGPT)"],
+  ["local", "Только команды (без LLM)"],
+];
+const noneTtsProvider = ["none", "Без озвучки (только сигналы)"];
 
 export const modelKind = (provider) => provider === "elevenlabs" || provider === "openai" ? provider : "custom";
 
@@ -54,12 +60,13 @@ function optionsWithCurrent(options, current, label = current) {
   return [...items];
 }
 
-function providerOptions(builtins, plugins = [], current) {
+function providerOptions(builtins, plugins = [], current, { prefix = [], suffix = [] } = {}) {
   const options = builtins.flatMap(([id, name]) => {
     if (voiceEnabled(id)) return [[id, name]];
     return current === id ? [[id, `${name} (отключён)`]] : [];
   });
-  return optionsWithCurrent([...options, ...plugins.map(({ id, name }) => [id, name])], current, `${current} (отключён)`);
+  const base = [...prefix, ...options, ...plugins.map(({ id, name }) => [id, name]), ...suffix];
+  return optionsWithCurrent(base, current, `${current} (отключён)`);
 }
 
 function modelOptions(models, defaults, provider, current) {
@@ -94,8 +101,8 @@ export function brainOptions(state, profile) {
   return {
     providers: {
       stt: providerOptions([["elevenlabs", "ElevenLabs Scribe"], ["openai", "OpenAI"]], state.stt_plugins, profile.stt_engine),
-      llm: [defaultTextProvider, ...providerOptions(textProviders, state.text_plugins, profile.llm_engine)],
-      tts: providerOptions([["elevenlabs", "ElevenLabs"], ["openai", "OpenAI"]], state.tts_plugins, profile.tts_engine),
+      llm: providerOptions(textProviders, state.text_plugins, profile.llm_engine, { prefix: defaultTextProviders }),
+      tts: providerOptions([["elevenlabs", "ElevenLabs"], ["openai", "OpenAI"]], state.tts_plugins, profile.tts_engine, { suffix: [noneTtsProvider] }),
       text: optionsWithCurrent((state.text_plugins || []).map(({ id, name }) => [id, name]),
         profile.llm_plugin, `${profile.llm_plugin} (отключён)`),
     },

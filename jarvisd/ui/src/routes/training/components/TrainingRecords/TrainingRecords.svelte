@@ -9,8 +9,21 @@
   import { api, icon, toast } from "#helpers/core.js";
   import BackgroundRecording from "../BackgroundRecording/BackgroundRecording.svelte";
   import RecordReview from "../RecordReview/RecordReview.svelte";
+  import ReviewGuide from "../RecordReview/ReviewGuide.svelte";
+  import {
+    BADGES,
+    applyReviewAnswer,
+    buildHudSnapshot,
+    createSessionTracker,
+    launchConfetti,
+    loadGamifyState,
+    playSfx,
+    saveGamifyState,
+  } from "./gamify.js";
   import {
     clearClipCache,
+    clipDownloadName,
+    clipDownloadUrl,
     clipKey,
     clipProb,
     clipSec,
@@ -20,9 +33,14 @@
     needsReview,
     prefetchQueue,
     recordsUrl,
+    rekeyClip,
     reviewQueue,
+    reviewedName,
   } from "./records.js";
   import styles from "./TrainingRecords.module.css";
+
+  const MAX_HISTORY = 30;
+  const MAX_PENDING_DELETES = 10;
 
   const controller = new AbortController();
   const { signal } = controller;
@@ -35,7 +53,18 @@
   let audio = $state();
   let selectedKey = $state("");
   let archivePlaying = $state(false);
+  let reviewHistory = $state.raw([]);
+  let revisit = $state.raw(null);
+  let visitToken = $state(0);
+  let gamifyState = $state.raw(loadGamifyState());
+  const gamifySession = createSessionTracker();
+  let sessionTick = $state(0);
+  let confettiCanvas = $state();
+  let lastFeedback = $state.raw(null);
+  let feedbackSeq = 0;
+  let feedbackTimer = null;
   const moveQueue = [];
+  const pendingDeletes = [];
   let drainingMoves = false;
   let moveEpoch = 0;
   let syncTimer = null;
@@ -45,7 +74,13 @@
   let offload = $derived(data?.offload || {});
   let hasCloud = $derived(connected ?? Boolean(offload.connected));
   let queue = $derived(reviewQueue(clips, view.skipped));
-  let current = $derived(queue[0]);
+  let activeClip = $derived(revisit ? revisit.currentClip : queue[0]);
+  let canGoBack = $derived(reviewHistory.length > 0);
+  let remainingCount = $derived.by(() => {
+    if (!revisit) return queue.length;
+    const inQueue = queue.some((item) => sameClipRef(item, revisit.currentClip));
+    return queue.length + (inQueue ? 0 : 1);
+  });
   let visibleClips = $derived(clips.filter((clip) => {
     if (view.filter === "all") return true;
     if (view.filter === "todo") return needsReview(clip);
@@ -60,6 +95,10 @@
   ]);
   let busy = $derived(pending || Boolean(error));
   let maxLimit = $derived(data?.max_limit_mb ?? 100);
+  let gamifyHud = $derived.by(() => {
+    void sessionTick;
+    return buildHudSnapshot(gamifyState, gamifySession, remainingCount);
+  });
   let limitOptions = $derived.by(() => {
     const options = storageLimits.filter((megabytes) => megabytes <= maxLimit);
     if (maxLimit >= 1 && !options.includes(maxLimit)) options.push(maxLimit);
@@ -68,26 +107,66 @@
   });
 
   onMount(() => {
+    window.addEventListener("pagehide", flushPendingDeletesKeepalive);
+    window.addEventListener("keydown", handleDoneKey, { capture: true });
     void run(refresh);
     return () => {
+      window.removeEventListener("pagehide", flushPendingDeletesKeepalive);
+      window.removeEventListener("keydown", handleDoneKey, { capture: true });
+      flushPendingDeletesKeepalive();
       clearTimeout(syncTimer);
+      clearTimeout(feedbackTimer);
       clearClipCache();
       controller.abort();
     };
   });
 
   $effect(() => {
-    const upcoming = queue.slice(0, 6);
-    if (upcoming.length) prefetchQueue(upcoming, 6);
+    const upcoming = queue.slice(0, 12);
+    if (upcoming.length) prefetchQueue(upcoming, 12);
   });
 
-  async function refresh(force = false) {
+  function sameClipRef(a, b) {
+    if (!a || !b) return false;
+    return clipKey(a) === clipKey(b) || (a.kind === b.kind && a.name === b.name);
+  }
+
+  function findClipInList(list, target) {
+    if (!Array.isArray(list) || !target) return null;
+    const key = clipKey(target);
+    return list.find((item) => clipKey(item) === key)
+      || list.find((item) => item.kind === target.kind && item.name === target.name)
+      || null;
+  }
+
+  function applyPendingDeletesMask(fresh) {
+    if (!pendingDeletes.length || !fresh?.clips) return fresh;
+    const nextCounts = { ...(fresh.counts || {}) };
+    const nextClips = fresh.clips.filter((clip) => {
+      const held = pendingDeletes.some((entry) => entry.key === clipKey(clip) || sameClipRef(entry.clip, clip));
+      if (held) {
+        nextCounts[clip.kind] = Math.max(0, (nextCounts[clip.kind] || 0) - 1);
+      }
+      return !held;
+    });
+    return { ...fresh, counts: nextCounts, clips: nextClips };
+  }
+
+  async function refresh(force = false, flushDeletes = true) {
+    if (force && flushDeletes && (pendingDeletes.length || moveQueue.length)) {
+      await flushPendingDeletesToQueue();
+    }
     const epoch = moveEpoch;
     try {
       const url = force ? recordsUrl + "?refresh=1" : recordsUrl;
-      const fresh = await api("GET", url, undefined, { signal });
+      const rawFresh = await api("GET", url, undefined, { signal });
       if (!force && (epoch !== moveEpoch || drainingMoves || moveQueue.length)) return;
+      const fresh = applyPendingDeletesMask(rawFresh);
       data = fresh;
+      if (revisit) {
+        const found = findClipInList(fresh.clips, revisit.currentClip);
+        revisit = found ? { ...revisit, currentClip: found } : null;
+      }
       error = "";
       if (selectedKey && !fresh.clips?.some((clip) => clipKey(clip) === selectedKey)) {
         audio.pause();
@@ -167,9 +246,15 @@
         try {
           await api("POST", recordsUrl + "/move", { kind: clip.kind, name: clip.name, to, reviewed: true }, { signal });
         } catch (failure) {
+          const msg = failure?.message || "";
+          const missing = /не найдена|not found|404/i.test(msg);
+          if (missing) {
+            if (!signal.aborted) toast("Одна запись уже была перемещена — пропускаю");
+            continue;
+          }
           failed = true;
           moveQueue.length = 0;
-          if (!signal.aborted) toast(failure.message, true);
+          if (!signal.aborted) toast(msg, true);
           break;
         }
       }
@@ -178,7 +263,10 @@
     }
     if (signal.aborted) return;
     if (failed) {
-      await refresh(true);
+      pendingDeletes.length = 0;
+      reviewHistory = [];
+      revisit = null;
+      await refresh(true, false);
     } else if (!moveQueue.length) {
       syncTimer = setTimeout(() => {
         syncTimer = null;
@@ -189,14 +277,8 @@
     }
   }
 
-  function moveClipOptimistic(clip, to) {
-    if (busy || !data) return;
+  function stopIfSelected(clip) {
     const key = clipKey(clip);
-    if (!data.clips?.some((item) => clipKey(item) === key)) return;
-    moveEpoch++;
-    clearTimeout(syncTimer);
-    syncTimer = null;
-    evictClip(clip);
     if (selectedKey === key) {
       audio.pause();
       audio.removeAttribute("src");
@@ -204,26 +286,319 @@
       selectedKey = "";
       archivePlaying = false;
     }
-    const nextCounts = { ...(data.counts || {}) };
-    nextCounts[clip.kind] = Math.max(0, (nextCounts[clip.kind] || 0) - 1);
-    let nextClips;
+  }
+
+  function pushHistory(entry) {
+    const next = [...reviewHistory, entry];
+    reviewHistory = next.length > MAX_HISTORY ? next.slice(next.length - MAX_HISTORY) : next;
+  }
+
+  function previousAnswerLabel(entry) {
+    switch (entry?.action) {
+      case "pos": return "Предыдущий выбор: «Джарвис»";
+      case "false": return "Предыдущий выбор: «Не Джарвис»";
+      case "skip": return "Было пропущено";
+      case "delete": return "Удаление отменено";
+      default: return "";
+    }
+  }
+
+  function syncHistoryAfterArchiveChange(oldClip, to, nextClip) {
     if (to === "delete") {
+      if (revisit && sameClipRef(revisit.currentClip, oldClip)) revisit = null;
+      reviewHistory = reviewHistory.filter((entry) => !sameClipRef(entry.currentClip, oldClip));
+      return;
+    }
+    if (!nextClip) return;
+    if (revisit && sameClipRef(revisit.currentClip, oldClip)) {
+      revisit = { ...revisit, action: to, currentClip: nextClip };
+    }
+    reviewHistory = reviewHistory.map((entry) =>
+      sameClipRef(entry.currentClip, oldClip) ? { ...entry, action: to, currentClip: nextClip } : entry
+    );
+  }
+
+  function moveClipOptimistic(clip, to, { keepCached = false } = {}) {
+    if (busy || !data) return null;
+    const currentItem = findClipInList(data.clips, clip);
+    if (!currentItem) return null;
+    const key = clipKey(currentItem);
+    moveEpoch++;
+    clearTimeout(syncTimer);
+    syncTimer = null;
+    stopIfSelected(currentItem);
+    const nextCounts = { ...(data.counts || {}) };
+    nextCounts[currentItem.kind] = Math.max(0, (nextCounts[currentItem.kind] || 0) - 1);
+    let nextClips;
+    let nextClip = null;
+    if (to === "delete") {
+      evictClip(currentItem);
       nextClips = data.clips.filter((item) => clipKey(item) !== key);
     } else {
       nextCounts[to] = (nextCounts[to] || 0) + 1;
-      nextClips = data.clips.map((item) => (clipKey(item) === key ? { ...item, kind: to, reviewed: true } : item));
+      nextClip = { ...currentItem, kind: to, name: reviewedName(currentItem.name), reviewed: true };
+      if (keepCached) rekeyClip(currentItem, nextClip);
+      else evictClip(currentItem);
+      nextClips = data.clips.map((item) => (clipKey(item) === key ? nextClip : item));
     }
     data = { ...data, counts: nextCounts, clips: nextClips };
-    moveQueue.push({ clip, to });
+    if (!keepCached) {
+      syncHistoryAfterArchiveChange(currentItem, to, nextClip);
+    }
+    moveQueue.push({ clip: currentItem, to });
     void drainMoves();
+    return nextClip;
+  }
+
+  function deferReviewDelete(clip) {
+    if (!data) return false;
+    const currentItem = findClipInList(data.clips, clip);
+    if (!currentItem) return false;
+    const key = clipKey(currentItem);
+    moveEpoch++;
+    clearTimeout(syncTimer);
+    syncTimer = null;
+    stopIfSelected(currentItem);
+    const nextCounts = { ...(data.counts || {}) };
+    nextCounts[currentItem.kind] = Math.max(0, (nextCounts[currentItem.kind] || 0) - 1);
+    data = {
+      ...data,
+      counts: nextCounts,
+      clips: data.clips.filter((item) => clipKey(item) !== key),
+    };
+    pendingDeletes.push({ key, clip: currentItem });
+    while (pendingDeletes.length > MAX_PENDING_DELETES) {
+      const oldest = pendingDeletes.shift();
+      evictClip(oldest.clip);
+      moveQueue.push({ clip: oldest.clip, to: "delete" });
+    }
+    if (moveQueue.length) void drainMoves();
+    return true;
+  }
+
+  async function flushPendingDeletesToQueue() {
+    while (pendingDeletes.length) {
+      const item = pendingDeletes.shift();
+      evictClip(item.clip);
+      moveQueue.push({ clip: item.clip, to: "delete" });
+    }
+    if (moveQueue.length || drainingMoves) {
+      await drainMoves();
+    }
+  }
+
+  function flushPendingDeletesKeepalive() {
+    if (!pendingDeletes.length) return;
+    const batch = pendingDeletes.splice(0, pendingDeletes.length);
+    for (const item of batch) {
+      try {
+        void fetch(recordsUrl + "/move", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "X-Jarvis": "1" },
+          credentials: "same-origin",
+          keepalive: true,
+          body: JSON.stringify({ kind: item.clip.kind, name: item.clip.name, to: "delete", reviewed: true }),
+        }).catch(() => {});
+      } catch { /* игнор при закрытии */ }
+    }
+  }
+
+  function toggleGamifySound() {
+    const next = { ...gamifyState, soundEnabled: !gamifyState.soundEnabled };
+    gamifyState = next;
+    saveGamifyState(next);
+  }
+
+  function showFloatingFeedback(action, text, durationMs = 700) {
+    clearTimeout(feedbackTimer);
+    lastFeedback = { id: ++feedbackSeq, action, text };
+    feedbackTimer = setTimeout(() => {
+      lastFeedback = null;
+    }, durationMs);
+  }
+
+  function emitGamifyFeedback(targetClip, action, remainingAfter) {
+    const res = applyReviewAnswer(gamifyState, gamifySession, {
+      clipKey: clipKey(targetClip),
+      action,
+      remainingAfter,
+    });
+    gamifyState = res.state;
+    sessionTick++;
+
+    if (res.done || res.rankedUp || res.goalHit || res.milestone || res.newBadges.length) {
+      playSfx("milestone", res.state.soundEnabled);
+      launchConfetti(confettiCanvas);
+    } else if (action !== "skip") {
+      playSfx(action, res.state.soundEnabled);
+    }
+
+    let floatText = res.xpGained > 0
+      ? (res.multiplier > 1 ? `+${res.xpGained} XP · ×${res.multiplier}` : `+${res.xpGained} XP`)
+      : "";
+    if (res.rankedUp && res.newRank) {
+      floatText = `Новый ранг: ${res.newRank.title}!`;
+      toast(`Поздравляем! Новый ранг: ${res.newRank.title}`);
+    } else if (res.newBadges.length) {
+      floatText = `Достижение: ${res.newBadges[0].title}!`;
+      toast(`Открыто достижение: ${res.newBadges[0].title}`);
+    } else if (res.goalHit) {
+      floatText = `Цель дня выполнена · +25 XP!`;
+      toast(`Цель дня выполнена! Следующая цель: ${res.state.dailyGoal}`);
+    }
+    if (floatText) {
+      showFloatingFeedback(action, floatText, res.rankedUp || res.newBadges.length ? 1100 : 650);
+    } else if (action !== "skip") {
+      showFloatingFeedback(action, "", 220);
+    }
   }
 
   function answer(to) {
-    if (busy || !current) return;
+    if (busy || !activeClip) return;
+    const targetClip = activeClip;
+    let answered = false;
     autoplay = true;
     stopArchive();
-    if (to === "skip") saveView({ skipped: new Set(view.skipped).add(clipKey(current)) });
-    else moveClipOptimistic(current, to);
+    if (revisit) {
+      const entry = revisit;
+      revisit = null;
+      if (entry.action === "pos" || entry.action === "false") {
+        if (to === entry.currentClip.kind) {
+          pushHistory({ ...entry, action: to });
+          answered = true;
+        } else if (to === "skip") {
+          pushHistory(entry);
+          answered = true;
+        } else if (to === "delete") {
+          if (deferReviewDelete(entry.currentClip)) {
+            pushHistory({ ...entry, action: "delete" });
+            answered = true;
+          }
+        } else {
+          const nextClip = moveClipOptimistic(entry.currentClip, to, { keepCached: true });
+          if (nextClip) {
+            pushHistory({ ...entry, action: to, currentClip: nextClip });
+            answered = true;
+          }
+        }
+      } else {
+        const target = findClipInList(data?.clips, entry.currentClip) || targetClip;
+        if (to === "skip") {
+          saveView({ skipped: new Set(view.skipped).add(clipKey(target)) });
+          pushHistory({ action: "skip", origKind: entry.origKind, currentClip: target });
+          answered = true;
+        } else if (to === "delete") {
+          if (deferReviewDelete(target)) {
+            pushHistory({ action: "delete", origKind: entry.origKind, currentClip: target });
+            answered = true;
+          }
+        } else {
+          const nextClip = moveClipOptimistic(target, to, { keepCached: true });
+          if (nextClip) {
+            pushHistory({ action: to, origKind: entry.origKind, currentClip: nextClip });
+            answered = true;
+          }
+        }
+      }
+    } else {
+      const origKind = targetClip.kind;
+      if (to === "skip") {
+        saveView({ skipped: new Set(view.skipped).add(clipKey(targetClip)) });
+        pushHistory({ action: "skip", origKind, currentClip: targetClip });
+        answered = true;
+      } else if (to === "delete") {
+        if (deferReviewDelete(targetClip)) {
+          pushHistory({ action: "delete", origKind, currentClip: targetClip });
+          answered = true;
+        }
+      } else {
+        const nextClip = moveClipOptimistic(targetClip, to, { keepCached: true });
+        if (nextClip) {
+          pushHistory({ action: to, origKind, currentClip: nextClip });
+          answered = true;
+        }
+      }
+    }
+    if (answered) {
+      const remainingAfter = reviewQueue(data?.clips || [], view.skipped).length;
+      emitGamifyFeedback(targetClip, to, remainingAfter);
+    }
+  }
+
+  function goBack() {
+    if (busy || !reviewHistory.length || !data) return;
+    autoplay = true;
+    stopArchive();
+    const stack = [...reviewHistory];
+    let nextRevisit = null;
+    while (stack.length) {
+      const entry = stack.pop();
+      if (entry.action === "skip") {
+        const nextSkipped = new Set(view.skipped);
+        const found = findClipInList(data.clips, entry.currentClip);
+        if (!found) continue;
+        nextSkipped.delete(clipKey(entry.currentClip));
+        nextSkipped.delete(clipKey(found));
+        saveView({ skipped: nextSkipped });
+        nextRevisit = { ...entry, currentClip: found };
+        break;
+      }
+      if (entry.action === "delete") {
+        let idx = -1;
+        const entryKey = clipKey(entry.currentClip);
+        for (let i = pendingDeletes.length - 1; i >= 0; i--) {
+          if (pendingDeletes[i].key === entryKey || sameClipRef(pendingDeletes[i].clip, entry.currentClip)) {
+            idx = i;
+            break;
+          }
+        }
+        if (idx === -1) continue;
+        const [restored] = pendingDeletes.splice(idx, 1);
+        moveEpoch++;
+        clearTimeout(syncTimer);
+        syncTimer = null;
+        if (!findClipInList(data.clips, restored.clip)) {
+          const nextCounts = { ...(data.counts || {}) };
+          nextCounts[restored.clip.kind] = (nextCounts[restored.clip.kind] || 0) + 1;
+          data = { ...data, counts: nextCounts, clips: [restored.clip, ...(data.clips || [])] };
+        }
+        nextRevisit = { ...entry, currentClip: restored.clip };
+        break;
+      }
+      const found = findClipInList(data.clips, entry.currentClip);
+      if (!found) continue;
+      nextRevisit = { ...entry, currentClip: found };
+      break;
+    }
+    reviewHistory = stack;
+    revisit = nextRevisit;
+    visitToken++;
+  }
+
+  function handleDoneKey(event) {
+    if (activeClip || !canGoBack || busy) return;
+    if (event.altKey || event.ctrlKey || event.metaKey
+        || event.target.closest?.("input, textarea, select, [contenteditable]")) return;
+    if (event.key === "Backspace") {
+      event.preventDefault();
+      event.stopPropagation();
+      if (!event.repeat) goBack();
+    }
+  }
+
+  function downloadArchive(event) {
+    if (!pendingDeletes.length && !moveQueue.length && !drainingMoves) return;
+    event.preventDefault();
+    const href = event.currentTarget.getAttribute("href");
+    void run(async () => {
+      await flushPendingDeletesToQueue();
+      if (!signal.aborted && href) {
+        const link = document.createElement("a");
+        link.href = href;
+        link.download = "";
+        link.click();
+      }
+    });
   }
 
   function clearRecords() {
@@ -235,11 +610,14 @@
       clearTimeout(syncTimer);
       syncTimer = null;
       moveQueue.length = 0;
+      pendingDeletes.length = 0;
+      reviewHistory = [];
+      revisit = null;
       moveEpoch++;
       clearClipCache();
       await api("DELETE", recordsUrl, undefined, { signal });
       toast("Записи удалены");
-      await refresh(true);
+      await refresh(true, false);
     });
   }
 
@@ -250,6 +628,8 @@
     });
   }
 </script>
+
+<canvas bind:this={confettiCanvas} class={styles.confetti} aria-hidden="true"></canvas>
 
 {#if error}
   <div class="row" role="status">
@@ -289,8 +669,8 @@
       {/if}
       <p class="note">
         {hasCloud
-          ? "Фон и проверенные записи сразу выгружаются на Яндекс Диск. До 20 свежих записей для проверки всегда остаются на колонке (или подкачиваются заранее), чтобы при разметке не ждать загрузки."
-          : "Подключите Яндекс Диск ниже одной кнопкой, чтобы проверенные записи и фон автоматически уходили в облако, а на колонке всегда оставалось до 20 свежих записей для быстрой проверки."}
+          ? "Фон и проверенные записи сразу выгружаются на Яндекс Диск. До 100 свежих записей для проверки всегда остаются на колонке (или подкачиваются заранее), чтобы при разметке не ждать загрузки."
+          : "Подключите Яндекс Диск в разделе ниже, чтобы проверенные записи и фон автоматически уходили в облако, а на колонке всегда оставалось до 100 свежих записей для быстрой проверки."}
         {hasCloud && data.remote ? ` На Диске: ${data.remote}.` : ""}
         {offload.running ? " Выгружаю…" : ""}
         {offload.sent ? ` Выгружено за сеанс: ${offload.sent}.` : ""}
@@ -305,16 +685,57 @@
   <section class="sec">
     <div class="sec-h">
       <h2>Проверка записей «Джарвис»</h2>
-      <p>Прослушайте сохранённые записи и отметьте, где был оклик. Клавиши 1 и 2 отмечают ответ, пробел ставит запись на паузу.</p>
+      <p>Клавиши 1 и 2 выбирают отметку, R включает запись с начала, пробел ставит на паузу, Backspace возвращает к предыдущей записи.</p>
     </div>
     <div class="sec-b">
-      {#if current}
-        {#key clipKey(current)}
-          <RecordReview clip={current} remaining={queue.length} {autoplay} {archivePlaying} {busy} onanswer={answer}
-            onplay={() => { autoplay = true; stopArchive(); }} />
-        {/key}
+      {#if activeClip}
+        <RecordReview
+          clip={activeClip}
+          {visitToken}
+          remaining={remainingCount}
+          {autoplay}
+          {archivePlaying}
+          {busy}
+          {canGoBack}
+          previousAnswer={revisit ? previousAnswerLabel(revisit) : ""}
+          originalKind={revisit ? revisit.origKind : ""}
+          gamify={gamifyHud}
+          {lastFeedback}
+          {counts}
+          ontogglesound={toggleGamifySound}
+          onanswer={answer}
+          onback={goBack}
+          onplay={() => { autoplay = true; stopArchive(); }}
+        />
       {:else}
-        <div class={styles.done}>{@html icon("done")}<b>Всё проверено</b></div>
+        <div class={styles.doneBox}>
+          <div class={styles.done}>
+            {@html icon("done")}
+            <b>Всё проверено</b>
+            {#if canGoBack}
+              <span class="spacer"></span>
+              <button
+                class="btn sm ghost {styles.backDone}"
+                type="button"
+                disabled={busy}
+                onclick={goBack}
+                title="Вернуться к предыдущей записи (Backspace)"
+              >{@html icon("left")} Назад <kbd>⌫</kbd></button>
+            {/if}
+          </div>
+          <div class={styles.doneMeta}>
+            <span>Ранг: <b>{gamifyHud.rank.title}</b> ({gamifyHud.xp} XP)</span>
+            <span>Сегодня: <b>{gamifyHud.todayCount}</b></span>
+            <span>Лучшая серия: <b>{gamifyHud.bestStreak}</b></span>
+          </div>
+          {#if gamifyHud.unlockedBadges.length > 0}
+            <div class={styles.doneBadges}>
+              {#each BADGES.filter((b) => gamifyHud.unlockedBadges.includes(b.id)) as badge (badge.id)}
+                <span class={styles.doneBadge} title={badge.hint}>{badge.title}</span>
+              {/each}
+            </div>
+          {/if}
+        </div>
       {/if}
     </div>
   </section>
@@ -333,7 +754,7 @@
         </div>
         <span class="spacer"></span>
         {#if clips.length}
-          <a class="btn primary" href={recordsUrl + "/download"} download>Скачать записи</a>
+          <a class="btn primary" href={recordsUrl + "/download"} download onclick={downloadArchive}>Скачать записи</a>
         {:else}
           <button class="btn" type="button" disabled>Скачать записи</button>
         {/if}
@@ -376,6 +797,9 @@
           <button class="btn sm ghost danger" type="button" disabled={busy} onclick={clearRecords}>Удалить все</button>
         {/if}
       </div>
+      {#if clips.length}
+        <ReviewGuide />
+      {/if}
       <div class={styles.list}>
         {#each visibleClips.slice(0, view.limit) as clip (clipKey(clip))}
           {@const playing = selectedKey === clipKey(clip) && archivePlaying}
@@ -402,8 +826,17 @@
                   onclick={() => clip.kind !== "false" && moveClipOptimistic(clip, "false")}>Не Джарвис</button>
               {/if}
             </div>
-            <button class="ib {styles.delete}" type="button" aria-label="Удалить" disabled={busy}
-              onclick={() => moveClipOptimistic(clip, "delete")}>{@html icon("x")}</button>
+            <div class={styles.clipActions}>
+              <a
+                class="ib {styles.download}"
+                href={clipDownloadUrl(clip)}
+                download={clipDownloadName(clip)}
+                aria-label="Скачать запись"
+                title="Скачать WAV"
+              >{@html icon("download")}</a>
+              <button class="ib {styles.delete}" type="button" aria-label="Удалить запись" title="Удалить запись" disabled={busy}
+                onclick={() => moveClipOptimistic(clip, "delete")}>{@html icon("x")}</button>
+            </div>
           </div>
         {:else}
           <p class="note">Здесь пока пусто</p>
