@@ -9,8 +9,7 @@
   "category": "media",
   "icon": "music",
   "provides": [
-    "spotify",
-    "music"
+    "spotify"
   ],
   "author": "YaJarvis",
   "min_core": "0.10.0"
