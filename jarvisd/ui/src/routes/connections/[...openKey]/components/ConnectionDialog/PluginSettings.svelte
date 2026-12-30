@@ -1,36 +1,131 @@
 <script>
+  import SettingRange from "#components/SettingRange.svelte";
+  import SettingSelect from "#components/SettingSelect.svelte";
+  import { ask } from "#helpers/ask.js";
+  import { shownFor, neededFor } from "#helpers/conditions.js";
+  import YouTubeReplacements from "../../../../plugins/components/YouTubeReplacements.svelte";
   import CardActions from "./CardActions.svelte";
-  import { untrack } from "svelte";
   import SoloistSettings from "./SoloistSettings.svelte";
+  import PluginCollection from "./PluginCollection.svelte";
+  import PluginNotes from "#components/PluginNotes.svelte";
+  import { onDestroy, untrack } from "svelte";
+  import { livePage, optionList } from "#state/pluginPage.svelte.js";
   import {
     installConnectionPlugin, openRelatedService, removeConnectionPlugin, saveConnectionPlugin,
     setConnectionPluginEnabled, updateConnectionPlugin,
   } from "#state/connections.js";
-  import { icon } from "#helpers/core.js";
-  import { PL_KIND, plCatItem, plHasUpdate, plSize } from "#state/plugins.js";
+  import { api, icon, toast } from "#helpers/core.js";
+  import { reload, speaker, profileWakeWords } from "#state/panelState.js";
+  import { PL_KIND, plCatItem, plHasUpdate, plSize, plSourceUrl } from "#state/plugins.js";
 
-  let { plugin, services, training } = $props();
+  let { plugin, services, training, inline = false } = $props();
   let installed = $derived(plugin.inst);
   let item = $derived(installed || plugin);
   let guidedYandex = $derived(installed?.id === "yandex-music" && services.some((service) => service.id === "yandex-music"));
-  let fields = $derived(guidedYandex ? [] : installed?.settings || []);
-  let update = $derived(installed && plCatItem(installed));
+  const live = livePage(() => installed, () => draft);
+  onDestroy(() => live.stop());
+  let fields = $derived(guidedYandex ? [] : live.fields(installed?.settings || []));
+  const COLLECTION_TYPES = new Set(["table", "repeater", "sequence"]);
+  const isCollection = (type) => COLLECTION_TYPES.has(type);
+  const cloneJson = (v) => (v == null ? [] : JSON.parse(JSON.stringify(v)));
+
+  let draft = $state(untrack(() => Object.fromEntries(fields.map((field) => [field.key, initialValue(field)]))));
+  // Filtering controls presentation and submission only. The draft spans every section.
+  let visible = $derived(fields.filter((field) => shownFor(field, draft)));
+  let topFields = $derived(visible.filter((field) => !field.section));
+  let sectionGroups = $derived.by(() => {
+    const groups = [];
+    const byName = new Map();
+    for (const field of visible) {
+      if (!field.section) continue;
+      let group = byName.get(field.section);
+      if (!group) {
+        group = { name: field.section, fields: [] };
+        byName.set(field.section, group);
+        groups.push(group);
+      }
+      group.fields.push(field);
+    }
+    return groups;
+  });
+  let update = $derived(plugin.inst && plCatItem(plugin.inst));
   let url = $derived(installed ? installed.homepage : plugin.url);
   let metadata = $derived([
     item.version && `v${item.version}`, PL_KIND[item.kind] || item.kind, item.size && plSize(item.size), item.author,
     !installed && plugin.stars ? `★ ${plugin.stars}` : "",
   ].filter(Boolean));
-  let draft = $state(untrack(() => Object.fromEntries(fields.map((field) => [field.key, initialValue(field)]))));
+  let wakeWords = $derived.by(() => {
+    if (!fields.some((f) => f.options_source === "wake_profiles")) return [];
+    const settings = $speaker.settings;
+    const words = new Map();
+    for (const { id, phrase } of $speaker.wake_profiles || []) {
+      if (!id) continue;
+      const owner = $speaker.profiles.find(p => profileWakeWords(p).includes("profile:" + id));
+      const enabled = settings.wake_profile === id || !!owner;
+      if (owner || !words.get(phrase)?.enabled) words.set(phrase, { id, owner, enabled });
+    }
+    return [...words];
+  });
+  let assistant = $derived($speaker?.profiles?.find(p => p.id === $speaker.active));
+  let binding = $state(false);
+
+  async function bindWord(word, phrase) {
+    const profile = assistant;
+    if (!await ask(`Добавить «${phrase}» ассистенту «${profile.name}»? Остальные слова активации сохранятся.`)) return;
+    binding = true;
+    try {
+      await api("PUT", "/api/profile/wake-word", { profile: profile.id, word: word.id });
+      await reload();
+      toast(`«${phrase}» добавлено`);
+    } catch (error) {
+      toast(error.message, true);
+    } finally {
+      binding = false;
+    }
+  }
   let shown = $state({});
   let toggling = $state(false);
   let installing = $state(false);
   let saving = $state(false);
 
+  function isRangeField(field) {
+    if (!field) return false;
+    if (field.type === "range") return true;
+    if (field.type !== "number") return false;
+    if (field.min == null || field.max == null || field.min === "" || field.max === "") return false;
+    const min = Number(field.min);
+    const max = Number(field.max);
+    return Number.isFinite(min) && Number.isFinite(max) && max > min;
+  }
+
+  function rangeBounds(field) {
+    const min = Number.isFinite(Number(field.min)) ? Number(field.min) : 0;
+    const rawMax = Number.isFinite(Number(field.max)) ? Number(field.max) : 100;
+    const max = rawMax > min ? rawMax : min + 100;
+    const rawStep = Number(field.step);
+    const step = Number.isFinite(rawStep) && rawStep > 0 ? rawStep : 1;
+    return { min, max, step };
+  }
+
+  function rangeValue(field, value) {
+    const { min, max } = rangeBounds(field);
+    const fallback = Number.isFinite(Number(field.default)) ? Number(field.default) : min;
+    const num = value === "" || value == null ? fallback : Number(value);
+    if (!Number.isFinite(num)) return Math.min(max, Math.max(min, fallback));
+    return Math.min(max, Math.max(min, num));
+  }
+
   function initialValue(field) {
     const value = installed?.values?.[field.key];
     if (field.type === "password") return "";
     if (field.type === "bool") return Boolean(value);
-    if (field.type === "select") return field.options?.includes(value) ? value : field.options?.[0] ?? "";
+    if (isRangeField(field)) return rangeValue(field, value);
+    if (field.type === "select") {
+      // Варианты приходят от плагина позже: сохранённое значение до этого не теряем.
+      if (installed?.live_page) return value ?? "";
+      return field.options?.includes(value) ? value : field.options?.[0] ?? "";
+    }
+    if (isCollection(field.type)) return Array.isArray(value) ? cloneJson(value) : [];
     return value ?? "";
   }
 
@@ -40,34 +135,47 @@
     }
   });
 
-  async function toggle(event) {
-    const input = event.currentTarget;
-    const next = input.checked;
-    input.checked = !next;
+  // Плагин подставил значение в поле: показываем его, сохранит человек сам.
+  $effect(() => {
+    for (const [key, value] of Object.entries(live.values)) untrack(() => { draft[key] = cloneValue(value); });
+  });
+  const cloneValue = (v) => (v && typeof v === "object" ? JSON.parse(JSON.stringify(v)) : v);
+  $effect(() => {
+    if (installed?.live_page && installed.running) live.watch(JSON.stringify(draft), installed.values);
+  });
+
+  async function toggle(next) {
     toggling = true;
     try { await setConnectionPluginEnabled(installed.id, next); }
     finally { toggling = false; }
   }
 
   function settingValue(type, value) {
-    if (type === "number") return value === "" || value == null ? null : Number(value);
+    if (type === "number" || type === "range") return value === "" || value == null ? null : Number(value);
     if (type === "password") return (value ?? "").trim();
+    if (isCollection(type)) return Array.isArray(value) ? value : [];
     return value;
   }
 
-  let changes = $derived(Object.fromEntries(fields.flatMap((field) => {
+  let changes = $derived(Object.fromEntries(visible.flatMap((field) => {
     const { key, type } = field;
     if (!Object.hasOwn(draft, key)) return [];
     const value = settingValue(type, draft[key]);
-    return Object.is(value, settingValue(type, initialValue(field))) ? [] : [[key, value]];
+    const initial = settingValue(type, initialValue(field));
+    if (isCollection(type)) {
+      return JSON.stringify(value) === JSON.stringify(initial) ? [] : [[key, value]];
+    }
+    return Object.is(value, initial) ? [] : [[key, value]];
   })));
 
   async function save() {
     if (saving || !Object.keys(changes).length) return;
-    const values = changes;
+    const values = $state.snapshot(changes);
+    let saved = false;
     saving = true;
     try {
       await saveConnectionPlugin(installed.id, values, null, () => {
+        saved = true;
         for (const { key, type } of fields) {
           if (type === "password" && Object.hasOwn(values, key)) {
             if (settingValue(type, draft[key]) === values[key]) draft[key] = "";
@@ -75,6 +183,12 @@
           }
         }
       });
+      // Колонка могла поправить значение (например, вернуть число в границы) — показываем то, что сохранено.
+      if (saved) for (const field of fields) {
+        const { key, type } = field;
+        if (type === "password" || !Object.hasOwn(values, key)) continue;
+        if (JSON.stringify(settingValue(type, draft[key])) === JSON.stringify(values[key])) draft[key] = initialValue(field);
+      }
     } finally {
       saving = false;
     }
@@ -89,8 +203,7 @@
 
 {#snippet details()}
   <div class="plg-meta">
-    {#if item.official}<span class="plg-b ok">{@html icon("shield")}официальный</span>
-    {:else}<span class="plg-b warn">неофициальный</span>{/if}
+    <span class="plg-b">{item.official ? "официальный" : "сообщество"}</span>
     {#each metadata as value}<span>{value}</span>{/each}
     {#if url}<a class="lnk" href={url} target="_blank" rel="noopener">{@html icon("ext")}код</a>{/if}
   </div>
@@ -100,7 +213,183 @@
   <SoloistSettings />
 {/if}
 
-{#if !installed}
+{#snippet fieldControl(field, id)}
+  {@const value = installed.values?.[field.key]}
+  {#if field.type === "text" && field.options_source === "time"}
+    <input {id} type="time" required data-k={field.key} data-type={field.type} bind:value={draft[field.key]}>
+  {:else if field.type === "text" && field.options_source === "assistant_profiles"}
+    {@const profiles = $speaker?.profiles || []}
+    {@const current = draft[field.key]}
+    <select {id} data-k={field.key} data-type={field.type} bind:value={draft[field.key]}>
+      <option value="">Активный ассистент</option>
+      {#if current && !profiles.some(p => p.id === current)}
+        {@const named = profiles.find(p => p.name.toLowerCase() === current.trim().toLowerCase())}
+        <option value={current} disabled={!named}>{named ? `${named.name} — по имени` : `${current} — не найден`}</option>
+      {/if}
+      {#each profiles as profile (profile.id)}
+        <option value={profile.id}>{profile.name}</option>
+      {/each}
+    </select>
+  {:else if field.type === "text" && field.options_source === "wake_profiles"}
+    {@const current = draft[field.key]}
+    <select {id} data-k={field.key} data-type={field.type} bind:value={draft[field.key]}>
+      <option value="">Выключено</option>
+      {#if current && !wakeWords.some(([phrase]) => phrase === current)}
+        <option value={current} disabled>{current} — не найдено</option>
+      {/if}
+      {#each wakeWords as [phrase, word] (phrase)}
+        <option value={phrase}>{phrase}</option>
+      {/each}
+    </select>
+    {#if current}
+      {@const word = wakeWords.find(([phrase]) => phrase === current)?.[1]}
+      {#if !word}
+        <small role="status">Слово удалено. Выберите другое или выключите активацию.</small>
+      {:else if !$speaker.settings.wake_training}
+        <small role="status">Включите плагин «Обучение слова».</small>
+      {:else if !$speaker.settings.wake_enabled || !$speaker.speaker.wake_model}
+        <small role="status">Распознавание недоступно. Проверьте активацию голосом в настройках колонки.</small>
+      {:else}
+        {#if word.enabled}
+          <small role="status" style="color:var(--green, #26965a)">● Активно · {word.owner?.name || "для всей колонки"}</small>
+        {:else}
+          <small role="status">Слово не активно. Включите его для ассистента.</small>
+        {/if}
+        {#if !word.owner && assistant}
+          <button type="button" class="btn sm" disabled={binding || saving} onclick={() => bindWord(word, current)}>
+            {word.enabled ? "Закрепить за ассистентом" : "Включить для ассистента"} «{assistant.name}»
+          </button>
+        {/if}
+      {/if}
+    {:else if !wakeWords.length}<small>Добавьте слово в плагине «Обучение слова».</small>{/if}
+  {:else if field.type === "select"}
+    <select {id} data-k={field.key} data-type={field.type} bind:value={draft[field.key]}>
+      {#each optionList(field, draft[field.key]) as option (option.value)}<option value={option.value}>{option.label}</option>{/each}
+    </select>
+  {:else if field.type === "textarea"}
+    <textarea {id} rows="4" data-k={field.key} data-type={field.type} bind:value={draft[field.key]}></textarea>
+  {:else if field.type === "password"}
+    <input {id} type="password" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false"
+      data-k={field.key} data-type={field.type}
+      placeholder={value ? "задан — пусто, чтобы не менять" : "ключ или токен"} bind:value={draft[field.key]}>
+  {:else if isRangeField(field)}
+    {@const bounds = rangeBounds(field)}
+    <SettingRange {id} label={field.label || field.key} min={bounds.min} max={bounds.max} step={bounds.step}
+      value={rangeValue(field, draft[field.key])}
+      format={(v) => `${v}${field.unit || ""}`}
+      onchange={(next) => { draft[field.key] = next; }} />
+  {:else if field.type === "number"}
+    <input {id} type="number" data-k={field.key} data-type={field.type} bind:value={draft[field.key]}>
+  {:else}
+    <input {id} type="text" autocomplete="off" autocapitalize="off" spellcheck="false" data-k={field.key} data-type={field.type} bind:value={draft[field.key]}>
+  {/if}
+{/snippet}
+
+{#snippet inlineField(field)}
+  {@const id = "pl-setting-" + field.key}
+  <div class="f" class:wide={field.type === "textarea" || isCollection(field.type)}>
+    <label for={id}>{field.label || field.key}{neededFor(field, draft) ? " *" : ""}</label>
+    {#if field.type === "bool"}
+      <SettingSelect {id} label={field.label || field.key} value={!!draft[field.key]}
+        onchange={(next) => { draft[field.key] = next; }} />
+    {:else if isCollection(field.type)}
+      <PluginCollection {field} value={draft[field.key] || []} idPrefix={id}
+        onchange={(next) => { draft[field.key] = next; }} />
+    {:else}
+      {@render fieldControl(field, id)}
+    {/if}
+    {#if field.hint}<small>{field.hint}</small>{/if}
+  </div>
+{/snippet}
+
+{#snippet dialogField(field)}
+  {@const value = installed.values?.[field.key]}
+  {@const id = "pl-setting-" + field.key}
+  {#snippet label()}
+    {field.label || field.key}{neededFor(field, draft) ? " *" : ""}
+  {/snippet}
+  {#if field.type === "bool"}
+    <div class="f">
+      <label class="sw"><input type="checkbox" data-k={field.key} data-type={field.type} bind:checked={draft[field.key]}><span class="tr"></span>{@render label()}</label>
+      {#if field.hint}<small class="muted">{field.hint}</small>{/if}
+    </div>
+  {:else if isCollection(field.type)}
+    <div class="f wide">
+      <label for={id}>{@render label()}</label>
+      <PluginCollection {field} value={draft[field.key] || []} idPrefix={id}
+        onchange={(next) => { draft[field.key] = next; }} />
+      {#if field.hint}<small class="muted">{field.hint}</small>{/if}
+    </div>
+  {:else}
+    <div class="f">
+      <label for={id}>{@render label()}</label>
+      {#if field.type === "password"}
+        <div class="row">
+          <input {id} type={shown[field.key] ? "text" : "password"} autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false"
+            data-k={field.key} data-type={field.type}
+            placeholder={value ? `задан ${value} — оставьте пустым, чтобы не менять` : "вставьте токен или ключ"} bind:value={draft[field.key]}>
+          <button class="btn sm ghost" type="button" onclick={() => { shown[field.key] = !shown[field.key]; }}>
+            {shown[field.key] ? "Скрыть" : "Показать"}
+          </button>
+        </div>
+      {:else}
+        {@render fieldControl(field, id)}
+      {/if}
+      {#if field.hint}<small class="muted">{field.hint}</small>{/if}
+    </div>
+  {/if}
+{/snippet}
+
+{#if inline}
+  {#if visible.length}
+    <section class="sec">
+      <div class="sec-h"><h2>Настройки</h2></div>
+      <div class="sec-b">
+        {#if live.error}<p class="note bad" role="status">{live.error}</p>{/if}
+        {#each topFields as field (field.key)}
+          {@render inlineField(field)}
+          {#if installed?.id === "youtube" && installed.enabled && field.key === "uncensored_enabled" && draft[field.key]}
+            <YouTubeReplacements />
+          {/if}
+        {/each}
+        {#each sectionGroups as group (group.name)}
+          <details class="plg-spoiler">
+            <summary>{group.name} ({group.fields.length})</summary>
+            <div class="sec-b plg-spoiler-body">
+              {#each group.fields as field (field.key)}
+                {@render inlineField(field)}
+              {/each}
+            </div>
+          </details>
+        {/each}
+        {#if Object.keys(changes).length}
+          <div class="f">
+            <label for="pl-save">Есть несохранённые изменения</label>
+            <button id="pl-save" class="btn primary save" type="button" data-pl-save={installed.id} disabled={saving} onclick={save}>Сохранить</button>
+          </div>
+        {/if}
+      </div>
+    </section>
+  {/if}
+  {#if training !== undefined && training}
+    <section class="sec">
+      <div class="sec-h"><h2>Обучение</h2></div>
+      <div class="sec-b">
+        <div class="f"><label for="pl-training">Записи и дообучение</label><a id="pl-training" class="btn" href="/training">Открыть</a></div>
+      </div>
+    </section>
+  {/if}
+  {#if installed.running && installed.actions?.length}
+    <section class="sec">
+      <div class="sec-h"><h2>Действия</h2></div>
+      <div class="sec-b svc-inline">
+        {#key installed.id + ":" + installed.version}
+          <CardActions id={installed.id} actions={installed.actions} dynamic={installed.provides?.includes("panel_state")} settings={installed.values} />
+        {/key}
+      </div>
+    </section>
+  {/if}
+{:else if !installed}
   <p class="cn-about">{plugin.description || "Без описания"}</p>
   {@render details()}
   <div class="row cn-foot"><span class="spacer"></span>
@@ -111,50 +400,26 @@
   </div>
 {:else}
   <p class="cn-about">{training !== undefined ? "Меняет фразу активации или дообучает «Джарвис» по вашим записям." : plugin.description || ""}</p>
-  {#if fields.length}
+  {#if visible.length}
     <div class="cn-body plg-form">
-      {#each fields as field (field.key)}
-        {@const value = installed.values?.[field.key]}
-        {@const id = "pl-setting-" + field.key}
-        {#snippet label()}
-          {field.label || field.key}
-        {/snippet}
-        {#if field.type === "bool"}
-          <div class="f">
-            <label class="sw"><input type="checkbox" data-k={field.key} data-type={field.type} bind:checked={draft[field.key]}><span class="tr"></span>{@render label()}</label>
-            {#if field.hint}<small class="muted">{field.hint}</small>{/if}
+      {#each topFields as field (field.key)}
+        {@render dialogField(field)}
+      {/each}
+      {#each sectionGroups as group (group.name)}
+        <details>
+          <summary>{group.name} ({group.fields.length})</summary>
+          <div class="inner">
+            {#each group.fields as field (field.key)}
+              {@render dialogField(field)}
+            {/each}
           </div>
-        {:else}
-          <div class="f">
-            <label for={id}>{@render label()}</label>
-            {#if field.type === "select"}
-              <select {id} data-k={field.key} data-type={field.type} bind:value={draft[field.key]}>
-                {#each field.options || [] as option}<option>{option}</option>{/each}
-              </select>
-            {:else if field.type === "textarea"}
-              <textarea {id} rows="4" data-k={field.key} data-type={field.type} bind:value={draft[field.key]}></textarea>
-            {:else if field.type === "password"}
-              <div class="row">
-                <input {id} type={shown[field.key] ? "text" : "password"} autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false"
-                  data-k={field.key} data-type={field.type}
-                  placeholder={value ? `задан ${value} — оставьте пустым, чтобы не менять` : "вставьте токен или ключ"} bind:value={draft[field.key]}>
-                <button class="btn sm ghost" type="button" onclick={() => { shown[field.key] = !shown[field.key]; }}>
-                  {shown[field.key] ? "Скрыть" : "Показать"}
-                </button>
-              </div>
-            {:else if field.type === "number"}
-              <input {id} type="number" data-k={field.key} data-type={field.type} bind:value={draft[field.key]}>
-            {:else}
-              <input {id} type="text" autocomplete="off" autocapitalize="off" spellcheck="false" data-k={field.key} data-type={field.type} bind:value={draft[field.key]}>
-            {/if}
-            {#if field.hint}<small class="muted">{field.hint}</small>{/if}
-          </div>
-        {/if}
+        </details>
       {/each}
     </div>
     <div class="row"><span class="spacer"></span><button class="btn primary save" type="button"
       data-pl-save={installed.id} disabled={saving || !Object.keys(changes).length} onclick={save}>Сохранить</button></div>
   {/if}
+  {#if live.error}<p class="note bad" role="status">{live.error}</p>{/if}
   {#if services.length}
     <div class="cx-links">
       <b>{services.length > 1 ? "Входы и ключи этого плагина" : "Вход и настройки"}</b>
@@ -166,32 +431,53 @@
       {/each}
     </div>
   {:else if training !== undefined}
-    {#if training}<div><a class="btn primary" href="/training">Открыть обучение</a></div>{/if}
+    {#if training}<div><a class="btn primary" href="/plugins/training">Открыть обучение</a></div>{/if}
   {:else if !guidedYandex && !fields.length && !installed.actions?.length}
     <p class="note">У этого плагина нет настроек: он просто работает. Выключить или удалить его можно ниже.</p>
   {/if}
   {#if !guidedYandex && installed.running && installed.actions?.length}
     {#key installed.id + ":" + installed.version}
-      <CardActions id={installed.id} actions={installed.actions} />
+      <CardActions id={installed.id} actions={installed.actions} dynamic={installed.provides?.includes("panel_state")} settings={installed.values} />
     {/key}
   {/if}
   <div class="cx-plug">
     <div class="cx-plug-h">
       <span class="cx-plug-n">{@html icon("puzzle")}<b>О плагине</b></span>
-      <label class="sw" data-tip={installed.enabled ? "Выключить" : "Включить"}>
-        <input type="checkbox" data-pl-on={installed.id} checked={installed.enabled} disabled={toggling}
-          aria-label={installed.enabled ? "Выключить" : "Включить"} onchange={toggle}><span class="tr"></span>
-      </label>
+      <div style="max-width: 100%; width: 8.5rem"><SettingSelect label="Состояние плагина" value={!!installed.enabled} disabled={toggling} onchange={toggle} /></div>
     </div>
     {@render details()}
     {#if installed.error}<p class="note bad">{installed.error}</p>
     {:else if installed.status && installed.enabled}<p class="note">{installed.status}</p>{/if}
+    {#if !inline && plHasUpdate(installed, update)}
+      {#key installed.id + installed.version}<PluginNotes id={installed.id} source={plSourceUrl(plugin)} />{/key}
+    {/if}
     <div class="row">
       {#if plHasUpdate(installed, update)}
-        <button class="btn sm" type="button" data-pl-update={installed.id} onclick={(event) => updateConnectionPlugin(installed.id, event.currentTarget)}>Обновить до {update.version}</button>
+        <button class="btn sm" type="button" data-pl-update={installed.id} onclick={(event) => updateConnectionPlugin(installed.id, event.currentTarget)}>Обновить до {update.version || update.release_tag}</button>
       {/if}
       <span class="spacer"></span>
       <button class="btn sm ghost danger" type="button" data-pl-del={installed.id} onclick={(event) => removeConnectionPlugin(installed.id, event.currentTarget)}>Удалить плагин</button>
     </div>
   </div>
 {/if}
+
+<style>
+  :global(#view.settings-list) .sec-b > details.plg-spoiler {
+    padding-block: 0;
+  }
+  details.plg-spoiler > summary {
+    width: 100%;
+    padding-block: 13px;
+    font-size: 14px;
+    font-weight: 520;
+    color: var(--fg);
+  }
+  details.plg-spoiler[open] > summary {
+    margin-bottom: 0;
+  }
+  .plg-spoiler-body {
+    border-top: var(--pref-line, 1px solid var(--line));
+    max-width: none;
+    padding: 0;
+  }
+</style>

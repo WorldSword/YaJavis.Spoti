@@ -32,6 +32,35 @@
   position: relative;
 }
 
+.controls {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+}
+
+.controls select {
+  width: auto;
+  max-width: min(100%, 360px);
+  min-width: 0;
+  flex: 0 1 auto;
+  text-overflow: ellipsis;
+}
+
+.controls :global(.row) {
+  min-width: 0;
+  flex-wrap: nowrap;
+}
+
+.controls .action {
+  flex: none;
+}
+
+.currentVoice {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  font-weight: 500;
+}
+
 .spinner {
   display: inline-block;
   width: 18px;
@@ -85,6 +114,7 @@
 }
 
 .more {
+  width: min(100%, 216px);
   justify-content: space-between;
   border-style: dashed;
   color: var(--fg2, inherit);
@@ -121,7 +151,7 @@
   overscroll-behavior: contain;
   border: 1px solid var(--soft-line);
   border-radius: 26px;
-  background: #1c1c24;
+  background: var(--card);
   box-shadow: 0 30px 80px -20px rgb(0 0 0 / .8);
   color: var(--fg);
 }
@@ -152,7 +182,7 @@
   gap: 12px;
   margin: 0 -26px;
   padding: 22px 26px 12px;
-  background: #1c1c24;
+  background: var(--card);
 }
 
 .head h2 {
@@ -193,18 +223,19 @@
   padding: 0 5px;
   border-radius: 9px;
   background: var(--acc);
-  color: #fff;
+  color: var(--on-acc);
   font-size: 11px;
   font-weight: 700;
 }
 
 .filterPanel {
   display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 14px;
   padding: 14px;
   border: 1px solid var(--line);
   border-radius: 14px;
-  background: rgb(0 0 0 / .18);
+  background: var(--field-bg, rgb(0 0 0 / .18));
 }
 
 .filterGroup {
@@ -323,5 +354,38 @@
   .row {
     gap: 10px;
     padding: 10px;
+  }
+
+  .info b {
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+}
+
+@media (max-width: 480px) {
+  .filterPanel {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 10px 6px;
+    padding: 10px;
+  }
+
+  .filterGroup:first-child,
+  .filterPanel > :last-child:not(.filterGroup) {
+    grid-column: 1 / -1;
+  }
+
+  .filterGroup select {
+    padding: 0 6px;
+    font-size: 13px;
+    text-overflow: ellipsis;
+  }
+
+  .controls select {
+    flex: 1;
+    width: 0;
+  }
+
+  .more {
+    width: 100%;
   }
 }

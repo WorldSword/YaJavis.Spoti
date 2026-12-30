@@ -13,7 +13,7 @@ use std::time::Duration;
 
 pub const MAX_SUBSCRIPTIONS: usize = 10;
 pub const MAX_NODES_PER_SUB: usize = 200;
-pub const MAX_SUB_BODY: usize = 512 * 1024;
+pub const MAX_SUB_BODY: usize = 4 << 20;
 pub const FETCH_TIMEOUT: Duration = Duration::from_secs(15);
 const PREVIOUS_TRANSPORT_ERROR: &str = "Этот транспорт VLESS ещё не перенесён в Rust VPN";
 const PREVIOUS_XHTTP_STREAM_ONE_ERROR: &str =
@@ -339,7 +339,7 @@ async fn send_fetch(
         .map_err(|e| (e.is_timeout(), crate::net::short(&e.without_url())))?
     {
         if bytes.len() + chunk.len() > MAX_SUB_BODY {
-            return Err((false, "Ответ подписки превышает 512 КБ".into()));
+            return Err((false, format!("Ответ подписки превышает {} МБ", MAX_SUB_BODY >> 20)));
         }
         bytes.extend_from_slice(&chunk);
     }
@@ -375,6 +375,19 @@ fn rejected_client(err: &str) -> bool {
     ["401", "403", "404", "406"].iter().any(|code| err.ends_with(&format!("ответил {code}")))
 }
 
+/// Remnawave с ограничением устройств отвечает 404 тому, кто не прислал HWID: ссылка при этом верная.
+fn refusal(err: &str, sent_hwid: bool) -> String {
+    let tried = format!("{err} (пробовал и как v2rayNG, и как Happ).");
+    if !rejected_client(err) {
+        return tried;
+    }
+    if sent_hwid {
+        format!("{tried} HWID отправлен: возможно, в подписке кончилось место для новых устройств. Проверьте список устройств у провайдера.")
+    } else {
+        format!("{tried} Если в других программах ссылка работает, включите «Отправлять HWID устройства» и добавьте подписку ещё раз.")
+    }
+}
+
 async fn fetch_as_clients(
     tunnel: Option<&crate::vpn::Tunnel>,
     url: &reqwest::Url,
@@ -399,8 +412,7 @@ async fn fetch_as_clients(
         };
         first.get_or_insert(err);
     }
-    let err = first.unwrap_or_default();
-    Err((false, format!("{err} (пробовал и как v2rayNG, и как Happ)")))
+    Err((false, refusal(&first.unwrap_or_default(), headers.is_some())))
 }
 
 async fn validate_nodes_with_provider(
@@ -1383,6 +1395,57 @@ vless://22222222-2222-2222-2222-222222222222@fi.example.org:8443?type=ws&securit
         assert_eq!(parsed.links.len(), 2);
         assert!(!saw_hwid.load(Ordering::SeqCst));
 
+        srv.abort();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Большие подписки весят больше 512 КБ: нужные узлы среди них должны доехать.
+    #[tokio::test]
+    async fn big_subscription_loads_and_a_huge_one_is_refused() {
+        async fn load(filler: usize) -> Result<ParsedSubscription, String> {
+            let mut body = "vmess://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n".repeat(filler / 64);
+            body.push_str("vless://11111111-1111-4111-8111-111111111111@example.com:443?security=tls#Big\n");
+            let app = axum::Router::new().route("/sub", axum::routing::get(move || async move { body }));
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let srv = tokio::spawn(async move { axum::serve(listener, app).await.unwrap(); });
+            let url = reqwest::Url::parse(&format!("http://{addr}/sub")).unwrap();
+            let result = fetch_as_clients(None, &url, None).await.map(|(_, parsed)| parsed).map_err(|(_, e)| e);
+            srv.abort();
+            result
+        }
+        assert_eq!(load(3 * 1024 * 1024).await.unwrap().links.len(), 1);
+        let error = load(5 * 1024 * 1024).await.unwrap_err();
+        assert!(error.contains("4 МБ"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn refused_subscription_tells_about_the_device_id() {
+        use axum::{Router, http::{HeaderMap, StatusCode}, routing::get};
+        let body = "vless://00112233-4455-6677-8899-aabbccddeeff@vpn1.example.org:443?type=tcp&security=tls#Berlin\n";
+        // Remnawave с ограничением устройств: без HWID отвечает 404
+        let app = Router::new()
+            .route("/sub/limited", get(move |h: HeaderMap| async move {
+                if h.contains_key("x-hwid") { (StatusCode::OK, body.to_string()) } else { (StatusCode::NOT_FOUND, String::new()) }
+            }))
+            .route("/sub/full", get(|| async { (StatusCode::NOT_FOUND, String::new()) }))
+            .route("/sub/broken", get(|| async { (StatusCode::OK, "<html>".to_string()) }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move { axum::serve(listener, app).await.unwrap(); });
+        let dir = std::env::temp_dir().join(format!("jarvis-sub-hwid-{}", rand_hex(6)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let proxy = crate::vpn::Proxy::new(crate::settings::Store::open(dir.join("settings.json")).unwrap());
+        let headers = device_headers("key");
+        let url = |path: &str| format!("http://{addr}/sub/{path}");
+
+        let err = fetch_subscription(&url("limited"), &proxy, None).await.unwrap_err();
+        assert!(err.contains("404") && err.contains("«Отправлять HWID устройства»"), "{err}");
+        assert_eq!(fetch_subscription(&url("limited"), &proxy, Some(&headers)).await.unwrap().2.links.len(), 1);
+        let err = fetch_subscription(&url("full"), &proxy, Some(&headers)).await.unwrap_err();
+        assert!(err.contains("список устройств") && !err.contains("включите"), "{err}");
+        let err = fetch_subscription(&url("broken"), &proxy, None).await.unwrap_err();
+        assert!(!err.contains("HWID"), "{err}");
         srv.abort();
         let _ = std::fs::remove_dir_all(dir);
     }

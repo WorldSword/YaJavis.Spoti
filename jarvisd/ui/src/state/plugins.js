@@ -1,7 +1,13 @@
 // Плагины: данные и действия (поставить, обновить, включить, настроить, удалить).
 // Своей страницы у плагинов больше нет — они живут на странице «Подключения» рядом с сервисами (connections.js).
+import { writable } from "svelte/store";
+import { ask } from "#helpers/ask.js";
+import { approved as plApproved } from "#helpers/pluginApproval.js";
 import { ICONS, act, api, icon, toast, upload } from "#helpers/core.js";
 import { S } from "./panelState.js";
+import { pluginNav } from "#helpers/preferences.js";
+
+export const pluginUpdates = writable([]);
 
 export const PL = {
   data: null,
@@ -9,12 +15,48 @@ export const PL = {
   community: { items: null, error: "", request: null },
 };
 export const PL_KIND = { lua: "Lua", rust: "Плагин", module: "Расширение" };
-export const plIcon = (n) => icon(ICONS[n] ? n : "puzzle");
+// Своя иконка установленного плагина (icon: "icon.svg"): одноцветная, красится цветом текста.
+// Маска в атрибутах SVG, а не в style: CSP панели запрещает встроенные стили.
+let maskSeq = 0;
+const ownIcon = (n) => typeof n === "string" && /^[a-z0-9_-]{1,32}\.svg$/.test(n);
+const maskedIcon = (id, mask) => `<mask id="${mask}" mask-type="alpha"><image href="/api/plugins/${encodeURIComponent(id)}/icon" width="24" height="24"/></mask><rect width="24" height="24" fill="currentColor" stroke="none" mask="url(#${mask})"/>`;
+export const plIcon = (n, id = "") => ownIcon(n) && id
+  ? `<svg class="ic" viewBox="0 0 24 24" aria-hidden="true">${maskedIcon(id, "pl-mask-" + ++maskSeq)}</svg>`
+  : icon(ICONS[n] ? n : "puzzle");
+// Меню и поиск рисуют значок по имени, поэтому своя иконка регистрируется как ещё одно имя.
+function navIcon(p) {
+  if (!ownIcon(p.icon)) return ICONS[p.icon] ? p.icon : "puzzle";
+  const name = "plugin:" + p.id;
+  Object.defineProperty(ICONS, name, { configurable: true, enumerable: true, get: () => maskedIcon(p.id, "pl-mask-" + ++maskSeq) });
+  return name;
+}
 export const plSize = (b) => (b < 1048576 ? `${Math.max(1, Math.round(b / 1024))} КБ` : `${(b / 1048576).toFixed(1).replace(".", ",")} МБ`);
 
 export async function plLoad() {
   try { PL.data = await api("GET", "/api/plugins"); } catch (e) { toast(e.message, true); }
+  syncNav();
   return PL.data;
+}
+
+// Каждый установленный плагин — своя вкладка в группе «Плагины».
+function syncNav() {
+  const installed = PL.data?.installed || [];
+  pluginUpdates.set(
+    installed
+      .filter((p) => plHasUpdate(p))
+      .map((p) => {
+        const cat = plCatItem(p);
+        return {
+          id: p.id,
+          name: p.name || p.id,
+          from: p.version || "",
+          to: cat?.version || cat?.release_tag || "",
+        };
+      }),
+  );
+  pluginNav.set(installed.map((p) => [
+    "Плагины", p.name || p.id, "/plugins/" + encodeURIComponent(p.id), navIcon(p), (p.description || "") + " " + p.id, plHasUpdate(p),
+  ]).sort((a, b) => a[1].localeCompare(b[1], "ru")));
 }
 
 export function plCatalog(fresh, scope = "official") {
@@ -33,32 +75,64 @@ export function plCatalog(fresh, scope = "official") {
     catalog.error = error.message;
   }).finally(() => {
     catalog.request = null;
+    syncNav();
   });
   return catalog.request;
 }
 
 export const plOfficialItems = () => PL.official.items || [];
 export function plInstalled(id) { return (PL.data?.installed || []).find((p) => p.id === id); }
-const sameRepo = (a, b) => Boolean(a && b) && a.toLowerCase() === b.toLowerCase();
-// plCatItem — запись каталога для установленного плагина (официальный — по id, сторонний — по репозиторию)
-export function plCatItem(p) {
-  return p.official
-    ? plOfficial(p.id)
-    : PL.community.items?.find((c) => sameRepo(c.repo, p.source) || (c.id === p.id && c.repo === p.source));
+const repoKey = value => String(value || "").trim().replace(/^https?:\/\/github\.com\//i, "")
+  .replace(/\/+$/, "").replace(/\.git$/i, "").toLowerCase();
+const sameRepo = (a, b) => !!repoKey(a) && repoKey(a) === repoKey(b);
+
+// For official packages repo is the installer catalog, source is the plugin's own repository.
+export function plSourceUrl(x) {
+  const owner = plRepo().split("/")[0];
+  const sources = x.official
+    ? [x.source, x.id && owner + "/yajarvis-plugin-" + x.id]
+    : [x.inst?.source, x.repo, x.source, x.url, x.inst?.homepage];
+  for (const source of sources) {
+    const repo = String(source || "").trim().replace(/^https?:\/\/github\.com\//i, "")
+      .replace(/\/+$/, "").replace(/\.git$/i, "");
+    if (/^[\w.-]+\/[\w.-]+$/.test(repo) && !repo.split("/").some(part => part === "." || part === "..")) {
+      return "https://github.com/" + repo;
+    }
+  }
+  return "";
 }
+
+// Only the repository the user installed may supply updates, even if a fork has the same id.
+export function plCatItem(p) {
+  return p.official ? plOfficial(p.id) : communityCatalog().get(repoKey(p.source));
+}
+
+function versionParts(raw) {
+  const match = /^v?(\d+(?:\.\d+)*)(?:-([a-z\d.-]+))?(?:\+[a-z\d.-]+)?$/i.exec(String(raw || "").trim());
+  return match && [match[1].split(".").map(Number), match[2]?.split(".")];
+}
+
 export function plHasUpdate(p, catalog = plCatItem(p)) {
-  if (!catalog?.version || p.kind === "module") return false;
-  const parts = (version) => (version || "").replace(/^v+/, "").split(/[-+]/)[0].split(".").map(Number);
-  const a = parts(catalog.version), b = parts(p.version);
-  for (let i = 0; i < Math.max(a.length, b.length); i++) {
-    const diff = (a[i] || 0) - (b[i] || 0);
+  if (!catalog || p.kind === "module") return false;
+  const a = versionParts(catalog.version || catalog.release_tag), b = versionParts(p.version);
+  if (!a || !b) return false;
+  for (let i = 0; i < Math.max(a[0].length, b[0].length); i++) {
+    const diff = (a[0][i] || 0) - (b[0][i] || 0);
     if (diff) return diff > 0;
+  }
+  if (!a[1] || !b[1]) return !a[1] && !!b[1];
+  for (let i = 0; i < Math.max(a[1].length, b[1].length); i++) {
+    const x = a[1][i], y = b[1][i];
+    if (x === y) continue;
+    if (!x || !y) return !!x;
+    const nx = /^\d+$/.test(x), ny = /^\d+$/.test(y);
+    return nx !== ny ? ny : nx ? Number(x) > Number(y) : x > y;
   }
   return false;
 }
 export function plUpdateCandidates() {
   return (PL.data?.installed || []).filter((p) => plHasUpdate(p)
-    || (!p.official && /^[\w.-]+\/[\w.-]+$/.test(p.source) && !plCatItem(p)?.version));
+    || (!p.official && /^[\w.-]+\/[\w.-]+$/.test(p.source) && !plCatItem(p)?.version && !plCatItem(p)?.release_tag));
 }
 const updateRequest = (p) => ({ id: p.id, repo: p.source, expected_version: plCatItem(p)?.version || "", update: true });
 export function plDescription(p, catalog = plCatItem(p)) {
@@ -69,11 +143,21 @@ export function plOfficial(id) { return plOfficialItems().find((c) => c.id === i
 export const plRepo = () => PL.data?.repo || S.repo || "newfpv/YaJarvis";
 
 // plItems — всё, что можно показать: каталог плюс установленное, чего в каталоге нет (из файла, снятое с каталога).
+function communityCatalog() {
+  const community = new Map();
+  for (const entry of PL.community.items || []) {
+    const key = repoKey(entry.repo) || entry.id;
+    const previous = community.get(key);
+    if (!previous || !previous.version && entry.version ||
+        plHasUpdate({ version: previous.version || previous.release_tag }, entry)) community.set(key, entry);
+  }
+  return community;
+}
 export function plItems() {
   const inst = PL.data?.installed || [];
-  const out = [...plOfficialItems(), ...(PL.community.items || [])].map((c) => {
+  const out = [...plOfficialItems(), ...communityCatalog().values()].map((c) => {
     const p = inst.find((p) => (c.official ? p.official && p.id === c.id : !p.official && sameRepo(p.source, c.repo)));
-    return { ...c, name: p?.name || c.name, description: p ? plDescription(p, c) : c.description, inst: p };
+    return { ...c, id: p?.id || c.id, name: p?.name || c.name, description: p ? plDescription(p, c) : c.description, inst: p };
   });
   for (const p of inst) {
     if (out.some((x) => x.inst === p)) continue;
@@ -87,23 +171,16 @@ export function plItems() {
 export function plState(x) {
   const p = x.inst;
   if (!p) return { cls: "", text: "не установлен" };
-  const c = plCatItem(p);
   if (p.error) return p.error.startsWith("заработает") ? { cls: "warn", text: "ждёт обновления" } : { cls: "bad", text: "ошибка" };
+  if (plHasUpdate(p, x)) return { cls: "warn", text: "доступно " + (x.version || x.release_tag) };
   if (!p.enabled) return { cls: "", text: "выключен" };
-  if (plHasUpdate(p, c)) return { cls: "warn", text: "есть обновление" };
   return p.running ? { cls: "ok", text: "работает" } : { cls: "warn", text: "запускается" };
-}
-
-export const plWarned = () => !!(PL.data?.warned || S.settings.plugins_warned);
-export async function plMarkWarned() {
-  await api("POST", "/api/plugins/warned").catch(() => {});
-  if (PL.data) PL.data.warned = true;
-  S.settings.plugins_warned = true;
 }
 
 export async function plInstall(repo, id, then) {
   await act(null, async () => {
-    const r = await api("POST", "/api/plugins/install", { repo, id });
+    const r = await plApproved((approved) => api("POST", "/api/plugins/install", { repo, id, approved, ask: true }));
+    if (!r) return;
     if (r.restarting && !await waitModuleChange()) return;
     await verifyInstall([r.plugin], r.reboot_from);
     toast(`«${r.plugin?.name || id}» установлен`);
@@ -115,7 +192,8 @@ export async function plUpdate(btn, id, then) {
   const p = plInstalled(id);
   if (!p || !plHasUpdate(p)) return;
   await act(btn, async () => {
-    const r = await api("POST", "/api/plugins/install", updateRequest(p));
+    const r = await plApproved((approved) => api("POST", "/api/plugins/install", { ...updateRequest(p), approved }));
+    if (!r) return;
     await verifyInstall([r.plugin], r.reboot_from);
     await then?.();
     toast(r.changed ? "Плагин обновлён" : "Уже установлена актуальная версия");
@@ -126,6 +204,12 @@ export async function plUpdateAll(then) {
   const plugins = plUpdateCandidates();
   await act(null, async () => {
     const r = await api("POST", "/api/plugins/update-all", plugins.map(updateRequest));
+    // Новые версии, которым нужно больше доступа, ждут решения по одной.
+    for (const id of r.consent || []) {
+      const p = plugins.find((plugin) => plugin.id === id);
+      const one = await plApproved((approved) => api("POST", "/api/plugins/install", { ...updateRequest(p), approved }));
+      if (one?.changed) { r.updated.push(one.plugin); r.reboot_from ||= one.reboot_from; }
+    }
     await verifyInstall(r.updated, r.reboot_from);
     await then?.();
     const summary = `Обновлено плагинов: ${r.updated.length}`;
@@ -149,6 +233,7 @@ async function verifyInstall(manifests, rebootFrom) {
     }
   }
   PL.data = await api("GET", "/api/plugins");
+  syncNav();
   if (rebootFrom && (!PL.data.boot_id || PL.data.boot_id === rebootFrom)) throw new Error("Колонка не подтвердила перезагрузку");
   for (const m of manifests) {
     const p = plInstalled(m.id);
@@ -167,9 +252,11 @@ export async function plSave(btn, id, vals, then) {
 
 export async function plRemove(btn, id, then) {
   const p = plInstalled(id);
-  const kept = ["home", "vpn", "youtube"].includes(p?.id) ? " Вход в аккаунты и ключи останутся на колонке." : "";
+  const data = ["home", "vpn", "youtube"].includes(p?.id)
+    ? "Его настройки и сохранённое в нём сотрутся. Вход в аккаунты и ключи останутся на колонке."
+    : "Настройки, токены и всё, что в нём сохранено (например, список), сотрутся: после новой установки их придётся вводить заново.";
   const linked = p?.kind === "module" ? " Код будет освобождён после перехода на точную сборку без этого модуля. Колонка применит её автоматически, если она есть в релизе и автообновление включено." : "";
-  if (!confirm(`Удалить плагин «${p?.name || id}» вместе с его отдельными настройками и данными?${kept}${linked}`)) return;
+  if (!await ask(`Удалить плагин «${p?.name || id}»? ${data}${linked}`)) return;
   await act(btn, async () => { const r = await api("DELETE", `/api/plugins/${encodeURIComponent(id)}`); if (r.restarting && !await waitModuleChange()) return; await plLoad(); await then?.(); }, "Плагин удалён");
 }
 
@@ -186,5 +273,11 @@ async function waitModuleChange() {
 }
 
 export async function plUpload(file, then) {
-  await act(null, async () => { const r = await upload("POST", "/api/plugins/upload", file); await verifyInstall([r.plugin], r.reboot_from); toast(`«${r.plugin?.name}» установлен`); await then?.(r.plugin); });
+  await act(null, async () => {
+    const r = await plApproved((approved) => upload("POST", "/api/plugins/upload?approved=" + approved, file));
+    if (!r) return;
+    await verifyInstall([r.plugin], r.reboot_from);
+    toast(`«${r.plugin?.name}» установлен`);
+    await then?.(r.plugin);
+  });
 }

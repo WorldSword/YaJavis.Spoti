@@ -74,10 +74,20 @@ fn vocalize_frame(text: &str) -> Vec<u8> {
     rpc_frame(8, &method)
 }
 
+/// CANCEL_DIALOG_AND_CLEAR_QUEUE=6. Прошивка при этом очищает все звуковые каналы, и музыка Алисы
+/// встаёт на паузу. Годится только для отмены нашей же озвучки.
 fn cancel_frame() -> Vec<u8> {
-    // CANCEL_DIALOG_AND_CLEAR_QUEUE=6
+    alice_method(6)
+}
+
+/// STOP_CONVERSATION=3: Алиса перестаёт слушать и отвечать, а музыка играет дальше.
+fn stop_conversation_frame() -> Vec<u8> {
+    alice_method(3)
+}
+
+fn alice_method(code: u64) -> Vec<u8> {
     let mut method = vec![];
-    pb_int(1, 6, &mut method);
+    pb_int(1, code, &mut method);
     rpc_frame(8, &method)
 }
 
@@ -221,10 +231,19 @@ pub fn vocalize(text: &str, timeout: Duration, cancelled: impl Fn() -> bool) -> 
 
 /// Отменить текущую озвучку Алисы (например, по «Стоп» или новой активации).
 pub fn cancel_vocalize() {
+    send_frame(&cancel_frame());
+}
+
+/// Закрыть разговор Алисы, когда позвали Джарвиса. Её музыку не трогает.
+pub fn stop_conversation() {
+    send_frame(&stop_conversation_frame());
+}
+
+fn send_frame(frame: &[u8]) {
     let addr: SocketAddr = "127.0.0.1:9875".parse().unwrap();
     if let Ok(mut c) = std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(400)) {
         let _ = c.set_write_timeout(Some(Duration::from_millis(500)));
-        let _ = c.write_all(&cancel_frame());
+        let _ = c.write_all(frame);
         std::thread::sleep(Duration::from_millis(50));
     }
 }
@@ -334,6 +353,37 @@ fn vocalize_on(
         }
     }
     Ok(())
+}
+
+/// Что Алиса показывает на дисплее: Some(true) — свой таймер (отсчёт или звонок), Some(false) — ничего важного.
+/// None — строка не про это.
+pub(crate) fn display_timer(line: &str) -> Option<bool> {
+    // Play animations: [ кольцо ] [ дисплей ] [ кнопка ] source=…
+    let mut parts = line.split_once("Play animations:")?.1.split(']');
+    let display = parts.nth(1)?;
+    parts.next()?;
+    Some(["timer_countdown", "ringing"].iter().any(|name| display.contains(name)))
+}
+
+/// Рисует ли Алиса на кольце: ответ, звонок, уведомление. Отсчёт таймера идёт долго, лампе он не мешает.
+/// None — строка не про это.
+pub(crate) fn ring_busy(line: &str) -> Option<bool> {
+    let ring = line.split_once("Play animations: [")?.1.split_once(']')?.0.trim();
+    Some(!matches!(ring.rsplit('/').next()?, "" | "idle.led" | "standby.led" | "deep_standby.led" | "timer_countdown"))
+}
+
+/// Что Алиса показывала на дисплее последним: после перезапуска Джарвиса её таймер уже идёт.
+pub(crate) fn last_display_timer() -> bool {
+    use std::io::{Read, Seek, SeekFrom};
+    let tail = || {
+        let mut file = std::fs::File::open(MAIND_LOG).ok()?;
+        let size = file.metadata().ok()?.len();
+        file.seek(SeekFrom::Start(size.saturating_sub(64 * 1024))).ok()?;
+        let mut raw = Vec::new();
+        file.take(64 * 1024).read_to_end(&mut raw).ok()?;
+        String::from_utf8_lossy(&raw).lines().rev().find_map(display_timer)
+    };
+    present() && tail().unwrap_or(false)
 }
 
 pub const MAIND_LOG: &str = "/data/quasar/daemons_logs/maind.log";
@@ -580,6 +630,98 @@ pub(crate) fn voice_daemon_running() -> bool {
     voice_daemon_processes().next().is_some()
 }
 
+/// Запущена ли Алиса. Список процессов читаем не чаще раза в две секунды.
+pub(crate) fn present() -> bool {
+    static CACHE: std::sync::Mutex<Option<(Instant, bool)>> = std::sync::Mutex::new(None);
+    let mut cache = CACHE.lock().unwrap();
+    if let Some((at, running)) = *cache && at.elapsed() < Duration::from_secs(2) {
+        return running;
+    }
+    let running = voice_daemon_running();
+    *cache = Some((Instant::now(), running));
+    running
+}
+
+#[cfg_attr(not(unix), allow(dead_code))]
+pub(crate) fn is_factory_midi_running() -> bool {
+    voice_daemon_processes().any(|(_, factory)| factory)
+}
+
+const CLOCK_SETTINGS: &str = "/data/quasar/data/clock_display_settings.dat";
+
+/// Настройки часов прошивки: рисует ли Алиса время сама.
+fn firmware_clock_on(raw: &str) -> bool {
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(raw) else { return true };
+    ["isClockOn", "clockEnabled"].iter().all(|k| v.get(*k).and_then(|x| x.as_bool()) != Some(false))
+}
+
+/// Есть ли запущенная Алиса, чьи часы ещё активны по настройкам прошивки.
+pub(crate) fn alice_owns_clock() -> bool {
+    present() && std::fs::read_to_string(CLOCK_SETTINGS).map_or(true, |raw| firmware_clock_on(&raw))
+}
+
+/// Кольцо рисует сама Алиса (настройка «Стандартные анимации»). Читает подсветка музыки.
+static DRAWS_RING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub(crate) fn draws_ring() -> bool {
+    DRAWS_RING.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Кому рисовать: настройка включена и Алиса запущена. Блокирует на чтение /proc.
+pub(crate) fn ring_owner(wanted: bool) -> bool {
+    let draws = wanted && voice_daemon_running();
+    DRAWS_RING.store(draws, std::sync::atomic::Ordering::Relaxed);
+    draws
+}
+
+/// Дисплей занят часами Алисы. На Миди Джарвис один раз тихо выключает их и рисует свои,
+/// чтобы работали его настройки. Пока прошивка не записала, что её часы выключены, дисплей остаётся
+/// за ней: два источника не должны мигать поверх друг друга.
+pub(crate) fn clock_belongs_to_alice(take_over: bool) -> bool {
+    static CACHE: std::sync::Mutex<Option<(Instant, bool)>> = std::sync::Mutex::new(None);
+    let mut cache = CACHE.lock().unwrap();
+    if let Some((at, alice)) = *cache && at.elapsed() < Duration::from_secs(2) {
+        return alice;
+    }
+    let alice = if take_over { alice_owns_clock() } else { present() };
+    *cache = Some((Instant::now(), alice));
+    drop(cache);
+    if alice && take_over {
+        request_clock_off();
+    }
+    alice
+}
+
+/// Пора ли просить снова: принятую просьбу не повторяем 5 минут, а неудачную (Алиса ещё
+/// поднимается и порт закрыт) повторяем через 15 секунд. Иначе часы 5 минут рисовались дважды.
+fn clock_request_due(last: Option<(Instant, bool)>, now: Instant) -> bool {
+    last.is_none_or(|(at, accepted)| {
+        now.saturating_duration_since(at) >= Duration::from_secs(if accepted { 300 } else { 15 })
+    })
+}
+
+fn request_clock_off() {
+    /// Когда просили и приняла ли просьбу Алиса.
+    static LAST: std::sync::Mutex<Option<(Instant, bool)>> = std::sync::Mutex::new(None);
+    let now = Instant::now();
+    {
+        let mut last = LAST.lock().unwrap();
+        if !clock_request_due(*last, now) {
+            return;
+        }
+        *last = Some((now, false));
+    }
+    std::thread::spawn(|| match text("выключи часы", true) {
+        Ok(()) => {
+            if let Some(last) = LAST.lock().unwrap().as_mut() {
+                last.1 = true;
+            }
+            log::info!("Часы Алисы: попросил выключить, дисплей рисует Джарвис");
+        }
+        Err(e) => log::warn!("Часы Алисы не выключены, повторю через 15 с: {e}"),
+    });
+}
+
 pub(crate) fn voice_daemon_maps() -> Vec<String> {
     voice_daemon_processes()
         .filter_map(|(path, _)| std::fs::read_to_string(path.join("maps")).ok())
@@ -702,6 +844,36 @@ mod tests {
     };
 
     #[test]
+    fn alices_own_timer_on_the_display_is_seen_in_her_log() {
+        // Строки настоящего журнала Миди (прошивка 4923786594).
+        let counting = "Play animations: [ timer_countdown ] [ timer_countdown ] [ idle.led ] source=onSDKState";
+        let ringing = "Play animations: [ /system/vendor/quasar/ledpatterns/ring//timer.led ] \
+            [ /system/vendor/quasar/ledpatterns/clock/ringing.binscled.zst ] [ /system/vendor/quasar/ledpatterns/logo/idle.led ]";
+        let idle = "Play animations: [ idle.led ] [ idle.scled ] [ idle.led ] source=onSDKState";
+        assert_eq!(display_timer(counting), Some(true));
+        assert_eq!(display_timer(ringing), Some(true));
+        assert_eq!(display_timer(idle), Some(false));
+        // Таймер только на кольце, дисплей свободен.
+        assert_eq!(display_timer("Play animations: [ timer_countdown ] [ idle.scled ] [ idle.led ]"), Some(false));
+        assert_eq!(display_timer("Toggle play/pause"), None);
+        assert_eq!(display_timer("Play animations: [ timer_countdown"), None);
+        // Мини 2: своё «слушаю» и конец ответа.
+        let listening = "[device_state_handler.cpp:743] Play animations: [ /system/vendor/quasar/ledpatterns/oknix/alice_listening.led ] \
+            [ /system/vendor/quasar/ledpatterns/clock/alice_listening.binscled.zst ] source=onSDKState";
+        assert_eq!([listening, ringing, counting, idle, "Toggle play/pause"].map(ring_busy),
+            [Some(true), Some(true), Some(false), Some(false), None]);
+    }
+
+    #[test]
+    fn firmware_clock_state_follows_both_flags() {
+        let on = r#"{"brightness":0.6,"clockEnabled":true,"isClockOn":true,"showClockDuringDnd":true}"#;
+        assert!(firmware_clock_on(on));
+        assert!(!firmware_clock_on(&on.replace(r#""isClockOn":true"#, r#""isClockOn":false"#)));
+        assert!(!firmware_clock_on(&on.replace(r#""clockEnabled":true"#, r#""clockEnabled":false"#)));
+        assert!(firmware_clock_on("not json"));
+    }
+
+    #[test]
     fn voice_daemon_match_requires_the_stock_daemon_and_exact_argument() {
         assert!(is_voice_daemon(b"/system/vendor/quasar/maind\0--platformd\0"));
         assert!(is_voice_daemon(b"/system/vendor/quasar/maind\0--cucumber\0"));
@@ -756,6 +928,25 @@ mod tests {
         let remote = decode_fields(remote_bytes).unwrap();
         let PbVal::Bytes(method_bytes) = remote.get(&8).unwrap() else { panic!() };
         assert!(matches!(decode_fields(method_bytes).unwrap().get(&1), Some(PbVal::Varint(6))));
+
+        // На «Джарвис» уходит именно STOP_CONVERSATION: код 6 ставил музыку Алисы на паузу.
+        let sf = super::stop_conversation_frame();
+        let env = decode_fields(&sf[4..]).unwrap();
+        let PbVal::Bytes(remote_bytes) = env.get(&252).unwrap() else { panic!() };
+        let remote = decode_fields(remote_bytes).unwrap();
+        let PbVal::Bytes(method_bytes) = remote.get(&8).unwrap() else { panic!() };
+        assert!(matches!(decode_fields(method_bytes).unwrap().get(&1), Some(PbVal::Varint(3))));
+    }
+
+    #[test]
+    fn failed_clock_request_is_retried_soon() {
+        let t0 = Instant::now();
+        assert!(super::clock_request_due(None, t0));
+        // Алиса ещё поднимается: порт закрыт, повторяем через 15 секунд, а не через 5 минут.
+        assert!(!super::clock_request_due(Some((t0, false)), t0 + Duration::from_secs(5)));
+        assert!(super::clock_request_due(Some((t0, false)), t0 + Duration::from_secs(16)));
+        assert!(!super::clock_request_due(Some((t0, true)), t0 + Duration::from_secs(16)));
+        assert!(super::clock_request_due(Some((t0, true)), t0 + Duration::from_secs(301)));
     }
 
     #[test]

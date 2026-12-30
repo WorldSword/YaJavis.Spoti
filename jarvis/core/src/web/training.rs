@@ -6,7 +6,7 @@ use axum::{
     body::{Body, Bytes},
     extract::{Query, State},
     http::{StatusCode, header},
-    response::Response,
+    response::{IntoResponse, Response},
 };
 use futures_util::stream::try_unfold;
 use serde::Deserialize;
@@ -25,6 +25,10 @@ pub fn routes() -> axum::Router<App> {
         .route("/api/train/records/compact", post(compact))
         .route("/api/train/records/download", get(download))
         .route(
+            "/api/train/wake/diagnostics",
+            get(wake_diagnostics).put(wake_sensitivity),
+        )
+        .route(
             "/api/train/background",
             get(background)
                 .post(start_background)
@@ -34,6 +38,46 @@ pub fn routes() -> axum::Router<App> {
             "/api/train/background/cloud",
             put(connect).delete(disconnect),
         )
+}
+
+async fn wake_diagnostics(State(app): State<App>) -> Response {
+    let (base, music, reply_sensitivity) = app.store.with(|s| {
+        (
+            s.wake_sensitivity,
+            s.wake_sensitivity_music,
+            s.wake_sensitivity_reply,
+        )
+    });
+    (
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(json!({
+            "base": base,
+            "music": music,
+            "reply": reply_sensitivity,
+            "peaks": app.engine.listener.peaks(),
+        })),
+    )
+        .into_response()
+}
+
+#[derive(Deserialize)]
+struct WakeSensitivity {
+    music: i64,
+    reply: i64,
+}
+
+async fn wake_sensitivity(State(app): State<App>, Json(input): Json<WakeSensitivity>) -> Response {
+    if !(0..=10).contains(&input.music) || !(0..=10).contains(&input.reply) {
+        return bad("Укажите чувствительность от 1 до 10 или выберите общую");
+    }
+    match app.store.update(|s| -> std::io::Result<()> {
+        s.wake_sensitivity_music = input.music;
+        s.wake_sensitivity_reply = input.reply;
+        Ok(())
+    }) {
+        Ok(()) => wake_diagnostics(State(app)).await,
+        Err(error) => bad(error.to_string()),
+    }
 }
 
 async fn request(app: &App, method: &str, params: Value) -> Result<Value, String> {
@@ -50,11 +94,24 @@ fn result(result: Result<Value, String>) -> Response {
 
 #[derive(Deserialize, Default)]
 struct ListQuery {
+    profile_id: Option<String>,
     #[serde(default)]
     refresh: Option<u8>,
 }
 
+fn selected(app: &App, query: &ListQuery) -> Result<String, String> {
+    let active = app.store.with(|s| s.wake_profile.clone());
+    if query.profile_id.as_ref().is_some_and(|id| *id != active) {
+        return Err("Активная фраза изменилась. Обновите страницу".into());
+    }
+    Ok(active)
+}
+
 async fn list(State(app): State<App>, Query(q): Query<ListQuery>) -> Response {
+    let profile_id = match selected(&app, &q) {
+        Ok(id) => id,
+        Err(e) => return bad(e),
+    };
     let (mode, limit, voice_review) =
         app.store.with(|s| (s.train_mode, s.train_limit_mb, s.train_voice_review));
     let refresh = q.refresh.unwrap_or(0) != 0;
@@ -62,7 +119,7 @@ async fn list(State(app): State<App>, Query(q): Query<ListQuery>) -> Response {
         request(
             &app,
             "training.records",
-            json!({"mode": mode, "limit": limit, "voice_review": voice_review, "refresh": refresh}),
+            json!({"profile_id": profile_id, "mode": mode, "limit": limit, "voice_review": voice_review, "refresh": refresh}),
         )
         .await,
     )
@@ -133,15 +190,31 @@ fn clip_download_filename(name: &str) -> String {
     }
 }
 
+/// Файл, который пишет плагин. Страницу могут закрыть раньше ответа: тогда дожидаемся плагина
+/// и убираем за ним, иначе он создаст файл заново и тот останется в памяти колонки.
+async fn received<F, Fut>(work: F) -> Result<Transfer, String>
+where
+    F: FnOnce(std::path::PathBuf) -> Fut + Send + 'static,
+    Fut: Future<Output = Result<Value, String>> + Send + 'static,
+{
+    let transfer = Transfer::new()?;
+    tokio::spawn(async move {
+        work(transfer.path().to_owned()).await?;
+        Ok(transfer)
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
 async fn clip(State(app): State<App>, Query(input): Query<ClipQuery>) -> Response {
-    let transfer = match Transfer::new() {
+    let (kind, name) = (input.kind, input.name.clone());
+    let transfer = match received(move |file| async move {
+        let profile_id = app.store.with(|s| s.wake_profile.clone());
+        request(&app, "training.clip", json!({"profile_id":profile_id,"kind":kind,"name":name,"file":file})).await
+    }).await {
         Ok(transfer) => transfer,
         Err(error) => return bad(error),
     };
-    let params = json!({"kind":input.kind,"name":input.name,"file":transfer.path()});
-    if let Err(error) = request(&app, "training.clip", params).await {
-        return bad(error);
-    }
     let body = match tokio::fs::read(transfer.path()).await {
         Ok(body) => body,
         Err(error) => return bad(error.to_string()),
@@ -171,19 +244,27 @@ async fn move_clip(State(app): State<App>, Json(input): Json<Move>) -> Response 
         request(
             &app,
             "training.move",
-            json!({"kind":input.clip.kind,"name":input.clip.name,"to":input.to}),
+            json!({"profile_id":app.store.with(|s| s.wake_profile.clone()), "kind":input.clip.kind,"name":input.clip.name,"to":input.to}),
         )
         .await,
     )
 }
 
-async fn clear(State(app): State<App>) -> Response {
-    result(request(&app, "training.clear", Value::Null).await)
+async fn clear(State(app): State<App>, Query(q): Query<ListQuery>) -> Response {
+    let profile_id = match selected(&app, &q) {
+        Ok(id) => id,
+        Err(e) => return bad(e),
+    };
+    result(request(&app, "training.clear", json!({"profile_id":profile_id})).await)
 }
 
-async fn download(State(app): State<App>) -> Response {
+async fn download(State(app): State<App>, Query(q): Query<ListQuery>) -> Response {
+    let profile_id = match selected(&app, &q) {
+        Ok(id) => id,
+        Err(e) => return bad(e),
+    };
     let sensitivity = app.store.with(|s| s.wake_sensitivity);
-    let (body, length) = match archive(app, sensitivity).await {
+    let (body, length) = match archive(app, sensitivity, profile_id).await {
         Ok(archive) => archive,
         Err(error) => return bad(error),
     };
@@ -201,10 +282,10 @@ async fn download(State(app): State<App>) -> Response {
     response.body(body).unwrap()
 }
 
-async fn archive(app: App, sensitivity: i64) -> Result<(Body, Option<u64>), String> {
+async fn archive(app: App, sensitivity: i64, profile_id: String) -> Result<(Body, Option<u64>), String> {
     // Старые версии плагина используют файл и игнорируют путь сокета.
     let transfer = Transfer::new()?;
-    let params = json!({"sensitivity": sensitivity, "file": transfer.path()});
+    let params = json!({"profile_id": profile_id, "sensitivity": sensitivity, "file": transfer.path()});
     #[cfg(unix)]
     if let Ok((socket, listener)) = training_io::ArchiveSocket::bind() {
         let mut params = params;
@@ -408,6 +489,36 @@ mod tests {
         complete.send(Err(io::Error::other("archive failed"))).unwrap();
         let error = chunks.next().await.unwrap().unwrap_err();
         assert_eq!(error.to_string(), "archive failed");
+    }
+
+    /// На Миди 27.12 осталось четыре образца в /tmp: страницу закрыли, пока плагин их писал.
+    #[tokio::test]
+    async fn clip_written_after_the_page_is_closed_is_removed() {
+        let (path_tx, path_rx) = tokio::sync::oneshot::channel();
+        let (go, wait) = tokio::sync::oneshot::channel::<()>();
+        let (written_tx, written) = tokio::sync::oneshot::channel::<()>();
+        let page = tokio::spawn(received(move |file| async move {
+            path_tx.send(file.clone()).unwrap();
+            // Плагин — отдельный процесс: он допишет файл, даже если ответ уже никому не нужен.
+            let plugin = tokio::spawn(async move {
+                wait.await.unwrap();
+                tokio::fs::write(&file, b"RIFF").await.unwrap();
+                written_tx.send(()).unwrap();
+            });
+            plugin.await.map_err(|e| e.to_string())?;
+            Ok(Value::Null)
+        }));
+        let path = path_rx.await.unwrap();
+        page.abort();
+        assert!(page.await.is_err());
+        go.send(()).unwrap();
+        written.await.unwrap();
+        for _ in 0..100 {
+            if !path.exists() { return; }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        let _ = std::fs::remove_file(&path);
+        panic!("копия образца осталась в памяти колонки");
     }
 
     #[tokio::test]

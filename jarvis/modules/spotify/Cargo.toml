@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+jarvis-plugin-sdk = { path = "../../plugin-sdk", features = ["process"] }
 jarvis-home-common = { path = "../home-common" }
 tokio.workspace = true
 serde.workspace = true

@@ -1,6 +1,6 @@
 //! jarvis — голосовой ассистент «Джарвис» целиком на Яндекс Станции: без своего сервера.
 //! Голосовые движки, YouTube и подключения устанавливаются отдельными пакетами.
-#![recursion_limit = "256"]
+#![recursion_limit = "512"]
 
 mod alice;
 mod alice_music;
@@ -10,46 +10,89 @@ mod audio;
 mod bio;
 mod bluetooth;
 mod chatgpt;
+mod clock_sync;
 mod chatgpt_accounts;
 mod live_stats;
 mod buttons;
 mod sounds;
+mod speech_parts;
 mod speakervol;
 mod cmdspot;
 mod counter;
+mod deferred;
+mod delayed;
+mod dmix;
 mod memory;
 mod mp3_stream;
 mod music;
 mod spotify;
+mod multiroom;
+mod acoustics;
+mod addressed;
+mod whisper;
+mod faint;
+mod hushed;
 mod engine;
+mod fallback;
 mod fastcmd;
 mod hardware;
+#[cfg(target_os = "linux")]
+mod cradle;
+mod dns;
+mod mini1;
+mod home;
 mod jlog;
+mod lat;
 mod journal;
+mod rnnt;
+mod offline_voice;
+mod own_voice;
 mod led;
+mod led_face;
+mod led_midi;
+mod led_mini2;
 mod led_pattern;
+mod led_scene;
+mod led_spectrum;
+mod music_art;
+mod music_meter;
+mod plugin_feed;
+mod plugin_voice;
 mod llm;
+mod logkeep;
+mod maintenance;
 mod mdns;
+mod mic_stats;
 mod gemini;
+mod gemini_agent;
+mod heard;
 mod gemini_pool;
+mod ha_scene;
 mod voice_error;
+#[cfg(feature = "lua")]
+mod station_diagnostics;
 mod cloud_voice;
 mod classic_voice;
+mod tts_stream;
 mod net;
 mod plugins;
 mod quasar_state;
 mod rules;
+mod secrets;
 mod session;
 mod settings;
+mod stopwatch;
 mod timers;
 mod tools;
 mod updates;
 mod telemetry;
 mod vpn;
+mod wake_prep;
 mod vpn_sub;
 mod vqe_ctl;
 mod wake;
 mod wake_profiles;
+mod watchdog;
 mod training_io;
 mod web;
 mod wifi;
@@ -62,6 +105,16 @@ pub const DEFAULT_REPO: &str = match option_env!("JARVIS_REPO") {
     Some(r) => r,
     None => "newfpv/YaJarvis",
 };
+
+/// Откуда официальные плагины: список в этом репозитории, сами плагины — в соседних у того же владельца.
+/// Не `DEFAULT_REPO`: у сборки из форка он свой, а репозитории плагинов есть только у автора.
+pub const PLUGINS_REPO: &str = match option_env!("JARVIS_PLUGINS_REPO") {
+    Some(r) => r,
+    None => "newfpv/YaJarvis",
+};
+
+/// Организация автора с теми же именами репозиториев. Туда идём, только если основной адрес пропал.
+pub const SPARE_OWNER: &str = "YaJarvis";
 
 pub fn version() -> &'static str {
     option_env!("JARVIS_VERSION").unwrap_or("dev")
@@ -123,7 +176,10 @@ fn main() {
     if std::env::args().nth(1).as_deref() == Some("core-info") {
         let image = jarvis_station::Image { format: jarvis_station::IDENTITY.into(), version: version().into(),
             arch: jarvis_station::arch().into(), modules: plugins::compiled_modules() };
-        println!("{}", serde_json::to_string(&image).unwrap());
+        let mut info = serde_json::to_value(&image).unwrap();
+        info["dns_filter"] = true.into();
+        info["secrets_open"] = true.into();
+        println!("{}", serde_json::to_string(&info).unwrap());
         return;
     }
     if std::env::args().nth(1).as_deref() == Some("patch-launch") {
@@ -140,7 +196,71 @@ fn main() {
         println!("{}", serde_json::to_string(&plugins::compiled_modules()).expect("список модулей"));
         return;
     }
-    if std::env::args().nth(1).as_deref() == Some("version") {
+    if std::env::args().nth(1).as_deref() == Some("dns-sync") {
+        // старый хук 20-jarvis-dns мог вызвать dns-sync до обновления; не поднимаем демон из dhcpcd
+        return;
+    }
+    if std::env::args().nth(1).as_deref() == Some("dns-filter") {
+        let args: Vec<String> = std::env::args().skip(2).collect();
+        if let Some(dir) = args.first() {
+            let data_dir = std::path::Path::new(dir);
+            jlog::init();
+            if let Ok(data) = std::fs::read(data_dir.join("settings.json"))
+                && let Ok(settings) = serde_json::from_slice::<serde_json::Value>(&data)
+                && let Some(tz) = settings.get("timezone").and_then(|v| v.as_str())
+            {
+                jlog::set_timezone(tz);
+            }
+            logkeep::start(data_dir);
+        }
+        let result = match (args.first(), args.get(1), args.get(2)) {
+            (Some(dir), Some(conf), Some(uservers)) => dns::cli_filter(
+                std::path::Path::new(dir),
+                std::path::Path::new(conf),
+                uservers,
+            ),
+            _ => Err("usage: jarvis dns-filter <data_dir> <conf> <uservers>".into()),
+        };
+        match result {
+            Ok(Some(warning)) => {
+                log::warn!("DNS: {warning}");
+                logkeep::flush();
+            }
+            Ok(None) => {}
+            Err(e) => {
+                log::warn!("DNS: {e}");
+                logkeep::flush();
+                eprintln!("DNS: {e}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
+    if std::env::args().nth(1).as_deref() == Some("secrets-open") {
+        // Установщик ставит другую версию: ядра до 0.11.9 зашифрованных ключей не поймут.
+        let result = match std::env::args().nth(2) {
+            Some(dir) => secrets::open_files(std::path::Path::new(&dir)),
+            None => Err(std::io::Error::other("usage: jarvis secrets-open <data_dir>")),
+        };
+        if let Err(e) = result {
+            eprintln!("секреты: {e}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    if std::env::args().nth(1).as_deref() == Some("dns-restore-hook") {
+        let dir = std::env::args().nth(2);
+        let result = match dir.as_deref() {
+            Some(dir) => dns::restore_hook(std::path::Path::new(dir)),
+            None => Err("usage: jarvis dns-restore-hook <data_dir>".into()),
+        };
+        if let Err(e) = result {
+            eprintln!("DNS: {e}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    if matches!(std::env::args().nth(1).as_deref(), Some("version" | "--version" | "-v" | "-V")) {
         println!("{}", version());
         return;
     }
@@ -261,6 +381,12 @@ fn main() {
     }
     jlog::init();
     let f = flags();
+    // сохранённый и текущий журнал одним текстом без секретов; ничего не меняет
+    if std::env::args().nth(1).as_deref() == Some("logs-export") {
+        print!("{}", logkeep::export(&f.data, &web::diagnostics::log_path(&f.data, "")));
+        return;
+    }
+    sounds::system::init(&f.data);
     // проверка слова на колонке без микрофона: jarvis wake-check -data /data/opt/jarvisd файл.wav…
     if std::env::args().nth(1).as_deref() == Some("wake-check") {
         let store = settings::Store::open(f.data.join("settings.json")).expect("настройки");
@@ -294,6 +420,8 @@ fn main() {
         }
     };
     jlog::set_timezone(&store.with(|s| s.timezone.clone()));
+    logkeep::start(&f.data);
+    log::info!("--- запуск {} ---", version());
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .max_blocking_threads(8)
@@ -304,12 +432,35 @@ fn main() {
     rt.block_on(run(f, store));
 }
 
+/// Остаток таймера цифрами дисплея: до часа — минуты и секунды, дальше — часы и минуты.
+/// Округляем вверх, как на кухонном таймере: «00:01» горит до самого сигнала.
+fn timer_digits(left_s: f64) -> (u8, u8) {
+    let s = left_s.max(0.0).ceil() as u64;
+    if s >= 3600 {
+        ((s / 3600).min(99) as u8, ((s % 3600) / 60) as u8)
+    } else {
+        ((s / 60) as u8, (s % 60) as u8)
+    }
+}
+
+#[cfg(test)]
+mod timer_display_tests {
+    #[test]
+    fn timer_counts_down_as_minutes_and_seconds_then_hours() {
+        assert_eq!(super::timer_digits(0.2), (0, 1));
+        assert_eq!(super::timer_digits(65.0), (1, 5));
+        assert_eq!(super::timer_digits(599.4), (10, 0));
+        assert_eq!(super::timer_digits(3599.0), (59, 59));
+        assert_eq!(super::timer_digits(3600.0 + 125.0), (1, 2));
+    }
+}
+
 /// Город, комната, язык, модель колонки — плагинам при запуске.
 fn info(store: &settings::Store) -> Value {
     store.with(|s| {
         let p = s.active_profile();
         json!({"city": s.city, "timezone": s.timezone, "room": s.speaker_room, "language": s.language,
-               "model": hardware::station_model().id, "assistant": p.name})
+               "model": hardware::station_model().id, "assistant": p.name, "dialog_prompt": true, "dialog_rephrase": true, "dialog_cancel_announcement": true})
     })
 }
 
@@ -317,8 +468,25 @@ async fn run(f: Flags, store: settings::Store) {
     let proxy = vpn::Proxy::new(store.clone());
     let music = Arc::new(music::Music::default());
     {
-        let music = music.clone();
-        speakervol::set_duck_wanted(move || music.alice.lock().unwrap().playing() && !music.state().playing);
+        let st = store.clone();
+        music.set_preferred_source(Box::new(move || {
+            st.with(|s| {
+                if s.music_source == "alice" && s.standalone_no_alice {
+                    String::new()
+                } else {
+                    s.music_source.clone()
+                }
+            })
+        }));
+    }
+    {
+        let (music, st) = (music.clone(), store.clone());
+        speakervol::set_duck_wanted(move || {
+            st.with(|s| s.alice_duck) && music.alice.lock().unwrap().playing() && !music.state().playing
+        });
+        let st = store.clone();
+        speakervol::set_duck_depth(move || st.with(|s| s.alice_duck_db) as f64);
+        speakervol::recover_stale_duck();
     }
     let host_cell: Arc<std::sync::OnceLock<std::sync::Weak<plugins::Host>>> = Arc::default();
     let engine_cell: Arc<std::sync::OnceLock<std::sync::Weak<engine::Engine>>> = Arc::default();
@@ -337,7 +505,16 @@ async fn run(f: Flags, store: settings::Store) {
         let st = store.clone();
         let svc = svc.clone();
         plugins::Hooks {
-            network: {let proxy=proxy.clone();Box::new(move ||proxy.network_reply("plugins"))},
+            network: {
+                let proxy = proxy.clone();
+                Box::new(move |id| {
+                    if id.is_empty() {
+                        proxy.network_reply("plugins")
+                    } else {
+                        proxy.network_reply(&format!("plugin:{id}"))
+                    }
+                })
+            },
             request: Box::new(move |id, method, params| {
                 let svc = svc.clone();
                 Box::pin(async move {
@@ -360,6 +537,61 @@ async fn run(f: Flags, store: settings::Store) {
                     }
                 })
             },
+            rephrase: {
+                let cell = engine_cell.clone();
+                Arc::new(move |instructions, text| {
+                    let engine = cell.get().and_then(std::sync::Weak::upgrade);
+                    Box::pin(async move {
+                        let e = engine.ok_or("Движок ещё запускается")?;
+                        llm::rephrase(&e, &instructions, &text).await
+                    })
+                })
+            },
+            announce: {
+                let cell = engine_cell.clone();
+                Box::new(move |params| {
+                    let engine = cell.get().and_then(std::sync::Weak::upgrade);
+                    Box::pin(async move {
+                        let e = engine.ok_or("Движок ещё запускается")?;
+                        tokio::task::spawn_blocking(move || {
+                            if params["cancel"] == true {
+                                let (owner, id) = (params["owner"].as_str().unwrap_or_default(), params["id"].as_str().unwrap_or_default());
+                                return Ok(json!(e.cancel_announcement(owner, id)));
+                            }
+                            e.announce_by_plugin(&params).map(Value::Bool)
+                        }).await.map_err(|e| e.to_string())?
+                    })
+                })
+            },
+            listen: {
+                let cell = engine_cell.clone();
+                Box::new(move |id| {
+                    cell.get().and_then(std::sync::Weak::upgrade).ok_or("Движок ещё запускается")?.listen_by_plugin(id)
+                })
+            },
+            dialog_close: {
+                let cell = engine_cell.clone();
+                Box::new(move |plugin, now| {
+                    cell.get().and_then(std::sync::Weak::upgrade).is_some_and(|e| e.close_dialog_by_plugin(plugin, now))
+                })
+            },
+            sound: {
+                let cell = engine_cell.clone();
+                Box::new(move |plugin, bytes| {
+                    cell.get().and_then(std::sync::Weak::upgrade).ok_or("busy")?.sound_by_plugin(plugin, bytes)
+                })
+            },
+            dialog_active: {
+                let cell = engine_cell.clone();
+                Box::new(move || cell.get().and_then(std::sync::Weak::upgrade).is_some_and(|e| e.dialog_active()))
+            },
+            dialog_start: {
+                let cell = engine_cell.clone();
+                Box::new(move |plugin, text, prompt| {
+                    let e = cell.get().and_then(std::sync::Weak::upgrade).ok_or("unavailable")?;
+                    e.start_dialog_by_plugin(plugin, text, prompt)
+                })
+            },
             info: Box::new(move || info(&st)),
             ask: {
                 let cell = engine_cell.clone();
@@ -369,6 +601,15 @@ async fn run(f: Flags, store: settings::Store) {
                         let e = cell.get().and_then(std::sync::Weak::upgrade).ok_or("Движок ещё запускается")?;
                         e.text_turn_reply(text, speak, Some(plugin_id)).await
                     })
+                })
+            },
+            #[cfg(feature = "lua")]
+            station_diagnostics: {
+                let cell = engine_cell.clone();
+                Box::new(move |section, source, limit| {
+                    let engine = cell.get().and_then(std::sync::Weak::upgrade)
+                        .ok_or("Движок ещё запускается")?;
+                    station_diagnostics::inspect(&engine, section, source, limit)
                 })
             },
             transcribe: {
@@ -387,28 +628,24 @@ async fn run(f: Flags, store: settings::Store) {
                 Box::new(move |manifest, name, data| {
                     if manifest.id=="chatgpt" && name=="voice.event"{chatgpt::module_voice_event(data.clone());}
                     if manifest.provides("youtube") || manifest.provides("music") || (manifest.id == "spotify" && manifest.provides("spotify")) {
-                        let previous = music.active_provider_id();
                         let was_playing = music.state().playing;
                         let next = (name == "music.related_end").then(|| data.as_str().map(str::to_owned)).flatten();
-                        music.event_from(&manifest.id, name, data);
+                        let displaced = music.event_from(&manifest.id, name, data);
                         if let Some(e) = engine.get().and_then(std::sync::Weak::upgrade) {
+                            if let Some(old) = displaced {
+                                log::info!("музыка: заиграл «{}», останавливаю «{old}»", manifest.id);
+                                let host = e.host.clone();
+                                tokio::spawn(async move {
+                                    let Some(old) = host.music_provider(&old) else { return };
+                                    let _ = old.runtime.request("music", json!({"op": "stop", "args": Value::Null}),
+                                        std::time::Duration::from_secs(3)).await;
+                                });
+                            }
                             if let Some(id) = next {
                                 tokio::spawn(e.offer_next(id));
-                            } else if music.state().playing && music.active_provider_id().as_deref() == Some(manifest.id.as_str())
-                                && (!was_playing || previous.as_deref() != Some(manifest.id.as_str()))
-                            {
+                            } else if !was_playing && music.state().playing && music.alice.lock().unwrap().playing() {
                                 let music = music.clone();
-                                let host = e.host.clone();
-                                let id = manifest.id.clone();
-                                tokio::spawn(async move {
-                                    if let Some(previous) = previous.filter(|p| p != &id)
-                                        && (previous == "spotify" || id == "spotify") {
-                                        music.pause_music_source(&host, &previous).await;
-                                    }
-                                    if music.alice.lock().unwrap().playing() {
-                                        let _ = music.alice_control("pause", &Value::Null).await;
-                                    }
-                                });
+                                tokio::spawn(async move { let _ = music.alice_control("pause", &Value::Null).await; });
                             }
                         }
                     }
@@ -427,7 +664,7 @@ async fn run(f: Flags, store: settings::Store) {
         }
         tokio::spawn(async move {
             if !installing {
-                host.load().await;
+                host.load_at_boot().await;
             }
             tokio::spawn(proxy.run(host.clone()));
             host.clone().restore_pending_plugins().await;
@@ -438,7 +675,9 @@ async fn run(f: Flags, store: settings::Store) {
         let host = host.clone();
         tokio::spawn(async move {
             let _ = tokio::signal::ctrl_c().await;
-            host.stop_all().await;
+            home::save_now();
+            tokio::join!(home::stop_station2(), host.stop_all());
+            led::release_for_exit();
             std::process::exit(0);
         });
     }
@@ -449,7 +688,9 @@ async fn run(f: Flags, store: settings::Store) {
             if let Ok(mut s) = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
                 s.recv().await;
                 log::info!("завершаюсь: останавливаю плагины");
-                host.stop_all().await;
+                home::save_now();
+                tokio::join!(home::stop_station2(), host.stop_all());
+                led::release_for_exit();
                 std::process::exit(0);
             }
         });
@@ -460,11 +701,25 @@ async fn run(f: Flags, store: settings::Store) {
         audio::Mic::new(f.mic.clone(), Box::new(move || st.mic_gain_db()))
     };
     if cfg!(unix) {
+        // Check the physical latch before the first frame can reach wake recognition.
+        let hardware = buttons::mic_switch();
+        let saved = buttons::saved_mute(&f.data, hardware);
+        let muted = buttons::boot_muted(hardware::station_model().id, hardware, saved);
+        if muted && !saved { buttons::persist_mic_muted(&f.data, hardware, true); }
+        mic.set_muted(muted);
         mic.clone().run();
+        let st = store.clone();
+        // Без Алисы три канала нужны всегда, рядом с ней — по желанию: это лишняя работа процессору.
+        audio::MultiMic::run(f.mic.with_file_name("multi.sock"),
+            move || vqe_ctl::is_standalone_vqe() || st.alice_wake_channels());
     }
     #[cfg(unix)]
     alice::watch_mic(mic.clone());
+    if let Err(e) = wake_profiles::bind_selected(&f.data, &store) {
+        log::warn!("Не удалось назначить слово активации ассистенту: {e}");
+    }
     let (listener, det) = wake::Listener::new(&f.data, &store, host.wake_training());
+    mini1::setup(&f.data);
     let player = {
         let st = store.clone();
         let sg = engine_cell.clone();
@@ -477,25 +732,138 @@ async fn run(f: Flags, store: settings::Store) {
             }),
         )
     };
+    log::info!("запуск: проверяю подсветку и дисплей");
     let leds = {
         let st = store.clone();
         let l = led::Leds::new(Box::new(move || st.led_for()));
-        let st_clock = store.clone();
-        l.set_clock_source(Box::new(move || {
-            let local_clock = st_clock.with(|s| s.standalone_clock || s.standalone_no_alice);
-            // Режим без Алисы вступает в силу при запуске. Пока работает штатный
-            // голосовой процесс Алисы, он продолжает рисовать часы и должен сохранять управление.
-            if !local_clock || alice::voice_daemon_running() {
-                return None;
-            }
-            let now = st_clock.with(|s| s.now());
-            Some((now.hour() as u8, now.minute() as u8))
-        }));
+
         l
     };
+    if leds.music_available() || leds.clock_display_available() {
+        tokio::spawn(music_art::follow(music.clone(), store.clone(), host.clone(), proxy.clone(), leds.clone()));
+    }
+    if leds.music_available() {
+        // анимации погоды для кольца — заранее, как у штатной прошивки
+        tokio::spawn(async {
+            tokio::time::sleep(std::time::Duration::from_secs(40)).await;
+            led_scene::prefetch_weather().await;
+        });
+    }
+    leds.make_global();
+    #[cfg(target_os = "linux")]
+    cradle::start(&f.data, &leds);
+    leds.set_muted(mic.is_muted());
+    if leds.display_available() {
+        leds.set_display_events(led_midi::load_events(&led_midi::events_dir(&f.data)));
+        leds.fire("boot");
+    }
+    log::info!("запуск: подсветка готова, загружаю таймеры");
     let timers = timers::Timers::open(f.data.join("timers.json"));
+    {
+        // Пока идёт таймер, дисплей вместо часов показывает отсчёт: ММ:СС, от часа — Ч:ММ.
+        let (t, st_clock) = (timers.clone(), store.clone());
+        let own_display = leds.display_available() && hardware::station_model().id == "midi";
+        let st_wall = store.clone();
+        leds.set_wall_clock(Box::new(move || {
+            let now = st_wall.now();
+            (now.hour() as u8, now.minute() as u8)
+        }));
+        leds.set_clock_source(Box::new(move || {
+            let (items, timer_elapsed) = t.display_items();
+            let stopwatch = t.stopwatch.digits();
+            if stopwatch.is_none() && timer_elapsed.is_none() && alice::clock_belongs_to_alice(own_display) {
+                return None;
+            }
+            let unix = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok()?.as_secs_f64();
+            let preview = t.preview();
+            let clock_requested = preview.is_none() && t.clock_requested();
+            let left = items
+                .iter()
+                .filter(|i| i.kind == timers::Kind::Timer && i.enabled)
+                // Между дедлайном и ближайшим опросом планировщика удерживаем 00:00.
+                .map(|i| (i.fire_at as f64 - unix).max(0.0))
+                .reduce(f64::min);
+            st_clock.with(|s| {
+                let now = s.now();
+                let m = &s.modes;
+                let visible = stopwatch.is_some() || timer_elapsed.is_some() || clock_requested || preview.is_some() || left.is_some() || (m.clock && (m.clock_in_dnd || !m.quiet(&now)));
+                let auto_ceiling = if !visible { 0 } else if s.is_night() {
+                    s.night.bright.clamp(1, 100) as u8
+                } else { 100 };
+                let brightness = m.brightness.min(auto_ceiling);
+                if timer_elapsed.is_some() {
+                    return Some(led::ClockReading {
+                        hh: 0, mm: 0, brightness, auto_ceiling, dot: None, timer: true, preview: false, timer_elapsed,
+                    });
+                }
+                let dot = items.iter().any(|i| i.kind == timers::Kind::Alarm && i.active())
+                    .then_some(led_midi::SEGMENTS.len()-1); // deg, справа вверху
+                let digits = preview.as_ref().and_then(|i| match i.kind {
+                    timers::Kind::Timer => Some(timer_digits(i.remaining(unix as i64) as f64)),
+                    _ => timers::item_clock_hm(i.deadline(), now.time_zone()),
+                });
+                let digits = digits.or_else(||clock_requested.then_some((now.hour() as u8,now.minute() as u8)));
+                let (hh,mm) = digits.or(stopwatch).or_else(|| left.map(timer_digits)).unwrap_or((now.hour() as u8,now.minute() as u8));
+                Some(led::ClockReading {hh,mm,brightness,auto_ceiling,dot,timer:(stopwatch.is_some() || left.is_some()) && digits.is_none(),preview:digits.is_some(),timer_elapsed})
+            })
+        }));
+    }
+    {
+        // последние 10 секунд ближайшего таймера — отсчёт на кольце
+        let t = timers.clone();
+        leds.set_countdown_source(Box::new(move || {
+            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok()?.as_secs_f64();
+            t.list()
+                .iter()
+                .filter(|i| i.kind == timers::Kind::Timer && i.enabled)
+                .map(|i| i.fire_at as f64 - now)
+                .filter(|left| *left > 0.0 && *left <= 10.0)
+                .reduce(f64::min)
+                .map(std::time::Duration::from_secs_f64)
+        }));
+    }
+    if leds.available() {
+        // Кто рисует кольцо, громкость и музыку: сама Алиса или Джарвис.
+        let (l, st, m, t) = (leds.clone(), store.clone(), music.clone(), timers.clone());
+        tokio::spawn(async move {
+            let mut draws = false;
+            for tick in 0u64.. {
+                if tick % 6 == 0 {
+                    let wanted = st.with(settings::Settings::alice_draws);
+                    draws = tokio::task::spawn_blocking(move || alice::ring_owner(wanted)).await.unwrap_or(false);
+                }
+                l.set_firmware(draws, m.alice_playing());
+                l.set_stopwatch(t.stopwatch.light());
+                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            }
+        });
+    }
+    if let Err(e) = wake_profiles::sync_builtin(&f.data) {
+        log::warn!("Не удалось обновить копию модели для экспорта: {e}");
+    }
     vqe_ctl::ensure_station_helpers(&f.data);
+    vqe_ctl::spawn_watchdog(store.clone(), f.data.clone(), mic.clone());
     let bio = Arc::new(bio::BioStore::open(&f.data));
+    {
+        let s = store.get();
+        if !s.people_migrated {
+            let changed = bio.migrate_legacy(s.bio_enabled || s.memory.people, s.bio_auto_profile, &s.memory.people_off, &s.people_auto_assistant);
+            let res = store.update(|st| -> Result<(), std::io::Error> {
+                st.people_migrated = true;
+                st.bio_enabled = false;
+                st.bio_auto_profile = false;
+                st.people_auto_assistant.clear();
+                st.memory.people_off.clear();
+                Ok(())
+            });
+            if changed {
+                log::info!("люди: старые настройки узнавания перенесены в профили людей");
+            }
+            if let Err(e) = res {
+                log::warn!("люди: не удалось сохранить миграцию настроек: {e}");
+            }
+        }
+    }
     let raw_mic = audio::spawn_raw_mic(f.mic.with_file_name("raw_mic.sock"));
     tokio::spawn(chatgpt::warm_loop(host.clone(), store.clone()));
     let journal = Arc::new(journal::Journal::default());
@@ -505,9 +873,22 @@ async fn run(f: Flags, store: settings::Store) {
     };
     {
         let m = memory.clone();
+        let scope_store = store.clone();
+        *journal.scope.lock().unwrap() = Some(Box::new(move || {
+            let dialog = scope_store.dialog_profile_id();
+            scope_store.with(|s| {
+                let pid = dialog.clone().unwrap_or_else(|| s.active_profile().id);
+                memory::memory_scope(&scope_store, s, &pid)
+            })
+        }));
+        let who_store = store.clone();
+        *journal.speaker.lock().unwrap() = Some(Box::new(move || {
+            who_store.dialog_profile_id().unwrap_or_else(|| who_store.with(|s| s.active_profile().id))
+        }));
         *journal.on_remember.lock().unwrap() = Some(Box::new(move |t: journal::Turn| {
+            let m = m.scoped(t.memory_scope.as_deref());
             if !t.model.is_empty() {
-                m.add(&t.text, &t.answer); // разговор с моделью — в общую память, какой бы ассистент ни отвечал
+                m.add(&t.text, &t.answer);
             } else if !t.answer.is_empty() && memory::worthy(&t.answer) {
                 m.add(&t.text, &format!("[{}]", t.answer)); // выполнено без модели — модель тоже должна знать
             }
@@ -521,20 +902,55 @@ async fn run(f: Flags, store: settings::Store) {
     tools.memory = Some(memory.clone());
     tools.timers = Some(timers.clone());
     for (target, queue) in [(&mut tools.music, false), (&mut tools.music_queue, true)] {
-        let (music, host) = (music.clone(), host.clone());
-        *target = Some(Arc::new(move |q, source| {
-            let (music, host) = (music.clone(), host.clone());
-            Box::pin(async move { music.play_with_source(&host, &q, source.as_deref(), queue).await })
+        let (music, host, player_music) = (music.clone(), host.clone(), player.clone());
+        *target = Some(Arc::new(move |req: tools::MusicPlayRequest| {
+            let (music, host, player_music) = (music.clone(), host.clone(), player_music.clone());
+            Box::pin(async move {
+                if !queue {
+                    let _ = tokio::task::spawn_blocking(move || player_music.make_way_for_music()).await;
+                }
+                if req.shorts {
+                    return music.play_youtube_shorts(&host, &req.query, queue).await;
+                }
+                music
+                    .play_with_options(
+                        &host,
+                        &req.query,
+                        music::MusicPlayOpts {
+                            source: req.source.as_deref(),
+                            account: req.account.as_deref(),
+                            speaker: req.speaker.as_ref(),
+                        },
+                        queue,
+                    )
+                    .await
+            })
         }));
     }
     tools.music_ctl = Some({
         let (music, host) = (music.clone(), host.clone());
         Arc::new(move |text| {
             let (music, host) = (music.clone(), host.clone());
-            Box::pin(async move { music.control(&host, &text).await.unwrap_or_else(|| "Команда НЕ выполнена: музыка не играет или команда не распознана. Не говори, что выключил. Чтобы выключить, передай command «стоп»; пауза — «пауза»; дальше — «продолжи».".into()) })
+            Box::pin(async move { music.control(&host, &text).await.unwrap_or_else(|| "Команда НЕ выполнена: музыка не играет или команда не распознана. Не говори, что выключил. Для паузы передай «пауза», для возобновления «продолжи», для следующего трека «дальше».".into()) })
         })
     });
-    tools.music_fast=Some({let (music,host)=(music.clone(),host.clone());Arc::new(move|text|{let (music,host)=(music.clone(),host.clone());Box::pin(async move{music.control(&host,&text).await})})});
+    tools.music_fast = Some({
+        let (music, host) = (music.clone(), host.clone());
+        Arc::new(move |text| {
+            let (music, host) = (music.clone(), host.clone());
+            Box::pin(async move {
+                if music.phone.playing()
+                    && let Some(speakervol::VolumeAction::Step(d)) = speakervol::parse_volume_command(&text)
+                {
+                    if !speakervol::claim_step(d) { return Some(String::new()); }
+                    if let Some(step) = music.phone.volume_step(d).await {
+                        return Some(step.reply());
+                    }
+                }
+                music.control(&host, &text).await
+            })
+        })
+    });
     tools.set_default_alarm_music = Some({
         let (music, host, store, data) = (music.clone(), host.clone(), store.clone(), f.data.clone());
         Arc::new(move || {
@@ -552,6 +968,14 @@ async fn run(f: Flags, store: settings::Store) {
         })
     });
     let tools = Arc::new(tools);
+    let home_tools = tools.clone();
+    bluetooth::sync_settings(&store.get());
+    #[cfg(unix)]
+    {
+        let mic_bt = mic.clone();
+        bluetooth::spawn_supervisor(store.clone(), mic_bt);
+        clock_sync::start();
+    }
     let engine = engine::Engine::new(
         tokio::runtime::Handle::current(),
         store.clone(),
@@ -574,13 +998,76 @@ async fn run(f: Flags, store: settings::Store) {
     #[cfg(unix)]
     if store.with(|s| s.standalone_no_alice) {
         led::clear_boot_ring();
+        led::station_event("boot");
     }
     #[cfg(unix)]
     bluetooth::keep_name(store.clone());
     #[cfg(unix)]
+    tokio::spawn(bluetooth::media::watch(Arc::downgrade(&engine)));
+    #[cfg(unix)]
     speakervol::watch_night(store.clone(), engine.leds.clone());
     quasar_state::spawn(music.clone());
     let _ = engine_cell.set(Arc::downgrade(&engine));
+    {
+        let home = home::Home::open(f.data.clone());
+        let (st_now, st_room) = (store.clone(), store.clone());
+        let e_say = Arc::downgrade(&engine);
+        let (m1, h1, m2, h2) = (music.clone(), host.clone(), music.clone(), host.clone());
+        let cmd_tools = home_tools.clone();
+        let (plugin_host, plugin_music) = (host.clone(), music.clone());
+        let (ha_host, ha_store) = (host.clone(), store.clone());
+        home.start(
+            home::Hooks {
+                rt: tokio::runtime::Handle::current(),
+                now: Arc::new(move || st_now.with(|s| s.now())),
+                say: Arc::new(move |text| {
+                    if let Some(e) = e_say.upgrade() {
+                        e.say_text(&text);
+                    }
+                }),
+                music: Arc::new(move |q| {
+                    let (m, h) = (m1.clone(), h1.clone());
+                    Box::pin(async move { m.play_with_source(&h, &q, None, false).await })
+                }),
+                music_ctl: Arc::new(move |c| {
+                    let (m, h) = (m2.clone(), h2.clone());
+                    Box::pin(async move { m.control(&h, &c).await.unwrap_or_default() })
+                }),
+                command: Arc::new(move |text| {
+                    let t = cmd_tools.clone();
+                    Box::pin(async move { t.fast_smart_home(&text).await.map(|r| r.answer).unwrap_or_else(|| "команда не распознана".into()) })
+                }),
+                plugin: Arc::new(move |id, text| {
+                    let (h, m) = (plugin_host.clone(), plugin_music.clone());
+                    Box::pin(async move {
+                        let state = h.scenario_command(&id, &text).await?;
+                        if h.music_provider(&id).is_some() {
+                            m.adopt_from_command(&h, &id, state).await;
+                        }
+                        Ok(())
+                    })
+                }),
+                ha: Arc::new(move |args| {
+                    let (h, config) = (ha_host.clone(), ha_store.with(|s| s.home_assistant.clone()));
+                    Box::pin(async move {
+                        let params = serde_json::json!({"op": "panel_control", "config": config, "args": args});
+                        h.provider("homeassistant")?
+                            .request("homeassistant", params, std::time::Duration::from_secs(20))
+                            .await
+                            .map(|_| ())
+                    })
+                }),
+                volume: Arc::new(|level| {
+                    if let Err(e) = crate::speakervol::set_alice_volume(level) {
+                        log::warn!("сценарий: громкость {level}: {e}");
+                    }
+                }),
+                room: Arc::new(move || st_room.with(|s| s.speaker_room.trim().to_string())),
+            },
+            store.with(|s| s.standalone_no_alice),
+            store.with(|s| s.zigbee_enabled),
+        );
+    }
     {
         let st = store.clone();
         let e_weak = Arc::downgrade(&engine);
@@ -598,6 +1085,8 @@ async fn run(f: Flags, store: settings::Store) {
                 })
                 .ok();
         }));
+        let repeat_store = store.clone();
+        timers.set_repeat_alarms(move || repeat_store.with(|s| s.alarm_repeat));
         timers.start(
             move || st.with(|s| s.now()),
             move |item| {
@@ -614,6 +1103,7 @@ async fn run(f: Flags, store: settings::Store) {
                     return;
                 }
                 e.leds.set(led::Mode::Alarm);
+                e.listen_during_ring(&item);
                 let alarm_ramp = (item.kind == timers::Kind::Alarm).then(|| {
                     engine::AlarmRamp::start(
                         tm_ring.clone(),
@@ -668,6 +1158,40 @@ async fn run(f: Flags, store: settings::Store) {
         );
     }
     {
+        // Отложенные действия выполняются молча, тем же путём, что и текстовая команда.
+        let store_delayed = delayed::Delayed::open(f.data.join("delayed.json"));
+        delayed::install(store_delayed.clone());
+        let (st, tm, e) = (store.clone(), timers.clone(), Arc::downgrade(&engine));
+        let rt = tokio::runtime::Handle::current();
+        let report = move |label: String| {
+            let at = st.with(|s| s.now()).timestamp().as_second() + 60;
+            if let Err(e) = tm.try_add(timers::Kind::Reminder, at, 0, label, vec![]) {
+                log::warn!("Отложенные действия: не удалось сообщить о пропуске: {e}");
+            }
+        };
+        let st = store.clone();
+        let failed = report.clone();
+        delayed::start(
+            store_delayed,
+            move || st.with(|s| s.now()),
+            move |action| {
+                let Some(e) = e.upgrade() else { return };
+                let failed = failed.clone();
+                rt.spawn(async move {
+                    log::info!("Отложенные действия: выполняю «{}»", action.command);
+                    let error = match e.text_turn_reply(action.command.clone(), false, None).await {
+                        Ok(answer) if delayed::looks_failed(&answer) => answer,
+                        Ok(_) => return,
+                        Err(error) => error,
+                    };
+                    log::warn!("Отложенные действия: «{}»: {error}", action.command);
+                    failed(format!("не получилось {}", action.label()));
+                });
+            },
+            report,
+        );
+    }
+    {
         let e = Arc::downgrade(&engine);
         let e_mvol = Arc::downgrade(&engine);
         let e_scale = Arc::downgrade(&engine);
@@ -675,7 +1199,7 @@ async fn run(f: Flags, store: settings::Store) {
         music::volume_loop(
             music.clone(),
             host.clone(),
-            move || e.upgrade().is_some_and(|e| e.ducks_music()),
+            move || e.upgrade().is_some_and(|e| e.duck_plugin_music()),
             move || {
                 let base = vol_store.with(|s| s.music_volume);
                 e_mvol.upgrade().map_or(base, |e| e.alarm_music_volume(base))
@@ -683,64 +1207,206 @@ async fn run(f: Flags, store: settings::Store) {
             move || e_scale.upgrade().map_or(1.0, |e| e.alarm_music_gain_scale()),
         );
         let e = Arc::downgrade(&engine);
-        music::alice_duck_loop(music, move || e.upgrade().is_some_and(|e| e.ducks_music()));
+        let duck_store = store.clone();
+        music::alice_duck_loop(
+            music,
+            move || e.upgrade().is_some_and(|e| e.ducks_music()),
+            move || duck_store.with(|s| s.alice_duck),
+        );
     }
     memory.set_summarizer(Some(engine.summarizer()));
+    log::info!("запуск: включаю распознавание");
     engine.run(det);
+    mic_stats::spawn_watch(store.clone());
+    dns::init(store.clone(), f.data.clone());
+    mp3_stream::set_eq(store.with(|s| s.music_eq));
+    mp3_stream::set_room(store.with(|s|s.room_eq));
+    log::info!("запуск: готовлю веб-панель");
+    wake_prep::start(timers.clone(), store.clone(), host.clone(), engine.clone());
     let app = web::Web::new(store.clone(), host.clone(), proxy, f.data.clone(), engine, timers, bio);
     app.wifi_setup.spawn_boot_watchdog();
+    maintenance::spawn(&app);
+    watchdog::spawn(&app);
+    #[cfg(target_os = "linux")]
+    if matches!(hardware::station_model().id, "mini1" | "mini2") && buttons::mic_switch().is_none() {
+        let device = app.clone();
+        let _ = std::thread::Builder::new().name("mic-switch".into()).spawn(move || {
+            let mut latch = buttons::CaptureLatch::default();
+            let cut = device.data_dir.join("mic-adc-cut");
+            let mut prev = 0;
+            loop {
+                std::thread::sleep(std::time::Duration::from_millis(120));
+                if !vqe_ctl::is_standalone_vqe() || device.engine.mic.is_external_override() { continue; }
+                let Some(status) = vqe_ctl::status() else { continue };
+                if status.frames == prev { continue; }
+                if status.frames < prev { latch = buttons::CaptureLatch::default(); }
+                prev = status.frames;
+                let mic = &device.engine.mic;
+                let muted = mic.is_muted();
+                if muted && status.silent_ms >= 250 && cut.is_file() { latch.restore_cut(); }
+                if let Some(next) = latch.observe(status.silent_ms, muted) {
+                    if !next && (!cut.is_file() || buttons::mic_switch() == Some(true) || !status.muted) { continue; }
+                    device.engine.set_mic_muted(next);
+                    buttons::persist_mic_muted(&device.data_dir, None, next);
+                    if next { let _ = crate::settings::write_atomic(&cut, b"1", 0o600); }
+                    log::info!("Микрофон: аппаратное отключение входа {next}");
+                }
+            }
+        });
+    }
     #[cfg(unix)]
     {
         let app = app.clone();
+        // Звонит будильник: касание «Алисы» ждёт, одно оно или двойное (выключить или отложить).
+        let ringing = app.engine.clone();
+        buttons::set_defer_action_tap(move || ringing.timers.is_ringing() || multiroom::follower_active());
         buttons::watch_actions(move |act| match act {
+            // Mute and stopping a signal must remain available with the child lock.
+            _ if app.store.with(|s| s.modes.lock_buttons)
+                && !matches!(act, buttons::ButtonAction::MuteToggle | buttons::ButtonAction::MicSwitch(_))
+                && !(app.engine.timers.is_ringing() && act == buttons::ButtonAction::PlayPause) => {},
             buttons::ButtonAction::PasswordReset => web::buttons_reset(&app),
             buttons::ButtonAction::WifiSetup => {
-                if app.engine.mic.is_muted() {
-                    app.engine.mic.set_muted(false);
-                    app.engine.leds.set_muted(false);
-                    let _ = speakervol::set_mute(false);
-                    log::info!("кнопка: снял mute микрофона перед настройкой Wi-Fi");
-                }
                 let mgr = app.wifi_setup.clone();
                 app.engine.rt.spawn(async move {
                     mgr.toggle_from_button().await;
                 });
             }
-            buttons::ButtonAction::MuteToggle => {
-                if app.engine.timers.is_ringing() {
-                    app.engine.dismiss_timer_button("кнопка");
-                    return;
+            buttons::ButtonAction::MuteToggle | buttons::ButtonAction::MicSwitch(_) => {
+                let current = app.engine.mic.is_muted();
+                let hardware = if let buttons::ButtonAction::MicSwitch(value) = act {
+                    Some(value)
+                } else {
+                    if app.engine.timers.is_ringing() {
+                        app.engine.dismiss_timer_button("кнопка");
+                    }
+                    buttons::mic_switch()
+                };
+                let muted = buttons::mute_after_press(hardware, current);
+                if current != muted {
+                    app.engine.set_mic_muted(muted);
+                    buttons::persist_mic_muted(&app.data_dir, hardware, muted);
+                    log::info!("Микрофон {}", if muted { "выключен" } else { "включён" });
                 }
-                let muted = !app.engine.mic.is_muted();
-                app.engine.mic.set_muted(muted);
-                app.engine.leds.set_muted(muted);
-                let _ = speakervol::set_mute(muted);
-                log::info!("кнопка: микрофон {}", if muted { "выключен (mute)" } else { "включён" });
             }
             buttons::ButtonAction::PlayPause => {
                 if app.engine.timers.is_ringing() {
                     app.engine.dismiss_timer_button("кнопка");
                     return;
                 }
+                if multiroom::house::call_button(){return;}
                 let rt = app.engine.rt.clone();
                 let app = app.clone();
                 rt.spawn(async move {
                     // Телефон по Bluetooth — как на наушниках; иначе музыка Джарвиса.
-                    let busy = app.engine.music_playing() || app.engine.music.paused_recently();
-                    let bt = tokio::task::spawn_blocking(move || bluetooth::media_button(busy)).await.ok().flatten();
-                    if let Some(op) = bt {
-                        log::info!("кнопка: Bluetooth-устройство — {}", if op == "pause" { "пауза" } else { "продолжить" });
+                    if multiroom::house::in_call(){return;}
+                    if let Some(result) = app.engine.music.phone_command("toggle").await {
+                        log::info!("кнопка: Bluetooth — {}", result.unwrap_or_else(|_| "команда не принята"));
                         return;
                     }
-                    app.engine.music.pause_button(&app.plugins).await;
+                    if multiroom::follower_active() {
+                        app.engine.music.suppress_alice_button();
+                        if multiroom::house::detach_follower_to_local().await {
+                            log::info!("кнопка: ведомая колонка переведена в локальный режим");
+                            return;
+                        }
+                    }
+                    if !multiroom::house::in_call(){app.engine.music.pause_button(&app.plugins).await;}
                 });
             }
             buttons::ButtonAction::VolumeUp | buttons::ButtonAction::VolumeDown => {
-                if app.store.with(|s| s.standalone_no_alice) || !speakervol::is_alice_available() {
+                if app.store.with(|s| s.standalone_no_alice)
+                    || !speakervol::is_alice_available()
+                    || buttons::media_grabbed()
+                {
                     let delta = if act == buttons::ButtonAction::VolumeUp { 1 } else { -1 };
-                    let next = speakervol::step_volume(delta);
-                    app.engine.volume_button_feedback(next);
+                    if app.engine.music.phone.playing() {
+                        let e = app.engine.clone();
+                        app.engine.rt.spawn(async move {
+                            if let Some(step) = e.music.phone.volume_step(delta).await {
+                                step.flash(&e.leds);
+                            } else {
+                                e.volume_step_feedback(speakervol::step_volume_fine(delta), delta);
+                            }
+                        });
+                        return;
+                    }
+                    let next = speakervol::step_volume_fine(delta);
+                    app.engine.volume_step_feedback(next, delta);
                 }
+            }
+            buttons::ButtonAction::RingScrub { offset, fresh, apply } => {
+                static SCRUB_BASE: std::sync::Mutex<Option<f64>> = std::sync::Mutex::new(None);
+                let mut base = SCRUB_BASE.lock().unwrap();
+                if fresh || base.is_none() {
+                    *base = Some(speakervol::current_fine_level());
+                }
+                let level = (base.unwrap() + offset).clamp(0.0, 10.0);
+                drop(base);
+                // Квантуем в целые проценты: дрожание сенсора кольца не качает шкалу.
+                let level = ((level * 10.0).round() / 10.0).clamp(0.0, 10.0);
+                if apply {
+                    // Палец ведёт громкость: уровень следует за пальцем без задержки.
+                    if let Err(e) = speakervol::set_volume_level_fine(level) {
+                        log::info!("громкость: {e}");
+                    }
+                }
+                app.engine.leds.volume_scrub(level);
+            }
+            buttons::ButtonAction::RingScrubEnd => {
+                app.engine.leds.volume_scrub_end();
+            }
+            buttons::ButtonAction::NextTrack | buttons::ButtonAction::PrevTrack => {
+                let forward = act == buttons::ButtonAction::NextTrack;
+                let app = app.clone();
+                let rt = app.engine.rt.clone();
+                rt.spawn(async move {
+                    let (op, args) = if forward { ("next", serde_json::Value::Null) } else { ("prev", serde_json::Value::Null) };
+                    if multiroom::follower_active() && multiroom::house::forward_media(op).await {
+                        return;
+                    }
+                    match app.engine.music.transport(&app.plugins, op, args).await {
+                        Ok(()) => {
+                            log::info!("кнопки: смах — {} трек", if forward { "следующий" } else { "предыдущий" })
+                        }
+                        Err(e) => log::info!("кнопки: смах {} — не переключилось: {e}", if forward { "вперёд" } else { "назад" }),
+                    }
+                });
+            }
+            buttons::ButtonAction::Listen => {
+                if app.engine.timers.ringing_is_alarm() && !app.engine.alarm_blocks_button() {
+                    let _ = app.engine.snooze_alarm();
+                    return;
+                }
+                if app.engine.timers.is_ringing() {
+                    app.engine.dismiss_timer_button("кнопка");
+                    return;
+                }
+                let (scene, config) = app.store.with(|s| (s.double_tap_scene.clone(), s.home_assistant.clone()));
+                if !scene.is_empty() {
+                    log::info!("кнопка: двойное касание — сцена {scene}");
+                    let (engine, plugins) = (app.engine.clone(), app.plugins.clone());
+                    app.engine.rt.spawn(async move {
+                        let result = ha_scene::run(&plugins, &config, &scene).await;
+                        if let Err(e) = &result {
+                            log::info!("кнопка: сцена {scene}: {e}");
+                            engine.journal.note("кнопка", "двойное касание", e);
+                        }
+                        let ok = result.is_ok();
+                        let _ = tokio::task::spawn_blocking(move || {
+                            engine.play_sound(if ok { sounds::Sound::TurnOn } else { sounds::Sound::Error });
+                        }).await;
+                    });
+                    return;
+                }
+                log::info!("кнопка: двойное касание — слушаю без слова активации");
+                let engine = app.engine.clone();
+                let rt = engine.rt.clone();
+                rt.spawn(async move { engine.trigger("двойное касание", 1.0) });
+            }
+            buttons::ButtonAction::Backlight => {
+                let on = app.engine.leds.toggle_backlight();
+                log::info!("кнопка: задняя подсветка {}", if on { "включена" } else { "выключена" });
             }
             buttons::ButtonAction::BluetoothPair => {
                 let app = app.clone();

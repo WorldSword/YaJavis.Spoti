@@ -15,15 +15,43 @@ use std::{
     time::{Duration, Instant},
 };
 
+// Cucumber output levels in dB relative to step 10. Level zero is always mute.
+const MIDI_DB: [f64;11] = [31.8,33.9,36.2,39.9,44.4,49.4,54.1,59.2,64.0,68.9,73.6];
+const MINI1_MASTER_PCT: [i64; 11] = [0, 10, 20, 30, 40, 50, 60, 70, 80, 90, 100];
+fn volume_table() -> &'static [i64;11] {
+    static TABLE: std::sync::OnceLock<[i64;11]> = std::sync::OnceLock::new();
+    TABLE.get_or_init(|| {
+        if std::path::Path::new("/sys/class/leds/cucumber:white:clock-a1").exists() {
+            std::array::from_fn(|i| if i==0 {0} else {softvol_pct(MIDI_DB[i]-MIDI_DB[10])})
+        } else if crate::mini1::supported() {
+            MINI1_MASTER_PCT
+        } else { DIRECT_MASTER_PCT }
+    })
+}
 const DIRECT_MASTER_PCT: [i64; 11] = [0, 15, 25, 35, 45, 55, 65, 75, 85, 93, 100];
 static MUTED: AtomicBool = AtomicBool::new(false);
 
+fn proc_net_has_listener(content: &str, port: u16) -> bool {
+    let needle = format!(":{port:04X}");
+    content.lines().skip(1).any(|line| {
+        let mut cols = line.split_whitespace();
+        let Some(local) = cols.nth(1) else { return false };
+        let Some(state) = cols.nth(1) else { return false };
+        state == "0A" && local.to_ascii_uppercase().ends_with(&needle)
+    })
+}
+
 pub fn is_alice_available() -> bool {
+    if let Ok(tcp4) = std::fs::read_to_string("/proc/net/tcp") {
+        return proc_net_has_listener(&tcp4, 9875)
+            || std::fs::read_to_string("/proc/net/tcp6")
+                .is_ok_and(|tcp6| proc_net_has_listener(&tcp6, 9875));
+    }
     std::net::TcpStream::connect_timeout(&([127, 0, 0, 1], 9875).into(), Duration::from_millis(300)).is_ok()
 }
 
 pub fn direct_master_pct(lvl: i64) -> i64 {
-    DIRECT_MASTER_PCT[lvl.clamp(0, 10) as usize]
+    volume_table()[lvl.clamp(0, 10) as usize]
 }
 
 /// Плавное отображение уровня громкости 0.0..10.0 в проценты ALSA Master (линейная интерполяция шагов).
@@ -32,14 +60,18 @@ pub fn direct_master_pct_f(level: f64) -> i64 {
     let lo = (lvl.floor() as usize).min(9);
     let hi = lo + 1;
     let frac = (lvl - lo as f64).clamp(0.0, 1.0);
-    let p0 = DIRECT_MASTER_PCT[lo] as f64;
-    let p1 = DIRECT_MASTER_PCT[hi] as f64;
+    let p0 = volume_table()[lo] as f64;
+    let p1 = volume_table()[hi] as f64;
     (p0 + (p1 - p0) * frac).round() as i64
 }
 
 /// Целевой уровень громкости колонки (0.0..10.0) для плавного будильника в момент `elapsed_s`.
 pub fn alarm_ramp_level(elapsed_s: f64, fade_in_s: u16, target_level: u8) -> f64 {
     let target = f64::from(target_level.clamp(1, 10));
+    if fade_in_s == crate::timers::GENTLE_RAMP_S {
+        let t = if elapsed_s.is_finite() { (elapsed_s / 60.0).clamp(0.0, 1.0) } else { 0.0 };
+        return 1.0 + (target - 1.0) * t;
+    }
     if fade_in_s == 0 {
         return target;
     }
@@ -57,7 +89,7 @@ pub fn alarm_ramp_master_pct(elapsed_s: f64, fade_in_s: u16, target_level: u8) -
 }
 
 pub fn master_level_from_pct(pct: i64) -> f64 {
-    DIRECT_MASTER_PCT
+    volume_table()
         .iter()
         .enumerate()
         .min_by_key(|&(_, p)| (p - pct).abs())
@@ -65,11 +97,14 @@ pub fn master_level_from_pct(pct: i64) -> f64 {
         .unwrap_or(4.0)
 }
 
+static MINI1_ALICE_DIRECT: AtomicBool = AtomicBool::new(false);
+
 #[derive(Default)]
 struct Vol {
     set: Option<i64>, // что попросили последним — пока шагаем к нему, панель показывает его
     set_at: Option<Instant>,
     busy: bool, // фоновый шагатель идёт к set
+    waiters: Vec<std::sync::mpsc::Sender<Result<i64, String>>>,
     // Уровень, который насчитали сами: журнал Алисы пишет уровень не на каждую смену (Мини 3),
     // поэтому помним, какой уровень при каком проценте Master.
     last_stamp: String,
@@ -102,9 +137,18 @@ static VOL: LazyLock<Mutex<Vol>> = LazyLock::new(Mutex::default);
 static LIVE_VOL: LazyLock<Mutex<Option<(f64, Instant)>>> = LazyLock::new(Mutex::default);
 
 // Штатный распознаватель Алисы может услышать то же «тише»/«громче» чуть раньше
-// или позже spotcmd. Даём ему закончить, прежде чем отправлять свой запрос.
-const VOICE_GRACE: Duration = Duration::from_millis(400);
+// или позже spotcmd. Ждём его след в журнале, прежде чем отправлять свой запрос:
+// от фразы до самого шага у неё проходит до 0,6 с (#300).
+const VOICE_GRACE_MS: i64 = 800;
+const VOICE_POLL: Duration = Duration::from_millis(100);
+/// Запрос Алисы записан сразу за услышанной фразой. Дальше это уже другой запрос.
+const SPOTTED_REQUEST_MS: i64 = 1_000;
 const VOICE_LOOKBACK_MS: i64 = 350;
+// Она услышала, но громкость ещё не меняла: на это уходит 0,6–0,8 с, а после имени, когда она
+// ещё дослушивает фразу, 2–4 с. Ждём дольше.
+const NATIVE_WAIT_MS: i64 = 2_000;
+const NAME_WAIT_MS: i64 = 6_000;
+const NAME_LOOKBACK_MS: i64 = 3_000;
 const NATIVE_LOGS: [&str; 4] = [
     "/data/quasar/daemons_logs/maind.log",
     "/data/quasar/daemons_logs/maind.log.1",
@@ -121,32 +165,70 @@ struct NativeStep {
 // Не засчитываем одно штатное событие за два быстрых голосовых запроса.
 static USED_NATIVE: LazyLock<Mutex<VecDeque<(i64, String)>>> = LazyLock::new(Mutex::default);
 
-fn native_steps(log: &str, dir: i64, hit_ms: i64, end_ms: i64, tz: &jiff::tz::TimeZone) -> Vec<NativeStep> {
-    let marker = if dir < 0 { "sound_quiter.command" } else { "sound_louder.command" };
+/// Время строки журнала quasar. На Linux-станциях он пишет его в системном часовом поясе:
+/// TZ устройства не зависит от выбранного в панели часового пояса Джарвиса.
+fn line_ms(line: &str, tz: &jiff::tz::TimeZone) -> Option<i64> {
+    let stamp = line
+        .split('[')
+        .filter_map(|s| s.split_once(']').map(|p| p.0))
+        .find(|s| s.len() >= 19 && s.as_bytes()[4] == b'-' && s.as_bytes()[10] == b' ')?;
+    let dt = stamp.parse::<jiff::civil::DateTime>().ok()?;
+    Some(dt.to_zoned(tz.clone()).ok()?.timestamp().as_millisecond())
+}
+
+/// Алиса уже услышала эту команду сама или её только что позвали по имени: сколько её ждать.
+fn native_coming(log: &str, dir: i64, hit_ms: i64, end_ms: i64, tz: &jiff::tz::TimeZone) -> Option<i64> {
+    let word = if dir < 0 { "тише" } else { "громче" };
     log.lines()
         .filter_map(|line| {
-            // Именно штатная команда, не наш TEXT_INPUT и не другое изменение громкости.
-            if !line.contains("routeDirective") || !line.contains(marker) || !line.contains("via VolumeCapability") {
+            let (back, wait) = if line.split_once("Command phrase spotted: ").is_some_and(|(_, said)| said.contains(word)) {
+                (VOICE_LOOKBACK_MS, NATIVE_WAIT_MS)
+            } else if line.contains("onPhraseSpotted: ") {
+                (NAME_LOOKBACK_MS, NAME_WAIT_MS)
+            } else {
                 return None;
-            }
-            let request = line.split_once("vins=")?.1.split_whitespace().next()?;
-            if request.starts_with("jarvis-") || request.is_empty() {
-                return None;
-            }
-            let stamp = line
-                .split('[')
-                .filter_map(|s| s.split_once(']').map(|p| p.0))
-                .find(|s| s.len() >= 19 && s.as_bytes()[4] == b'-' && s.as_bytes()[10] == b' ')?;
-            // На Linux-станциях quasar пишет время в системном часовом поясе.
-            // TZ устройства не зависит от выбранного в панели часового пояса Джарвиса.
-            let dt = stamp.parse::<jiff::civil::DateTime>().ok()?;
-            let at_ms = dt.to_zoned(tz.clone()).ok()?.timestamp().as_millisecond();
-            if at_ms < hit_ms.saturating_sub(VOICE_LOOKBACK_MS) || at_ms > end_ms {
-                return None;
-            }
-            Some(NativeStep { at_ms, request: request.to_owned() })
+            };
+            let at = line_ms(line, tz)?;
+            (at >= hit_ms.saturating_sub(back) && at <= end_ms).then_some(wait)
         })
-        .collect()
+        .max()
+}
+
+fn native_steps(log: &str, dir: i64, hit_ms: i64, end_ms: i64, tz: &jiff::tz::TimeZone) -> Vec<NativeStep> {
+    // «sound_quiter.command» — короткая команда без имени. На «Алиса, тише» она сразу ставит
+    // готовый уровень: «sound_set_level.activation».
+    let (marker, word) = if dir < 0 { ("sound_quiter", "тише") } else { ("sound_louder", "громче") };
+    // Запросы самого Джарвиса Алисе за её собственные не считаем.
+    let request = |line: &str| {
+        let id = line.split_once("vins=")?.1.split_whitespace().next()?;
+        (!id.starts_with("jarvis-")).then(|| id.to_owned())
+    };
+    // Алиса услышала фразу, но её запрос (а с ним и номер) в журнале строкой ниже.
+    let mut spotted = None;
+    let mut steps = Vec::new();
+    for line in log.lines() {
+        if let Some((_, phrase)) = line.split_once("Command phrase spotted: ") {
+            spotted = if phrase.trim() == word { line_ms(line, tz) } else { None };
+        } else if line.contains("routeDirective") {
+            // Именно штатная команда, не наш TEXT_INPUT и не другое изменение громкости.
+            let when = if line.contains("via VolumeCapability") && (line.contains(marker) || line.contains("sound_set_level")) {
+                line_ms(line, tz)
+            } else if spotted.is_some() && line.contains("alice_request.TEXT_INPUT via AliceCapability") {
+                let heard = spotted.take();
+                heard.zip(line_ms(line, tz)).filter(|(heard, sent)| sent - heard <= SPOTTED_REQUEST_MS).map(|(heard, _)| heard)
+            } else {
+                None
+            };
+            if let Some(at_ms) = when
+                && at_ms >= hit_ms.saturating_sub(VOICE_LOOKBACK_MS)
+                && at_ms <= end_ms
+                && let Some(request) = request(line)
+            {
+                steps.push(NativeStep { at_ms, request });
+            }
+        }
+    }
+    steps
 }
 
 fn claim_native(mut steps: Vec<NativeStep>, hit_ms: i64, used: &mut VecDeque<(i64, String)>) -> bool {
@@ -160,10 +242,28 @@ fn claim_native(mut steps: Vec<NativeStep>, hit_ms: i64, used: &mut VecDeque<(i6
     }
 }
 
-fn native_handled(dir: i64, hit_ms: i64) -> bool {
-    let end_ms = jiff::Timestamp::now().as_millisecond();
-    let mut steps = Vec::new();
-    let tz = jiff::tz::TimeZone::system();
+/// Сделала ли этот шаг сама Алиса. `look` ждёт указанное время и отдаёт журнал и текущее время.
+fn native_handled(
+    dir: i64,
+    hit_ms: i64,
+    tz: &jiff::tz::TimeZone,
+    used: &Mutex<VecDeque<(i64, String)>>,
+    mut look: impl FnMut(Duration) -> (String, i64),
+) -> bool {
+    loop {
+        let (log, now) = look(VOICE_POLL);
+        if claim_native(native_steps(&log, dir, hit_ms, now, tz), hit_ms, &mut used.lock().unwrap()) {
+            return true;
+        }
+        let limit = native_coming(&log, dir, hit_ms, now, tz).unwrap_or(0).max(VOICE_GRACE_MS);
+        if now - hit_ms >= limit {
+            return false;
+        }
+    }
+}
+
+fn native_logs() -> String {
+    let mut out = String::new();
     for path in NATIVE_LOGS {
         if let Ok(mut f) = std::fs::File::open(path) {
             let size = f.metadata().map(|m| m.len()).unwrap_or(0);
@@ -171,25 +271,30 @@ fn native_handled(dir: i64, hit_ms: i64) -> bool {
             if f.seek(SeekFrom::Start(size.saturating_sub(64 << 10))).is_ok()
                 && f.take(128 << 10).read_to_end(&mut buf).is_ok()
             {
-                steps.extend(native_steps(&String::from_utf8_lossy(&buf), dir, hit_ms, end_ms, &tz));
+                out.push_str(&String::from_utf8_lossy(&buf));
+                out.push('\n');
             }
         }
     }
-    claim_native(steps, hit_ms, &mut USED_NATIVE.lock().unwrap())
+    out
 }
 
 /// Только для коротких команд распознавателя при музыке. Команды из панели,
 /// ночной режим и громкость голоса ассистента не меняются.
 pub fn voice_step(dir: i64) {
+    note_user_volume_change();
     if is_alarm_vol_active() || !is_alice_available() {
         step_volume(dir);
         return;
     }
     let hit_ms = jiff::Timestamp::now().as_millisecond();
     std::thread::spawn(move || {
-        std::thread::sleep(VOICE_GRACE);
         let word = if dir < 0 { "тише" } else { "громче" };
-        if native_handled(dir, hit_ms) {
+        let native = native_handled(dir, hit_ms, &jiff::tz::TimeZone::system(), &USED_NATIVE, |wait| {
+            std::thread::sleep(wait);
+            (native_logs(), jiff::Timestamp::now().as_millisecond())
+        });
+        if native {
             let mut v = VOL.lock().unwrap();
             if !v.busy {
                 v.set = None;
@@ -235,20 +340,191 @@ pub fn note_step(dir: i64) {
     *LAST_STEP.lock().unwrap() = Some((dir.signum(), Instant::now()));
 }
 
+/// Последний шаг кнопками по 5 %: уровень с половинкой и какой Master он дал.
+static FINE: LazyLock<Mutex<Option<(f64, i64)>>> = LazyLock::new(Mutex::default);
+
+/// Шаг кнопками громкости по 5 % (полуровня: 5, 10, 15 … 100). Возвращает уровень 0.0..10.0.
+/// С Алисой или во время будильника — обычный шаг на целый уровень.
+pub fn step_volume_fine(dir: i64) -> f64 {
+    note_user_volume_change();
+    if is_alarm_vol_active() || is_alice_available() {
+        return step_volume(dir) as f64;
+    }
+    let _write = VOLUME_WRITE.lock().unwrap();
+    // Кнопки жмут подряд: только что выставленному уровню верим без повторного чтения amixer
+    // (каждый запуск amixer на колонке — десятки миллисекунд, а шагов бывает много подряд).
+    let fresh = LIVE_VOL.lock().unwrap().is_some_and(|(_, at)| at.elapsed() < Duration::from_secs(4)) && ducked_level().is_none();
+    let cached = FINE.lock().unwrap().filter(|_| fresh).map(|(level, _)| level);
+    let current = cached.unwrap_or_else(|| {
+        let pct_now = master_percent();
+        FINE.lock().unwrap().filter(|&(_, pct)| Some(pct) == pct_now).map(|(level, _)| level)
+            .unwrap_or_else(|| speaker_volume().unwrap_or(5) as f64)
+    });
+    let next = ((current * 2.0).round() + dir.signum() as f64).clamp(0.0, 20.0) / 2.0;
+    let pct = direct_master_pct_f(next);
+    let applied = match amixer_set_read(&format!("{pct}%")) {
+        Ok(applied) => applied,
+        Err(e) => {
+            log::info!("громкость: {e}");
+            return current;
+        }
+    };
+    let rounded = next.round() as i64;
+    save_volume(rounded);
+    remember_live_level(rounded);
+    *LIVE_VOL.lock().unwrap() = Some((next, Instant::now()));
+    crate::vqe_ctl::set_volume(rounded);
+    *FINE.lock().unwrap() = Some((next, applied.unwrap_or(pct)));
+    log::info!("громкость колонки: {:.0}%", next * 10.0);
+    drop(_write);
+    crate::multiroom::house::on_local_volume_changed((next * 10.0).round() as i64);
+    next
+}
+
+/// Громкость колонки в процентах 0..100 с шагом 5 (None — неизвестна).
+pub fn speaker_percent() -> Option<i64> {
+    let fine = if alarm_active_level().is_some() || ducked_level().is_some() {
+        None
+    } else {
+        let pct_now = master_percent();
+        FINE.lock().unwrap().filter(|&(_, pct)| Some(pct) == pct_now).map(|(level, _)| level)
+    };
+    let level = fine.or_else(|| speaker_volume().map(|l| l as f64))?;
+    Some(((level * 2.0).round() * 5.0) as i64)
+}
+
+/// Громкость колонки в процентах из панели. Без Алисы — точно (шаг 5 %), с Алисой и в будильнике —
+/// по её шкале 0..10. Возвращает выставленный процент.
+pub fn set_volume_percent(pct: i64) -> Result<i64, String> {
+    let applied = apply_volume_percent(pct)?;
+    crate::multiroom::house::on_local_volume_changed(applied);
+    Ok(applied)
+}
+
+fn normalize_volume_percent(pct: i64) -> i64 {
+    (pct.clamp(0, 100) as f64 / 5.0).round() as i64 * 5
+}
+
+/// В ночном режиме входящая синхронизация не должна поднимать громкость этой колонки.
+/// Возвращает текущую громкость, если повышение нужно отклонить; current читается лениво.
+fn sync_raise_blocked(
+    active: bool,
+    dismissed: bool,
+    current: impl FnOnce() -> Option<i64>,
+    target: i64,
+) -> Option<i64> {
+    if !active || dismissed {
+        return None;
+    }
+    let current = current()?;
+    (target > current).then_some(current)
+}
+
+/// Установить громкость без обратного оповещения других колонок (используется синхронизацией).
+/// В активном ночном режиме по громкости повышение игнорируется, понижение применяется.
+pub fn set_volume_percent_from_sync(pct: i64) -> Result<i64, String> {
+    let target = normalize_volume_percent(pct);
+    let active = NIGHT_ACTIVE.get().is_some_and(|night| night());
+    let dismissed = NIGHT_VOLUME.lock().unwrap().dismissed;
+    if let Some(current) = sync_raise_blocked(active, dismissed, speaker_percent, target) {
+        log::debug!("ночной режим: синхронизация {target}% отклонена, остаётся {current}%");
+        return Ok(current);
+    }
+    apply_volume_percent(pct)
+}
+
+fn apply_volume_percent(pct: i64) -> Result<i64, String> {
+    let pct = normalize_volume_percent(pct);
+    let level = pct as f64 / 10.0;
+    let _write = VOLUME_WRITE.lock().unwrap();
+    if is_alarm_vol_active() || is_alice_available() {
+        let lvl = level.round() as i64;
+        apply_volume_level(lvl)?;
+        return Ok(lvl * 10);
+    }
+    let master = direct_master_pct_f(level);
+    amixer_set(&[&format!("{master}%")])?;
+    let rounded = level.round() as i64;
+    save_volume(rounded);
+    remember_live_level(rounded);
+    *LIVE_VOL.lock().unwrap() = Some((level, Instant::now()));
+    crate::vqe_ctl::set_volume(rounded);
+    *FINE.lock().unwrap() = Some((level, master_percent().unwrap_or(master)));
+    log::info!("громкость колонки: {pct}%");
+    Ok(pct)
+}
+
+/// Громкость кольца Orion: дробный уровень 0..10, шкала идёт за пальцем без ступенек.
+/// Без Алисы пишем ALSA Master напрямую, поэтому уровень не округляется до 5 %.
+pub fn set_volume_level_fine(level: f64) -> Result<f64, String> {
+    note_user_volume_change();
+    let level = if level.is_finite() { level.clamp(0.0, 10.0) } else { 0.0 };
+    let _write = VOLUME_WRITE.lock().unwrap();
+    if is_alarm_vol_active() || is_alice_available() {
+        let lvl = level.round() as i64;
+        apply_volume_level(lvl)?;
+        return Ok(lvl as f64);
+    }
+    let master = direct_master_pct_f(level);
+    // Палец шлёт события часто: если Master уже такой же, amixer не дёргаем.
+    let fresh = LIVE_VOL.lock().unwrap().is_some_and(|(_, at)| at.elapsed() < Duration::from_secs(4));
+    let cached = fresh && FINE.lock().unwrap().is_some_and(|(_, pct)| pct == master);
+    let applied = if cached { Some(master) } else { amixer_set_read(&format!("{master}%"))? };
+    let rounded = level.round() as i64;
+    save_volume(rounded);
+    remember_live_level(rounded);
+    *LIVE_VOL.lock().unwrap() = Some((level, Instant::now()));
+    crate::vqe_ctl::set_volume(rounded);
+    *FINE.lock().unwrap() = Some((level, applied.unwrap_or(master)));
+    let pct = (level * 10.0).round() as i64;
+    let mut last = FINE_LOG.lock().unwrap();
+    if *last != Some(pct) {
+        *last = Some(pct);
+        log::info!("громкость колонки: {pct}%");
+    }
+    drop(last);
+    drop(_write);
+    crate::multiroom::house::on_local_volume_changed(pct);
+    Ok(level)
+}
+
+static FINE_LOG: LazyLock<Mutex<Option<i64>>> = LazyLock::new(Mutex::default);
+
+/// Текущая дробная громкость 0..10 (шаг 0.5) — для плавной шкалы на кольце Orion.
+pub fn current_fine_level() -> f64 {
+    let fresh = LIVE_VOL.lock().unwrap().is_some_and(|(_, at)| at.elapsed() < Duration::from_secs(4));
+    let cached = FINE.lock().unwrap().filter(|_| fresh).map(|(level, _)| level);
+    cached.unwrap_or_else(|| {
+        let pct_now = master_percent();
+        FINE.lock().unwrap().filter(|&(_, pct)| Some(pct) == pct_now).map(|(level, _)| level)
+            .unwrap_or_else(|| speaker_volume().unwrap_or(5) as f64)
+    })
+}
+
 /// Шаг громкости колонки на dir (±1). Возвращает новый уровень 0..10.
 pub fn step_volume(dir: i64) -> i64 {
+    note_user_volume_change();
     let _write = VOLUME_WRITE.lock().unwrap();
     let next = (speaker_volume().unwrap_or(5) + dir).clamp(0, 10);
     if let Err(e) = apply_volume_level(next) {
         log::info!("громкость: {e}");
     }
     log::info!("громкость колонки: {next}");
+    drop(_write);
+    crate::multiroom::house::on_local_volume_changed(next * 10);
     next
 }
 
 pub fn update_live_volume(level_0_10: f64) {
     if level_0_10.is_finite() {
-        *LIVE_VOL.lock().unwrap() = Some((level_0_10.clamp(0.0, 10.0), Instant::now()));
+        let clamped = level_0_10.clamp(0.0, 10.0);
+        *LIVE_VOL.lock().unwrap() = Some((clamped, Instant::now()));
+        static LAST_LIVE_PCT: LazyLock<Mutex<Option<i64>>> = LazyLock::new(Mutex::default);
+        let pct = ((clamped * 2.0).round() * 5.0) as i64;
+        let prev = LAST_LIVE_PCT.lock().unwrap().replace(pct);
+        if prev.is_some_and(|old| old != pct) && !VOL.lock().unwrap().busy {
+            crate::multiroom::house::on_local_volume_changed(pct);
+        }
     }
 }
 
@@ -294,6 +570,13 @@ fn current_volume() -> Option<f64> {
     }
     let (v, stamp) = alice_volume_log();
     let pct = master_percent();
+    // Без Алисы её журнал не обновляется: последняя строка так и осталась бы «громкостью»,
+    // и ночной режим каждую минуту убавлял бы уже убавленное.
+    if let Some(level) = own_direct_level(*DIRECT_LEVEL.lock().unwrap(), pct)
+        && !is_alice_available()
+    {
+        return Some(level);
+    }
     let mut st = VOL.lock().unwrap();
     if let Some(own) = st.own.clone() {
         if own_level_holds(&own, pct, &stamp) {
@@ -427,11 +710,81 @@ pub fn parse_volume_line(b: &str) -> (Option<f64>, String) {
     (Some((v * 20.0).round() / 2.0), stamp) // 0.55 → 5.5
 }
 
+fn parse_mini1_arg(arg: &str) -> Result<String, String> {
+    if matches!(arg, "mute" | "unmute") {
+        Ok(arg.to_owned())
+    } else if let Some(pct) = arg.strip_suffix('%').and_then(|n| n.trim().parse::<i64>().ok()) {
+        Ok(crate::mini1::step(pct).to_string())
+    } else {
+        Err("неизвестная команда громкости Мини 1".into())
+    }
+}
+
+fn mini1_set_arg(arg: &str) -> Result<i64, String> {
+    let cmd = parse_mini1_arg(arg)?;
+    crate::mini1::master(Some(&cmd))
+}
+
+fn amixer_bin() -> &'static str {
+    static BIN: OnceLock<&'static str> = OnceLock::new();
+    BIN.get_or_init(|| {
+        ["/system/workdir/bin/amixer", "/usr/bin/amixer", "/bin/amixer"]
+            .into_iter()
+            .find(|p| Path::new(p).is_file())
+            .unwrap_or("amixer")
+    })
+}
+
+fn amixer_cmd(args: &[&str]) -> Command {
+    let mut cmd = Command::new(amixer_bin());
+    cmd.args(args);
+    if Path::new("/system/vendor/quasar/libs").is_dir() || Path::new("/system/vendor/quasar/lib").is_dir() {
+        cmd.env(
+            "LD_LIBRARY_PATH",
+            "/system/vendor/quasar/libs:/system/vendor/quasar/lib:/system/vendor/lib:/usr/lib",
+        );
+    }
+    cmd
+}
+
+fn run_amixer(tail: &[&str]) -> Result<std::process::Output, String> {
+    let mut card0 = Vec::with_capacity(2 + tail.len());
+    card0.extend_from_slice(&["-c", "0"]);
+    card0.extend_from_slice(tail);
+    let first = amixer_cmd(&card0).output();
+    if let Ok(out) = &first
+        && out.status.success()
+    {
+        return first.map_err(|e| e.to_string());
+    }
+    let second = amixer_cmd(tail).output();
+    match second {
+        Ok(out) if out.status.success() => Ok(out),
+        Ok(out) => {
+            let err = String::from_utf8_lossy(&out.stderr);
+            let txt = err.trim();
+            let detail: String = if txt.is_empty() {
+                String::from_utf8_lossy(&out.stdout).trim().chars().take(120).collect()
+            } else {
+                txt.chars().take(120).collect()
+            };
+            Err(if detail.is_empty() {
+                format!("amixer ({}): завершился с {}", amixer_bin(), out.status)
+            } else {
+                format!("amixer ({}, {}): {detail}", amixer_bin(), out.status)
+            })
+        }
+        Err(e) => Err(format!("amixer ({}): {e}", amixer_bin())),
+    }
+}
+
 /// Регулятор Master в процентах.
 fn master_percent() -> Option<i64> {
+    if crate::mini1::has_master() {
+        return crate::mini1::master(None).ok().map(crate::mini1::pct);
+    }
     // -c 0 — сразу карта колонки: без него amixer разбирает весь конфиг ALSA и во время музыки думает 2+ с
-    let out = Command::new("amixer").args(["-c", "0", "sget", "Master"]).output().ok().filter(|o| o.status.success());
-    let out = out.or_else(|| Command::new("amixer").args(["sget", "Master"]).output().ok())?;
+    let out = run_amixer(&["sget", "Master"]).ok()?;
     let s = String::from_utf8_lossy(&out.stdout);
     let i = s.find('[')?;
     let rest = &s[i + 1..];
@@ -441,8 +794,10 @@ fn master_percent() -> Option<i64> {
 
 /// Master и его уровень в дБ: «Playback 140 [55%] [-23.00dB]».
 fn master_state() -> Option<(i64, Option<f64>)> {
-    let out = Command::new("amixer").args(["-c", "0", "sget", "Master"]).output().ok().filter(|o| o.status.success());
-    let out = out.or_else(|| Command::new("amixer").args(["sget", "Master"]).output().ok())?;
+    if crate::mini1::has_master() {
+        return crate::mini1::master(None).ok().map(|s| (crate::mini1::pct(s), None));
+    }
+    let out = run_amixer(&["sget", "Master"]).ok()?;
     parse_master(&String::from_utf8_lossy(&out.stdout))
 }
 
@@ -465,7 +820,8 @@ fn parse_master(s: &str) -> Option<(i64, Option<f64>)> {
 // Убавляем Master, а Джарвис на это время играет мимо softvol (в его slave) и сам
 // умножает голос на прежний уровень Master: музыка тише, голос как был.
 
-const DUCK_DB: f64 = 14.0;
+/// Глубина приглушения по умолчанию, дБ; в настройках `alice_duck_db`.
+pub const DEFAULT_DUCK_DB: f64 = 14.0;
 // softvol по умолчанию: −51…0 дБ линейно по 256 шагам
 const SOFTVOL_MIN_DB: f64 = -51.0;
 
@@ -474,18 +830,31 @@ struct Duck {
     ducked_pct: i64,
     pre_level: f64,
     gain: f64,
+    /// Разговор закончен, громкость плавно возвращается: номер подъёма, чтобы старый не мешал новому.
+    rising: Option<u64>,
 }
 
 static DUCK: Mutex<Option<Duck>> = Mutex::new(None);
 static DUCK_WANTED: OnceLock<Box<dyn Fn() -> bool + Send + Sync>> = OnceLock::new();
+static DUCK_DEPTH: OnceLock<Box<dyn Fn() -> f64 + Send + Sync>> = OnceLock::new();
 
 /// Когда музыку надо приглушить (играет Алиса, а не плеер Джарвиса).
 pub fn set_duck_wanted(f: impl Fn() -> bool + Send + Sync + 'static) {
     let _ = DUCK_WANTED.set(Box::new(f));
 }
 
+/// Насколько убавлять Master (дБ). Читается при каждом приглушении, перезапуск не нужен.
+pub fn set_duck_depth(f: impl Fn() -> f64 + Send + Sync + 'static) {
+    let _ = DUCK_DEPTH.set(Box::new(f));
+}
+
+fn duck_db() -> f64 {
+    DUCK_DEPTH.get().map_or(DEFAULT_DUCK_DB, |depth| depth())
+}
+
+/// Музыка приглушена под разговор. Пока громкость уже возвращается — нет: новый разговор её снова убавит.
 pub fn is_ducked() -> bool {
-    DUCK.lock().unwrap().is_some()
+    DUCK.lock().unwrap().as_ref().is_some_and(|d| d.rising.is_none())
 }
 
 /// Перед голосом Джарвиса: приглушить сразу, чтобы и первый ответ («Да?») шёл мимо Master,
@@ -531,15 +900,36 @@ fn quoted_after<'a>(block: &'a str, key: &str) -> Option<&'a str> {
     Some(&rest[..rest.find('"')?])
 }
 
-fn softvol_slave(conf: &str) -> Option<String> {
+fn softvol_block(conf: &str) -> Option<&str> {
     let default = pcm_block(conf, "default")?;
-    let playback = quoted_after(default, "playback.pcm")?;
-    let vol = pcm_block(conf, playback)?;
+    pcm_block(conf, quoted_after(default, "playback.pcm")?)
+}
+
+/// Нижний край шкалы Master: у Миди в конфигурации −60 дБ, а не −51 по умолчанию.
+fn softvol_min_db(conf: &str) -> f64 {
+    softvol_block(conf)
+        .and_then(|b| b.split_once("min_dB"))
+        .and_then(|(_, v)| v.split_whitespace().next()?.parse::<f64>().ok())
+        .filter(|v| (-120.0..-10.0).contains(v))
+        .unwrap_or(SOFTVOL_MIN_DB)
+}
+
+/// Процент Master, который тише нынешнего на `depth` дБ. Шаг шкалы считаем по самой колонке.
+fn ducked_pct(pct: i64, db: f64, min_db: f64, depth: f64) -> i64 {
+    let step = (db - min_db) / pct.max(1) as f64;
+    if step <= 0.0 { return pct; }
+    ((pct as f64 - depth / step).round() as i64).max(1)
+}
+
+fn softvol_slave(conf: &str) -> Option<String> {
+    let vol = softvol_block(conf)?;
     if !vol.contains("softvol") || !vol.contains("Master") {
         return None;
     }
     let slave = quoted_after(vol, "slave.pcm")?;
-    pcm_block(conf, slave).map(|_| slave.to_string())
+    let block = pcm_block(conf, slave)?;
+    // У Миди за регулятором сразу dmix на 4 канала: моно он не примет, нужен преобразователь.
+    Some(if block.contains("type plug") { slave.to_string() } else { format!("plug:{slave}") })
 }
 
 fn softvol_db(pct: i64) -> f64 {
@@ -564,56 +954,174 @@ pub fn duck_begin() -> bool {
     if is_alarm_vol_active() || is_muted() || bypass_pcm().is_none() {
         return false;
     }
-    if DUCK.lock().unwrap().is_some() {
+    if let Some(d) = DUCK.lock().unwrap().as_mut() {
+        // Позвали снова, пока музыка поднималась: прежний уровень уже известен, просто убавляем.
+        if d.rising.take().is_some() {
+            save_duck_marker(d.pre_pct, d.ducked_pct);
+            let _ = amixer_set(&[&format!("{}%", d.ducked_pct)]);
+        }
         return true;
     }
     let Some((pct, db)) = master_state() else { return false };
     let db = db.unwrap_or_else(|| softvol_db(pct));
-    let ducked_pct = softvol_pct(db - DUCK_DB).max(1);
+    static MIN_DB: OnceLock<f64> = OnceLock::new();
+    let min_db = *MIN_DB.get_or_init(|| softvol_min_db(&std::fs::read_to_string("/etc/asound.conf").unwrap_or_default()));
+    let ducked_pct = ducked_pct(pct, db, min_db, duck_db());
     if ducked_pct >= pct {
         return false;
     }
     let pre_level = speaker_level();
-    *DUCK.lock().unwrap() = Some(Duck { pre_pct: pct, ducked_pct, pre_level, gain: 10f64.powf(db / 20.0) });
+    *DUCK.lock().unwrap() = Some(Duck { pre_pct: pct, ducked_pct, pre_level, gain: 10f64.powf(db / 20.0), rising: None });
+    save_duck_marker(pct, ducked_pct);
     if amixer_set(&[&format!("{ducked_pct}%")]).is_err() {
         *DUCK.lock().unwrap() = None;
+        clear_duck_marker();
         return false;
     }
     if let Some((now, _)) = master_state()
         && let Some(d) = DUCK.lock().unwrap().as_mut()
     {
         d.ducked_pct = now;
+        save_duck_marker(d.pre_pct, now);
     }
     true
 }
 
-/// Вернуть Master. Если громкость за разговор меняли («громче», панель) — оставляем новую.
+// Метка «Master приглушён» в /tmp: если Джарвис упал посреди разговора, при старте вернём громкость.
+fn duck_marker_path() -> std::path::PathBuf {
+    std::env::temp_dir().join("jarvisd-duck-master")
+}
+
+fn save_duck_marker(pre_pct: i64, ducked_pct: i64) {
+    let _ = std::fs::write(duck_marker_path(), format!("{pre_pct} {ducked_pct}"));
+}
+
+fn clear_duck_marker() {
+    let _ = std::fs::remove_file(duck_marker_path());
+}
+
+/// Что вернуть в Master по метке: прежний процент, если сейчас там всё ещё приглушённый.
+/// Если за это время громкость меняли руками, оставляем как есть.
+fn stale_duck_restore(marker: &str, now_pct: i64) -> Option<i64> {
+    let mut it = marker.split_whitespace().map(|v| v.parse::<i64>().ok());
+    let (pre, ducked) = (it.next()??, it.next()??);
+    ((now_pct - ducked).abs() <= 1 && pre > now_pct).then_some(pre.clamp(0, 100))
+}
+
+/// При старте: если прошлый запуск упал приглушённым, не оставлять музыку тихой.
+pub fn recover_stale_duck() {
+    let path = duck_marker_path();
+    let Ok(marker) = std::fs::read_to_string(&path) else { return };
+    let _ = std::fs::remove_file(&path);
+    if is_ducked() {
+        return;
+    }
+    let Some((now, _)) = master_state() else { return };
+    if let Some(pre) = stale_duck_restore(&marker, now) {
+        let _ = amixer_set(&[&format!("{pre}%")]);
+        log::info!("громкость колонки возвращена после прерванного разговора: {now}% → {pre}%");
+    }
+}
+
+/// За сколько музыка возвращается после разговора. Шаг softvol постоянный в дБ, поэтому
+/// равные шаги процентов на слух звучат ровно.
+const DUCK_RISE: Duration = Duration::from_millis(1400);
+const DUCK_RISE_STEP: Duration = Duration::from_millis(50);
+
+/// Уровень Master через `elapsed` после начала подъёма.
+fn rising_pct(from: i64, to: i64, elapsed: Duration) -> i64 {
+    let x = (elapsed.as_secs_f64() / DUCK_RISE.as_secs_f64()).clamp(0.0, 1.0);
+    from + ((to - from) as f64 * x).round() as i64
+}
+
+/// Плавно вернуть музыку после разговора. Сразу возвращается, поднимает фоновый поток.
+/// Кнопка громкости или новый разговор подъём прерывают.
+pub fn duck_release() {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let (from, to) = {
+        let mut duck = DUCK.lock().unwrap();
+        let Some(d) = duck.as_mut().filter(|d| d.rising.is_none()) else { return };
+        d.rising = Some(id);
+        (d.ducked_pct, d.pre_pct)
+    };
+    std::thread::spawn(move || {
+        let start = Instant::now();
+        let mut shown = from;
+        loop {
+            {
+                // Замок держим на весь шаг: новое приглушение не должно попасть между чтением и записью.
+                let mut duck = DUCK.lock().unwrap();
+                if duck.as_ref().is_none_or(|d| d.rising != Some(id)) { return; }
+                let next = rising_pct(from, to, start.elapsed());
+                let changed = master_state().is_none_or(|(now, _)| (now - shown).abs() > 1);
+                if changed || shown == to {
+                    *duck = None;
+                    clear_duck_marker();
+                    return;
+                }
+                if next != shown {
+                    if amixer_set(&[&format!("{next}%")]).is_err() {
+                        let _ = amixer_set(&[&format!("{to}%")]);
+                        *duck = None;
+                        clear_duck_marker();
+                        return;
+                    }
+                    shown = next;
+                    save_duck_marker(to, next);
+                }
+            }
+            std::thread::sleep(DUCK_RISE_STEP);
+        }
+    });
+}
+
+/// Вернуть Master сразу (перед будильником). Если громкость за разговор меняли («громче», панель) — оставляем новую.
 pub fn duck_end() {
     let Some(d) = DUCK.lock().unwrap().take() else { return };
-    if master_state().is_some_and(|(now, _)| (now - d.ducked_pct).abs() <= 1) {
+    clear_duck_marker();
+    if d.rising.is_some() || master_state().is_some_and(|(now, _)| (now - d.ducked_pct).abs() <= 1) {
         let _ = amixer_set(&[&format!("{}%", d.pre_pct)]);
     }
 }
 
-fn amixer_set(args: &[&str]) -> Result<(), String> {
-    let ok = Command::new("amixer")
-        .args(["-c", "0", "sset", "Master"])
-        .args(args)
-        .output()
-        .is_ok_and(|o| o.status.success())
-        || Command::new("amixer")
-            .args(["sset", "Master"])
-            .args(args)
-            .output()
-            .is_ok_and(|o| o.status.success());
-    if ok {
-        Ok(())
-    } else {
-        Err("amixer не смог изменить Master".into())
+/// Выставить Master одним запуском amixer и сразу узнать, какой процент получился
+/// (amixer печатает новое состояние; округление до шага регулятора видно только там).
+fn amixer_set_read(value: &str) -> Result<Option<i64>, String> {
+    if crate::mini1::has_master() {
+        return mini1_set_arg(value).map(|s| Some(crate::mini1::pct(s)));
     }
+    let out = run_amixer(&["sset", "Master", value])?;
+    Ok(parse_master(&String::from_utf8_lossy(&out.stdout)).map(|(pct, _)| pct))
+}
+
+fn amixer_set(args: &[&str]) -> Result<(), String> {
+    if crate::mini1::has_master() {
+        let arg = args.first().copied().ok_or("пустая команда громкости")?;
+        return mini1_set_arg(arg).map(|_| ());
+    }
+    let mut full = Vec::with_capacity(2 + args.len());
+    full.extend_from_slice(&["sset", "Master"]);
+    full.extend_from_slice(args);
+    run_amixer(&full).map(|_| ())
 }
 
 static SAVED_VOLUME: OnceLock<PathBuf> = OnceLock::new();
+/// Последний уровень, который мы сами поставили прямо в микшер (без Алисы), с округлением до целого.
+static DIRECT_LEVEL: Mutex<Option<i64>> = Mutex::new(None);
+
+/// Наш уровень, если Master всё ещё стоит там, куда мы его поставили.
+/// Кнопки ставят и половинки, а запоминается целое, поэтому проверяем и соседние.
+fn own_direct_level(saved: Option<i64>, pct: Option<i64>) -> Option<f64> {
+    let (saved, pct) = (saved? as f64, pct?);
+    [saved, saved - 0.5, saved + 0.5]
+        .into_iter()
+        .filter(|level| (0.0..=10.0).contains(level))
+        .map(|level| (level, (direct_master_pct_f(level) - pct).abs()))
+        .filter(|&(_, off)| off <= 1)
+        .min_by_key(|&(_, off)| off)
+        .map(|(level, _)| level)
+}
 
 /// Без Алисы громкость после перезагрузки никто не восстанавливает: Master стартует на 100%,
 /// то есть на 10. Поэтому сами помним последний уровень и сразу после загрузки ставим его.
@@ -644,6 +1152,7 @@ pub fn restore_saved_volume(data: &Path, alice_expected: bool) {
         }
         return;
     };
+    *DIRECT_LEVEL.lock().unwrap() = Some(level);
     if uptime > 600.0 {
         return;
     }
@@ -677,6 +1186,7 @@ pub fn restore_saved_volume(data: &Path, alice_expected: bool) {
 }
 
 fn save_volume(lvl: i64) {
+    *DIRECT_LEVEL.lock().unwrap() = Some(lvl);
     let Some(path) = SAVED_VOLUME.get() else { return };
     let text = lvl.to_string();
     if std::fs::read_to_string(path).is_ok_and(|old| old.trim() == text) {
@@ -719,13 +1229,35 @@ pub fn set_mute(mute: bool) -> Result<(), String> {
 }
 
 fn apply_mute(mute: bool) -> Result<(), String> {
+    // This is the speaker switch. The microphone has its own hardware latch and VQE control.
+    amixer_set(&[if mute { "mute" } else { "unmute" }])?;
     MUTED.store(mute, Ordering::Release);
-    crate::vqe_ctl::set_mute(mute);
-    amixer_set(&[if mute { "mute" } else { "unmute" }])
+    Ok(())
 }
 
 pub fn is_muted() -> bool {
     MUTED.load(Ordering::Acquire)
+}
+
+pub fn hardware_status() -> serde_json::Value {
+    let mini1 = crate::mini1::has_master();
+    let mini1_step = mini1.then(|| crate::mini1::master(None).ok()).flatten();
+    let master_pct = if mini1 {
+        mini1_step.map(crate::mini1::pct)
+    } else {
+        master_percent()
+    };
+    serde_json::json!({
+        "backend": if mini1 { "mini1-pcm" } else { "amixer" },
+        "mini1_supported": crate::mini1::supported(),
+        "mini1_step": mini1_step,
+        "master_pct": master_pct,
+        "level": speaker_volume(),
+        "percent": speaker_percent(),
+        "muted": is_muted(),
+        "alice": is_alice_available(),
+        "ducked": is_ducked(),
+    })
 }
 
 struct AlarmVol {
@@ -796,6 +1328,26 @@ mod alarm_volume_tests {
         alarm.set_manual_level(8, None);
         assert_eq!(alarm.restore_target(), Some(AlarmVolumeRestore::Alice(4)));
     }
+
+    #[test]
+    fn mini1_direct_fallback_only_fires_when_ipc_is_silent() {
+        assert!(should_fallback_mini1_direct(true, false, false));
+        assert!(!should_fallback_mini1_direct(false, false, false));
+        assert!(!should_fallback_mini1_direct(true, true, false));
+        assert!(!should_fallback_mini1_direct(true, false, true));
+    }
+
+    #[test]
+    fn verified_volume_waiter_propagates_errors() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        {
+            let mut v = VOL.lock().unwrap();
+            v.set = Some(3);
+            v.waiters.push(tx);
+        }
+        finish_with(Err("aliced недоступен".into()));
+        assert_eq!(rx.recv().unwrap(), Err("aliced недоступен".into()));
+    }
 }
 
 static ALARM_VOL: Mutex<Option<AlarmVol>> = Mutex::new(None);
@@ -847,9 +1399,7 @@ fn set_alarm_volume(level: i64) -> Option<Result<(), String>> {
 pub fn alarm_vol_begin(target_level: u8, fade_in_s: u16) -> bool {
     let _write = VOLUME_WRITE.lock().unwrap();
     let target_level = target_level.clamp(1, 10);
-    if is_ducked() {
-        duck_end();
-    }
+    duck_end();
     let existing = {
         let st = ALARM_VOL.lock().unwrap();
         st.as_ref().map(|a| (a.pre_master_pct, a.pre_level, a.pre_muted))
@@ -861,7 +1411,7 @@ pub fn alarm_vol_begin(target_level: u8, fade_in_s: u16) -> bool {
     if pre_muted {
         let _ = apply_mute(false);
     }
-    let start_level = if fade_in_s > 0 { 0.0 } else { f64::from(target_level) };
+    let start_level = alarm_ramp_level(0.0,fade_in_s,target_level);
     let start_pct = direct_master_pct_f(start_level);
     let alice_worker_active = VOL.lock().unwrap().busy;
     let hw_ok = !alice_worker_active && pre_master_pct.is_some() && amixer_set(&[&format!("{start_pct}%")]).is_ok();
@@ -882,7 +1432,8 @@ pub fn alarm_vol_begin(target_level: u8, fade_in_s: u16) -> bool {
         });
         if fade_in_s > 0 {
             log::info!(
-                "будильник: плавная громкость 0 → {target_level} за {fade_in_s} с (Master {start_pct}% → {}%)",
+                "будильник: плавная громкость {start_level} → {target_level} за {} с (Master {start_pct}% → {}%)",
+                if fade_in_s == crate::timers::GENTLE_RAMP_S { 60 } else { fade_in_s },
                 direct_master_pct(i64::from(target_level))
             );
         } else {
@@ -979,6 +1530,7 @@ pub fn alarm_vol_end() {
 pub enum VolumeAction {
     Set(i64),
     Step(i64),
+    StationStep(i64),
     Mute(bool),
 }
 
@@ -993,6 +1545,8 @@ pub fn parse_volume_command(text: &str) -> Option<VolumeAction> {
         .iter()
         .find_map(|suffix| t.strip_suffix(suffix))
         .unwrap_or(t);
+    // An explicit destination overrides the active Bluetooth source.
+    let step = |d| if bare == t { VolumeAction::Step(d) } else { VolumeAction::StationStep(d) };
     if [
         "выключи звук",
         "выруби звук",
@@ -1020,7 +1574,7 @@ pub fn parse_volume_command(text: &str) -> Option<VolumeAction> {
     ]
     .contains(&bare)
     {
-        return Some(VolumeAction::Step(1));
+        return Some(step(1));
     }
     if [
         "тише",
@@ -1033,7 +1587,7 @@ pub fn parse_volume_command(text: &str) -> Option<VolumeAction> {
     ]
     .contains(&bare)
     {
-        return Some(VolumeAction::Step(-1));
+        return Some(step(-1));
     }
     let t = ["поставь ", "установи ", "выставь ", "сделай ", "измени ", "поменяй ",
         "увеличь ", "уменьши ", "прибавь ", "убавь "]
@@ -1071,15 +1625,87 @@ pub fn parse_volume_command(text: &str) -> Option<VolumeAction> {
 /// в панели просто меняют цель. Шаги — «громче»/«тише»: их Алиса выполняет на колонке сама, без облака
 /// и без ответа голосом. Шаг засчитываем по свежей строке журнала или по сдвигу Master.
 pub fn set_alice_volume(lvl: i64) -> Result<(), String> {
+    note_user_volume_change();
+    set_volume_internal(lvl, false, true)
+}
+
+/// Служебная запись громкости (анонс HA, возврат после него): ночной режим не отменяет.
+pub(crate) fn set_alice_volume_quiet(lvl: i64) -> Result<(), String> {
+    set_volume_internal(lvl, false, true)
+}
+
+fn set_volume_internal(lvl: i64, refuse_alarm: bool, sync: bool) -> Result<(), String> {
+    let clamped = lvl.clamp(0, 10);
     let _write = VOLUME_WRITE.lock().unwrap();
-    apply_volume_level(lvl.clamp(0, 10))
+    if refuse_alarm && is_alarm_vol_active() {
+        return Err("громкость сейчас у будильника".into());
+    }
+    apply_volume_level(clamped)?;
+    drop(_write);
+    if sync {
+        crate::multiroom::house::on_local_volume_changed(clamped * 10);
+    }
+    Ok(())
+}
+
+fn mini1_direct_active() -> bool {
+    crate::mini1::has_master() && MINI1_ALICE_DIRECT.load(Ordering::Acquire)
+}
+
+fn should_fallback_mini1_direct(has_mini1_master: bool, log_changed: bool, master_changed: bool) -> bool {
+    has_mini1_master && !log_changed && !master_changed
+}
+
+fn mini1_direct_fallback(lvl: i64) -> Result<i64, String> {
+    set_direct_volume(lvl)?;
+    if !MINI1_ALICE_DIRECT.swap(true, Ordering::AcqRel) {
+        log::info!("громкость: Алиса на Мини 1 не отреагировала на IPC, переключаюсь на прямое управление ALSA Master (mini1-pcm)");
+    }
+    Ok(lvl)
+}
+
+/// Поставить уровень громкости и дождаться подтверждения (для голосового инструмента set_speaker_volume).
+pub fn set_volume_verified(lvl: i64) -> Result<i64, String> {
+    note_user_volume_change();
+    let clamped = lvl.clamp(0, 10);
+    if is_alarm_vol_active() || !is_alice_available() || mini1_direct_active() {
+        let _write = VOLUME_WRITE.lock().unwrap();
+        if let Some(res) = set_alarm_volume(clamped) {
+            res?;
+        } else {
+            set_direct_volume(clamped)?;
+        }
+        drop(_write);
+        crate::multiroom::house::on_local_volume_changed(clamped * 10);
+        return Ok(clamped);
+    }
+    let rx = {
+        let mut v = VOL.lock().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        v.waiters.push(tx);
+        v.set = Some(clamped);
+        v.set_at = Some(Instant::now());
+        let start = !v.busy;
+        v.busy = true;
+        drop(v);
+        crate::vqe_ctl::set_volume(clamped);
+        if start {
+            std::thread::spawn(worker);
+        }
+        rx
+    };
+    let applied = rx
+        .recv_timeout(Duration::from_secs(7))
+        .map_err(|_| "Алиса не подтвердила смену громкости".to_string())??;
+    crate::multiroom::house::on_local_volume_changed(applied * 10);
+    Ok(applied)
 }
 
 fn apply_volume_level(lvl: i64) -> Result<(), String> {
     if let Some(result) = set_alarm_volume(lvl) {
         return result;
     }
-    if is_alice_available() {
+    if is_alice_available() && !mini1_direct_active() {
         queue_alice_volume(lvl);
         return Ok(());
     }
@@ -1109,13 +1735,37 @@ fn finish() -> i64 {
     v.set_at = Some(Instant::now());
     let level = v.set.unwrap_or(0);
     v.own = Some(OwnLevel { level, pct, stamp });
+    for tx in v.waiters.drain(..) {
+        let _ = tx.send(Ok(level));
+    }
     level
+}
+
+fn finish_with(result: Result<i64, String>) {
+    match result {
+        Ok(_) => {
+            finish();
+        }
+        Err(err) => {
+            let mut v = VOL.lock().unwrap();
+            v.busy = false;
+            v.set_at = Some(Instant::now());
+            for tx in v.waiters.drain(..) {
+                let _ = tx.send(Err(err.clone()));
+            }
+        }
+    }
 }
 
 fn worker() {
     let Some(mut cur) = current_volume() else {
-        let lvl = finish();
-        let _ = alice::text(&format!("громкость {lvl}"), true);
+        let lvl = VOL.lock().unwrap().set.unwrap_or(0);
+        let res = match alice::text(&format!("громкость {lvl}"), true) {
+            Ok(()) => Ok(lvl),
+            Err(e) if crate::mini1::has_master() => mini1_direct_fallback(lvl),
+            Err(e) => Err(e),
+        };
+        finish_with(res);
         return;
     };
     for _ in 0..30 {
@@ -1129,7 +1779,12 @@ fn worker() {
         let pct0 = master_percent();
         if let Err(e) = alice::text(word, true) {
             log::info!("громкость: {e}");
-            break;
+            if crate::mini1::has_master() {
+                finish_with(mini1_direct_fallback(lvl));
+            } else {
+                finish_with(Err(e));
+            }
+            return;
         }
         let mut changed = false;
         // до 2 с: журнал — каждые 50 мс, Master — раз в 250 мс, если журнал молчит
@@ -1152,9 +1807,41 @@ fn worker() {
             }
         }
         if !changed {
-            let lvl = finish();
+            let lvl = VOL.lock().unwrap().set.unwrap_or(0);
             log::info!("громкость: шаг «{word}» не сработал — прошу у Алисы «громкость {lvl}»");
-            let _ = alice::text(&format!("громкость {lvl}"), true);
+            let (_, fb_stamp0) = alice_volume_log();
+            let fb_pct0 = master_percent();
+            if let Err(e) = alice::text(&format!("громкость {lvl}"), true) {
+                log::info!("громкость: {e}");
+                if crate::mini1::has_master() {
+                    finish_with(mini1_direct_fallback(lvl));
+                } else {
+                    finish_with(Err(e));
+                }
+                return;
+            }
+            if crate::mini1::has_master() {
+                let target_pct = direct_master_pct(lvl);
+                let (mut log_changed, mut master_changed) = (false, fb_pct0 == Some(target_pct));
+                for _ in 0..15 {
+                    std::thread::sleep(Duration::from_millis(100));
+                    if alice_volume_log().1 != fb_stamp0 {
+                        log_changed = true;
+                        break;
+                    }
+                    if let (Some(p), Some(p0)) = (master_percent(), fb_pct0)
+                        && p != p0
+                    {
+                        master_changed = true;
+                        break;
+                    }
+                }
+                if should_fallback_mini1_direct(true, log_changed, master_changed) {
+                    finish_with(mini1_direct_fallback(lvl));
+                    return;
+                }
+            }
+            finish();
             return;
         }
         if let Some(p) = master_percent() {
@@ -1178,6 +1865,16 @@ const TRIM_STEP: f64 = 2.0;
 pub fn voice_trim(level: f64) -> f64 {
     let cut = (level - TRIM_FROM).max(0.0) * TRIM_STEP;
     10f64.powf(-cut / 20.0)
+}
+
+/// На сколько децибел голос Джарвиса на громкости `level` слышнее, чем на громкости `than`.
+pub fn voice_louder_db(level: f64, than: f64) -> f64 {
+    let db = |level: f64| {
+        let level = level.clamp(0.0, 10.0);
+        let low = (level as usize).min(9);
+        MIDI_DB[low] + (MIDI_DB[low + 1] - MIDI_DB[low]) * (level - low as f64) + 20.0 * voice_trim(level).log10()
+    };
+    db(level) - db(than)
 }
 
 /// Громкость колонки 0..10 для поправки голоса: читается в фоне не чаще раза в 3 с — звук не ждёт amixer.
@@ -1212,28 +1909,132 @@ pub fn speaker_level() -> f64 {
     v.pct.unwrap_or(TRIM_FROM) // ещё не знаем — без поправки
 }
 
-/// Ночью громкость колонки (Алиса, музыка) не выше заданной.
-pub fn night_cap(store: &Store) {
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct NightVolume {
+    restore: Option<i64>,
+    dismissed: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NightVolumeAction {
+    None,
+    Cap { from: i64, to: i64 },
+    Restore { to: i64 },
+}
+
+impl NightVolume {
+    /// Пользователь сам изменил громкость: цель возврата больше не нужна,
+    /// до конца ночного окна ограничение и возврат не применяются.
+    fn dismiss(&mut self) -> bool {
+        let changed = self.restore.take().is_some() | !self.dismissed;
+        self.dismissed = true;
+        changed
+    }
+
+    fn action(&self, night: bool, cap: i64, current: Option<i64>, alarm: bool) -> NightVolumeAction {
+        if alarm {
+            return NightVolumeAction::None;
+        }
+        if night {
+            if self.dismissed {
+                return NightVolumeAction::None;
+            }
+            let Some(current) = current else { return NightVolumeAction::None };
+            if current <= cap {
+                return NightVolumeAction::None;
+            }
+            return NightVolumeAction::Cap { from: current, to: cap };
+        }
+        match self.restore {
+            Some(to) => NightVolumeAction::Restore { to },
+            None => NightVolumeAction::None,
+        }
+    }
+
+    fn sync(
+        &mut self,
+        night: bool,
+        cap: i64,
+        alarm: bool,
+        current: impl Fn() -> Option<i64>,
+        apply: impl FnOnce(i64) -> Result<(), String>,
+    ) -> NightVolumeAction {
+        if !night {
+            self.dismissed = false;
+        }
+        let current = if night && !alarm && !self.dismissed { current() } else { None };
+        let action = self.action(night, cap, current, alarm);
+        match action {
+            NightVolumeAction::None => {}
+            NightVolumeAction::Cap { from, to } => {
+                let remember = self.restore.is_none();
+                match apply(to) {
+                    Ok(()) => {
+                        if remember {
+                            self.restore = Some(from);
+                        }
+                        log::info!("ночной режим: громкость колонки {from} → {to}");
+                    }
+                    Err(e) => log::warn!(
+                        "ночной режим: не удалось ограничить громкость колонки до {to}: {e}"
+                    ),
+                }
+            }
+            NightVolumeAction::Restore { to } => match apply(to) {
+                Ok(()) => {
+                    self.restore = None;
+                    log::info!("ночной режим: громкость колонки возвращена к {to}");
+                }
+                Err(e) => log::warn!(
+                    "ночной режим: не удалось вернуть громкость колонки к {to}: {e}"
+                ),
+            },
+        }
+        action
+    }
+}
+
+static NIGHT_VOLUME: Mutex<NightVolume> = Mutex::new(NightVolume { restore: None, dismissed: false });
+
+/// Активен ли сейчас ночной режим; задаётся в `watch_night`.
+static NIGHT_ACTIVE: OnceLock<Box<dyn Fn() -> bool + Send + Sync>> = OnceLock::new();
+
+/// Явное изменение громкости пользователем на самой колонке. Ночью отменяет
+/// ночной режим по громкости до конца окна; служебные записи его не вызывают.
+/// Должен вызываться до захвата `VOLUME_WRITE`.
+pub fn note_user_volume_change() {
     if is_alarm_vol_active() {
         return;
     }
+    let Some(night) = NIGHT_ACTIVE.get() else { return };
+    if !night() {
+        return;
+    }
+    let changed = NIGHT_VOLUME.lock().unwrap().dismiss();
+    if changed {
+        log::info!("ночной режим: громкость изменена пользователем — ограничение и возврат до конца ночи отключены");
+    }
+}
+
+/// Ночью громкость колонки (Алиса, музыка) не выше заданной; после ночи — возврат
+/// запомненного до первого ограничения уровня. Cap и возврат локальные, без синхронизации.
+pub fn night_cap(store: &Store) {
     let (night, cap) = store.with(|s| (s.is_night(), s.night.speaker));
-    if !night {
-        return;
-    }
-    let Some(v) = speaker_volume() else { return };
-    if v <= cap {
-        return;
-    }
-    if let Err(e) = set_alice_volume(cap) {
-        log::info!("ночной режим: громкость: {e}");
-        return;
-    }
-    log::info!("ночной режим: громкость колонки {v} → {cap}");
+    let mut state = NIGHT_VOLUME.lock().unwrap();
+    let _ = state.sync(
+        night,
+        cap,
+        is_alarm_vol_active(),
+        || speaker_volume(),
+        |lvl| set_volume_internal(lvl, true, false),
+    );
 }
 
 /// Следить за ночью раз в минуту; на переходе день↔ночь перенастроить кольцо.
+/// Синхронизация громкости идёт и днём: так возвращается запомненный уровень.
 pub fn watch_night(store: Store, leds: std::sync::Arc<Leds>) {
+    let night_store = store.clone();
+    let _ = NIGHT_ACTIVE.set(Box::new(move || night_store.is_night()));
     tokio::spawn(async move {
         let mut was = false;
         loop {
@@ -1246,10 +2047,8 @@ pub fn watch_night(store: Store, leds: std::sync::Arc<Leds>) {
                     log::info!("ночной режим: начался ({from}–{to})");
                 }
             }
-            if night {
-                let s = store.clone();
-                let _ = tokio::task::spawn_blocking(move || night_cap(&s)).await;
-            }
+            let s = store.clone();
+            let _ = tokio::task::spawn_blocking(move || night_cap(&s)).await;
             tokio::time::sleep(Duration::from_secs(60)).await;
         }
     });
@@ -1258,6 +2057,56 @@ pub fn watch_night(store: Store, leds: std::sync::Arc<Leds>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn music_rises_smoothly_after_a_dialogue() {
+        let at = |ms| rising_pct(48, 72, Duration::from_millis(ms));
+        assert_eq!((at(0), at(700), at(1400), at(5000)), (48, 60, 72, 72));
+        // Миди: 60 дБ на 100% шкалы. Ни один шаг не громче полутора децибел.
+        for ms in (0..1400).step_by(80) {
+            assert!(((at(ms + 80) - at(ms)) as f64) * 0.6 <= 1.5, "{ms} мс");
+        }
+    }
+
+    // /etc/asound.conf Станции Миди
+    const MIDI_ASOUND: &str = r#"
+pcm.mixer {
+  type dmix
+  ipc_key 1024
+  slave {
+    pcm "hw:0,0"
+    channels 4
+    rate 96000
+
+    buffer_size 15360
+    period_size 1920
+  }
+}
+
+pcm.speakers {
+  type softvol
+  min_dB -60.0
+
+  slave.pcm {
+    type plug
+    slave.pcm "mixer"
+
+    rate_converter "speexrate_medium"
+    route_policy duplicate
+  }
+
+  control {
+    name "Master Playback Volume"
+  }
+}
+
+pcm.!default {
+  type asym
+
+  playback.pcm "speakers"
+  capture.pcm "loopback"
+}
+"#;
 
     // /etc/asound.conf Станции Лайт (прошивка 0.369)
     const LITE_ASOUND: &str = r#"pcm.!default {
@@ -1324,7 +2173,26 @@ pcm.dmix_spk {
         assert_eq!(softvol_pct(-51.0), 0);
         assert!((softvol_db(55) + 22.95).abs() < 0.01);
         // приглушение на 14 дБ с уровня 5 (55%)
-        assert_eq!(softvol_pct(softvol_db(55) - DUCK_DB), 28);
+        assert_eq!(ducked_pct(55, softvol_db(55), SOFTVOL_MIN_DB, DEFAULT_DUCK_DB), 28);
+        // Миди: шкала от −60 дБ, при 72% регулятор показывает −17.68 дБ, при 48% около −31.7
+        assert_eq!(ducked_pct(72, -17.68, -60.0, DEFAULT_DUCK_DB), 48);
+        assert_eq!(ducked_pct(10, -54.0, -60.0, 30.0), 1);
+        assert_eq!(ducked_pct(1, -60.0, -60.0, 14.0), 1);
+        assert_eq!(softvol_min_db(""), SOFTVOL_MIN_DB);
+        assert_eq!(softvol_min_db(MIDI_ASOUND), -60.0);
+        assert_eq!(softvol_min_db(LITE_ASOUND), SOFTVOL_MIN_DB);
+        assert_eq!(softvol_slave(MIDI_ASOUND).as_deref(), Some("plug:mixer"));
+    }
+
+    #[test]
+    fn stale_duck_marker_restores_only_untouched_master() {
+        assert_eq!(stale_duck_restore("55 28", 28), Some(55));
+        assert_eq!(stale_duck_restore("55 28", 29), Some(55));
+        // громкость успели поменять руками — не трогаем
+        assert_eq!(stale_duck_restore("55 28", 40), None);
+        assert_eq!(stale_duck_restore("55 28", 55), None);
+        assert_eq!(stale_duck_restore("мусор", 28), None);
+        assert_eq!(stale_duck_restore("", 28), None);
     }
 
     #[test]
@@ -1344,6 +2212,9 @@ pcm.dmix_spk {
         assert_eq!(master_level_from_pct(55), 5.0);
         assert_eq!(parse_volume_command("сделай погромче"), Some(VolumeAction::Step(1)));
         assert_eq!(parse_volume_command("тише"), Some(VolumeAction::Step(-1)));
+        assert_eq!(parse_volume_command("Джарвис, громче на колонке"), Some(VolumeAction::StationStep(1)));
+        assert_eq!(parse_volume_command("убавь громкость колонки"), Some(VolumeAction::StationStep(-1)));
+        assert_eq!(parse_volume_command("тише на колонке, пожалуйста"), Some(VolumeAction::StationStep(-1)));
         assert_eq!(parse_volume_command("громкость на 7"), Some(VolumeAction::Set(7)));
         assert_eq!(parse_volume_command("громкость пять"), Some(VolumeAction::Set(5)));
         assert_eq!(parse_volume_command("поставь громкость на пять процентов"), Some(VolumeAction::Set(1)));
@@ -1355,6 +2226,25 @@ pcm.dmix_spk {
         assert_eq!(parse_volume_command("выключи звук"), Some(VolumeAction::Mute(true)));
         assert_eq!(parse_volume_command("включи звук"), Some(VolumeAction::Mute(false)));
         assert_eq!(parse_volume_command("почему громкость такая?"), None);
+    }
+
+    #[test]
+    fn gentle_alarm_starts_at_one_and_never_overshoots() {
+        for target in 1..=10u8 {
+            let at = |s| alarm_ramp_level(s, crate::timers::GENTLE_RAMP_S, target);
+            assert_eq!(at(0.0), 1.0);
+            assert_eq!(at(30.0), (1.0 + f64::from(target)) / 2.0);
+            assert_eq!(at(60.0), f64::from(target));
+            assert_eq!(at(200.0), f64::from(target));
+            for i in 1..=300 {
+                let step = at(i as f64 / 5.) - at((i - 1) as f64 / 5.);
+                assert!((0.0..=0.031).contains(&step));
+            }
+        }
+        let preset = crate::timers::DEFAULT_ALARM_FADE_IN_S;
+        let volume = crate::timers::DEFAULT_ALARM_VOLUME;
+        assert_eq!(alarm_ramp_master_pct(0., preset, volume), direct_master_pct(1));
+        assert_eq!(alarm_ramp_level(60., preset, volume), 7.);
     }
 
     #[test]
@@ -1379,6 +2269,313 @@ pcm.dmix_spk {
         assert_eq!(alarm_ramp_master_pct(30.0, 30, 7), 75);
         assert_eq!(alarm_ramp_master_pct(0.0, 0, 8), 85);
     }
+
+    #[test]
+    fn mini1_arg_parser_and_hardware_status_work() {
+        assert_eq!(parse_mini1_arg("mute").as_deref(), Ok("mute"));
+        assert_eq!(parse_mini1_arg("unmute").as_deref(), Ok("unmute"));
+        assert_eq!(parse_mini1_arg("20%").as_deref(), Ok("6"));
+        assert_eq!(parse_mini1_arg("100%").as_deref(), Ok("32"));
+        assert!(parse_mini1_arg("bad").is_err());
+        let st = hardware_status();
+        assert!(st["backend"].is_string());
+        assert!(st["muted"].is_boolean());
+    }
+
+    #[test]
+    fn night_volume_caps_once_then_restores_once() {
+        let mut state = NightVolume::default();
+        let mut applied = Vec::new();
+        let action = state.sync(true, 3, false, || Some(6), |lvl| {
+            applied.push(lvl);
+            Ok(())
+        });
+        assert_eq!(action, NightVolumeAction::Cap { from: 6, to: 3 });
+        assert_eq!(state.restore, Some(6));
+        assert_eq!(applied, vec![3]);
+
+        // Повторная проверка не меняет 3 и не перезаписывает цель.
+        let action = state.sync(true, 3, false, || Some(3), |lvl| {
+            applied.push(lvl);
+            Ok(())
+        });
+        assert_eq!(action, NightVolumeAction::None);
+        assert_eq!(state.restore, Some(6));
+        assert_eq!(applied, vec![3]);
+
+        let action = state.sync(false, 3, false, || Some(3), |lvl| {
+            applied.push(lvl);
+            Ok(())
+        });
+        assert_eq!(action, NightVolumeAction::Restore { to: 6 });
+        assert_eq!(state.restore, None);
+        assert_eq!(applied, vec![3, 6]);
+
+        let action = state.sync(false, 3, false, || Some(6), |lvl| {
+            applied.push(lvl);
+            Ok(())
+        });
+        assert_eq!(action, NightVolumeAction::None);
+        assert_eq!(state.restore, None);
+        assert_eq!(applied, vec![3, 6]);
+    }
+
+    #[test]
+    fn night_volume_leaves_quiet_speaker_alone() {
+        let mut state = NightVolume::default();
+        let mut applied = 0;
+        let action = state.sync(true, 3, false, || Some(2), |_| {
+            applied += 1;
+            Ok(())
+        });
+        assert_eq!(action, NightVolumeAction::None);
+        assert_eq!(state.restore, None);
+        assert_eq!(applied, 0);
+
+        let action = state.sync(
+            true,
+            3,
+            false,
+            || -> Option<i64> { None },
+            |_| -> Result<(), String> { panic!("неизвестную громкость не трогаем") },
+        );
+        assert_eq!(action, NightVolumeAction::None);
+        assert_eq!(state.restore, None);
+    }
+
+    #[test]
+    fn night_volume_user_change_dismisses_until_next_night() {
+        let mut state = NightVolume::default();
+        let mut applied = Vec::new();
+        assert_eq!(
+            state.sync(true, 3, false, || Some(6), |lvl| {
+                applied.push(lvl);
+                Ok(())
+            }),
+            NightVolumeAction::Cap { from: 6, to: 3 }
+        );
+        assert_eq!(state.restore, Some(6));
+
+        // Пользователь сам изменил громкость: цель очищена, до конца ночи ночь не вмешивается.
+        assert!(state.dismiss());
+        assert_eq!(state.restore, None);
+        assert!(state.dismissed);
+        assert_eq!(
+            state.sync(
+                true,
+                3,
+                false,
+                || -> Option<i64> { panic!("после отмены ночь не читает громкость") },
+                |_| -> Result<(), String> { panic!("после отмены ночь не пишет громкость") },
+            ),
+            NightVolumeAction::None
+        );
+
+        // День сбрасывает отмену, возвращать нечего.
+        assert_eq!(
+            state.sync(
+                false,
+                3,
+                false,
+                || -> Option<i64> { panic!("день не читает громкость") },
+                |_| -> Result<(), String> { panic!("возвращать нечего") },
+            ),
+            NightVolumeAction::None
+        );
+        assert!(!state.dismissed);
+        assert_eq!(state.restore, None);
+
+        // Следующей ночью режим снова ограничивает и запоминает уровень 5.
+        assert_eq!(
+            state.sync(true, 3, false, || Some(5), |lvl| {
+                applied.push(lvl);
+                Ok(())
+            }),
+            NightVolumeAction::Cap { from: 5, to: 3 }
+        );
+        assert_eq!(state.restore, Some(5));
+        assert_eq!(applied, vec![3, 3]);
+    }
+
+    #[test]
+    fn night_volume_user_change_before_first_cap() {
+        let mut state = NightVolume::default();
+        // Пользователь изменил громкость до первой минутной проверки.
+        assert!(state.dismiss());
+        assert!(state.dismissed);
+        assert_eq!(state.restore, None);
+
+        // Ночь не ограничивает до конца окна.
+        assert_eq!(
+            state.sync(
+                true,
+                3,
+                false,
+                || -> Option<i64> { panic!("после отмены ночь не читает громкость") },
+                |_| -> Result<(), String> { panic!("после отмены ночь не пишет громкость") },
+            ),
+            NightVolumeAction::None
+        );
+
+        // День сбрасывает отмену.
+        assert_eq!(
+            state.sync(
+                false,
+                3,
+                false,
+                || -> Option<i64> { panic!("день не читает громкость") },
+                |_| -> Result<(), String> { panic!("возвращать нечего") },
+            ),
+            NightVolumeAction::None
+        );
+        assert!(!state.dismissed);
+
+        // Следующей ночью снова ограничивает и запоминает.
+        let mut applied = Vec::new();
+        assert_eq!(
+            state.sync(true, 3, false, || Some(6), |lvl| {
+                applied.push(lvl);
+                Ok(())
+            }),
+            NightVolumeAction::Cap { from: 6, to: 3 }
+        );
+        assert_eq!(state.restore, Some(6));
+        assert_eq!(applied, vec![3]);
+    }
+
+    #[test]
+    fn night_volume_dismiss_is_idempotent() {
+        let mut state = NightVolume::default();
+        assert!(state.dismiss());
+        assert!(!state.dismiss());
+        assert!(state.dismissed);
+        assert_eq!(state.restore, None);
+
+        // Повторная отмена при сохранённой цели чистит её и сообщает об изменении.
+        state.restore = Some(6);
+        assert!(state.dismiss());
+        assert_eq!(state.restore, None);
+        assert!(state.dismissed);
+        assert!(!state.dismiss());
+    }
+
+    #[test]
+    fn sync_raise_blocked_checks_raise_and_night_state() {
+        let never = || -> Option<i64> { panic!("current не читается, когда ночь не блокирует") };
+        // Неактивный ночной режим и отмена ночи: current не читается, sync применяется.
+        assert_eq!(sync_raise_blocked(false, false, never, 60), None);
+        assert_eq!(sync_raise_blocked(true, true, never, 60), None);
+        assert_eq!(sync_raise_blocked(false, true, never, 60), None);
+        // Активный ночной режим: повышение отклоняется с возвратом текущей громкости.
+        assert_eq!(sync_raise_blocked(true, false, || Some(30), 60), Some(30));
+        assert_eq!(sync_raise_blocked(true, false, || Some(30), 20), None);
+        assert_eq!(sync_raise_blocked(true, false, || Some(30), 30), None);
+        // Текущая громкость неизвестна: не блокируем.
+        assert_eq!(sync_raise_blocked(true, false, || None, 60), None);
+    }
+
+    #[test]
+    fn night_volume_alarm_defers_cap_and_restore() {
+        let mut state = NightVolume::default();
+        // При активном будильнике не снижаем и не запоминаем.
+        assert_eq!(
+            state.sync(
+                true,
+                3,
+                true,
+                || -> Option<i64> { panic!("при будильнике не читаем громкость") },
+                |_| -> Result<(), String> { panic!("при будильнике не пишем громкость") },
+            ),
+            NightVolumeAction::None
+        );
+        assert_eq!(state.restore, None);
+
+        assert_eq!(
+            state.sync(true, 3, false, || Some(6), |lvl| {
+                assert_eq!(lvl, 3);
+                Ok(())
+            }),
+            NightVolumeAction::Cap { from: 6, to: 3 }
+        );
+        assert_eq!(state.restore, Some(6));
+
+        // Ночь закончилась при активном будильнике: цель сохранена.
+        assert_eq!(
+            state.sync(
+                false,
+                3,
+                true,
+                || -> Option<i64> { panic!("день не читает громкость") },
+                |_| -> Result<(), String> { panic!("при будильнике не пишем громкость") },
+            ),
+            NightVolumeAction::None
+        );
+        assert_eq!(state.restore, Some(6));
+
+        // Будильник завершился: следующая проверка возвращает цель.
+        assert_eq!(
+            state.sync(false, 3, false, || Some(3), |lvl| {
+                assert_eq!(lvl, 6);
+                Ok(())
+            }),
+            NightVolumeAction::Restore { to: 6 }
+        );
+        assert_eq!(state.restore, None);
+    }
+
+    #[test]
+    fn night_volume_restore_error_keeps_target_and_retries() {
+        let mut state = NightVolume { restore: Some(6), dismissed: false };
+        let mut applied = Vec::new();
+        let action = state.sync(
+            false,
+            3,
+            false,
+            || -> Option<i64> { panic!("день не читает громкость") },
+            |lvl| {
+                applied.push(lvl);
+                Err("amixer: нет связи".into())
+            },
+        );
+        assert_eq!(action, NightVolumeAction::Restore { to: 6 });
+        assert_eq!(state.restore, Some(6));
+        assert_eq!(applied, vec![6]);
+
+        let action = state.sync(
+            false,
+            3,
+            false,
+            || -> Option<i64> { panic!("день не читает громкость") },
+            |lvl| {
+                applied.push(lvl);
+                Ok(())
+            },
+        );
+        assert_eq!(action, NightVolumeAction::Restore { to: 6 });
+        assert_eq!(state.restore, None);
+        assert_eq!(applied, vec![6, 6]);
+    }
+
+    #[test]
+    fn night_volume_cap_error_does_not_save_target() {
+        let mut state = NightVolume::default();
+        let mut applied = Vec::new();
+        let action = state.sync(true, 3, false, || Some(6), |lvl| {
+            applied.push(lvl);
+            Err("amixer: нет связи".into())
+        });
+        assert_eq!(action, NightVolumeAction::Cap { from: 6, to: 3 });
+        assert_eq!(state.restore, None);
+        assert_eq!(applied, vec![3]);
+
+        let action = state.sync(true, 3, false, || Some(6), |lvl| {
+            applied.push(lvl);
+            Ok(())
+        });
+        assert_eq!(action, NightVolumeAction::Cap { from: 6, to: 3 });
+        assert_eq!(state.restore, Some(6));
+        assert_eq!(applied, vec![3, 3]);
+    }
 }
 
 #[cfg(test)]
@@ -1393,6 +2590,20 @@ mod voice_step_tests {
         assert!(stamp_ms_before("2026-12-09 22:40:01.512", boot_ms, &tz));
         assert!(!stamp_ms_before("2026-12-10 12:13:22.272", boot_ms, &tz));
         assert!(!stamp_ms_before("", boot_ms, &tz));
+    }
+
+    #[test]
+    fn direct_level_is_read_from_the_mixer_not_from_alices_old_log() {
+        // Ночной режим поставил 3: следующая проверка должна увидеть 3, что бы ни осталось в журнале Алисы.
+        for level in 0..=10 {
+            assert_eq!(own_direct_level(Some(level), Some(direct_master_pct(level))), Some(level as f64));
+        }
+        // Кнопка поставила 5,5, запомнилось 6.
+        assert_eq!(own_direct_level(Some(6), Some(direct_master_pct_f(5.5))), Some(5.5));
+        // Master сдвинул кто-то другой, или мы ещё ничего не ставили: сами уровень не знаем.
+        assert_eq!(own_direct_level(Some(3), Some(100)), None);
+        assert_eq!(own_direct_level(None, Some(35)), None);
+        assert_eq!(own_direct_level(Some(3), None), None);
     }
 
     #[test]
@@ -1425,6 +2636,40 @@ mod voice_step_tests {
         let hit = ms("2026-11-27T13:48:07.071Z");
         assert_eq!(events(&earlier, -1, hit).len(), 1);
     }
+    // Настоящий журнал Миди из #300: шаг Алисы записан через 609 мс после фразы.
+    const SPOTTED: &str = "\
+[2026-12-26 21:20:20.632] [sdk] [info] [command_spotter_capability.cpp:309] Command phrase spotted: тише
+[2026-12-26 21:20:20.636] [sdk] [info] [directive_sequencer.cpp:758] routeDirective (xx99f06981)alice_request.TEXT_INPUT via AliceCapability, vins=c10bae8b-0649
+[2026-12-26 21:20:20.645] [info] [fast_command_classifier.cpp:97] Parsed frames=[personal_assistant.scenarios.sound.quiter]
+";
+    const STEPPED: &str = "\
+[2026-12-26 21:20:21.241] [sdk] [info] [directive_sequencer.cpp:758] routeDirective (xx4f51345e)sound_quiter.command via VolumeCapability, vins=c10bae8b-0649
+[2026-12-26 21:20:21.246] [sdk] [info] [directive_sequencer.cpp:758] routeDirective (xx0af054c9)alice_request.TEXT_INPUT via AliceCapability, vins=jarvis-1798320021129780809
+";
+    #[test]
+    fn phrase_spotted_by_alice_counts_before_her_volume_step() {
+        let hit = ms("2026-12-26T21:20:20.729Z");
+        assert_eq!(events(SPOTTED, -1, hit), [NativeStep { at_ms: ms("2026-12-26T21:20:20.632Z"), request: "c10bae8b-0649".into() }]);
+        // Не та команда, и запрос самого Джарвиса Алиса не «услышала».
+        assert!(events(SPOTTED, 1, hit).is_empty());
+        let ours = SPOTTED.replace("c10bae8b-0649", "jarvis-1");
+        assert!(events(&ours, -1, hit).is_empty());
+        // Запрос ещё не записан: решаем на следующей проверке.
+        assert!(events(SPOTTED.lines().next().unwrap(), -1, hit).is_empty());
+        // «Сделай потише» через секунду после обычного разговора не приклеивается к чужому запросу.
+        let far = SPOTTED.replace("21:20:20.636", "21:20:22.900");
+        assert!(native_steps(&far, -1, hit, hit + 5_000, &jiff::tz::TimeZone::UTC).is_empty());
+    }
+    #[test]
+    fn one_phrase_in_both_log_lines_is_one_step() {
+        let log = format!("{SPOTTED}{STEPPED}");
+        let hit = ms("2026-12-26T21:20:20.729Z");
+        let steps = || native_steps(&log, -1, hit, hit + 900, &jiff::tz::TimeZone::UTC);
+        assert_eq!(steps().len(), 2);
+        let mut used = VecDeque::new();
+        assert!(claim_native(steps(), hit, &mut used));
+        assert!(!claim_native(steps(), hit + 100, &mut used));
+    }
     #[test]
     fn ignores_jarvis_wrong_direction_and_stale_events() {
         let hit = ms("2026-11-27T13:48:07.100Z");
@@ -1446,5 +2691,80 @@ mod voice_step_tests {
         assert!(!claim_native(events(&log, -1, hit + 200), hit + 200, &mut used));
         let next = line("13:48:07.300", "sound_quiter.command", "native-2");
         assert!(claim_native(events(&(log + &next), -1, hit + 200), hit + 200, &mut used));
+    }
+
+    /// Чем кончилось ожидание и сколько оно длилось.
+    fn waited(log: &str, dir: i64, hit: i64, used: &Mutex<VecDeque<(i64, String)>>) -> (bool, i64) {
+        let mut now = hit;
+        let native = native_handled(dir, hit, &jiff::tz::TimeZone::UTC, used, |wait| {
+            now += wait.as_millis() as i64;
+            (log.to_owned(), now)
+        });
+        (native, now - hit)
+    }
+
+    #[test]
+    fn waits_for_alice_when_she_heard_the_command_too() {
+        // Журнал Миди из #300: «тише» услышали оба, громкость Алиса меняет через 0,6 с.
+        let heard = "[2026-12-26 21:20:20.632] [sdk] [info] [command_spotter_capability.cpp:309] Command phrase spotted: тише\n\
+            [2026-12-26 21:20:20.636] [sdk] [info] [directive_sequencer.cpp:758] routeDirective (xx99f06981)alice_request.TEXT_INPUT via AliceCapability, vins=c10bae8b\n\
+            [2026-12-26 21:20:20.645] [info] [fast_command_classifier.cpp:97] Parsed frames=[personal_assistant.scenarios.sound.quiter]\n";
+        let step = "[2026-12-26 21:20:21.241] [sdk] [info] [directive_sequencer.cpp:758] routeDirective (xx4f51345e)sound_quiter.command via VolumeCapability, vins=c10bae8b\n";
+        let hit = ms("2026-12-26T21:20:20.729Z");
+        let used = Mutex::default();
+        let log = format!("{heard}{step}");
+        // Её запрос уже ушёл: шаг за ней, самой громкости ждать не нужно.
+        assert_eq!(waited(&log, -1, hit, &used), (true, 100));
+        // Услышала, но ни о чём не попросила: шаг наш, хоть и позже.
+        let silent: String = heard.lines().filter(|l| !l.contains("TEXT_INPUT")).map(|l| format!("{l}\n")).collect();
+        assert_eq!(waited(&silent, -1, hit, &used), (false, NATIVE_WAIT_MS));
+        // Не слышала совсем, просили другое или это было давно: ждать нечего.
+        assert_eq!(waited("", -1, hit, &used), (false, VOICE_GRACE_MS));
+        assert_eq!(waited(heard, 1, hit, &used), (false, VOICE_GRACE_MS));
+        assert_eq!(waited(heard, -1, hit + 5_000, &used), (false, VOICE_GRACE_MS));
+        // Второе «тише» подряд: прошлый шаг Алисы за него не считается.
+        let again = hit + 900;
+        let next = "[2026-12-26 21:20:21.540] [sdk] [info] Command phrase spotted: тише\n\
+            [2026-12-26 21:20:22.150] [sdk] [info] routeDirective (xx1)sound_quiter.command via VolumeCapability, vins=c10bae8c\n";
+        assert_eq!(waited(&format!("{log}{next}"), -1, again, &used), (true, 600));
+        assert_eq!(waited(&log, -1, again, &used), (false, VOICE_GRACE_MS));
+    }
+
+    #[test]
+    fn alice_called_by_name_finishes_listening_first() {
+        // «Алиса, громче» на Мини 2: распознаватель слышит слово раньше, чем она дослушала фразу.
+        let name = "[2026-12-27 16:00:06.618] [sdk] [info] [alice_capability.cpp:604] onPhraseSpotted: алиса {}\n";
+        let step = "[2026-12-27 16:00:09.859] [sdk] [info] [directive_sequencer.cpp:758] routeDirective (xx05ea0009)sound_set_level.activation via VolumeCapability, vins=native\n";
+        let hit = ms("2026-12-27T16:00:07.900Z");
+        let log = format!("{name}{step}");
+        assert_eq!(waited(&log, 1, hit, &Mutex::default()), (true, 2_000));
+        // Отвечает медленно: на Мини 2 от имени до громкости бывало и 4,8 с.
+        let slow = format!("{name}{}", step.replace("16:00:09.859", "16:00:11.413"));
+        assert_eq!(waited(&slow, 1, hit, &Mutex::default()), (true, 3_600));
+        assert_eq!(waited(name, 1, hit, &Mutex::default()), (false, NAME_WAIT_MS));
+        // Готовый уровень, который поставили мы сами, её шагом не считается.
+        let ours = log.replace("vins=native", "vins=jarvis-1");
+        assert_eq!(waited(&ours, 1, hit, &Mutex::default()), (false, NAME_WAIT_MS));
+        // Имя звучало давно и к этому «громче» не относится.
+        assert_eq!(waited(&log, 1, hit + 10_000, &Mutex::default()), (false, VOICE_GRACE_MS));
+    }
+
+    #[test]
+    fn proc_net_tcp_detects_listening_port() {
+        let hdr = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n";
+        let ipv4_loop = format!("{hdr}   0: 0100007F:2693 00000000:0000 0A 00000000:00000000 00:00000000 00000000 0 0 100\n");
+        let ipv4_any = format!("{hdr}   0: 00000000:2693 00000000:0000 0A 00000000:00000000 00:00000000 00000000 0 0 101\n");
+        let ipv6_loop = format!("{hdr}   0: 00000000000000000000000001000000:2693 00000000000000000000000000000000:0000 0A 00000000:00000000 00:00000000 00000000 0 0 102\n");
+        let established = format!("{hdr}   0: 0100007F:2693 0100007F:C123 01 00000000:00000000 00:00000000 00000000 0 0 103\n");
+        let time_wait = format!("{hdr}   0: 0100007F:2693 0100007F:C124 06 00000000:00000000 00:00000000 00000000 0 0 104\n");
+        let other_port = format!("{hdr}   0: 0100007F:2694 00000000:0000 0A 00000000:00000000 00:00000000 00000000 0 0 105\n");
+
+        assert!(proc_net_has_listener(&ipv4_loop, 9875));
+        assert!(proc_net_has_listener(&ipv4_any, 9875));
+        assert!(proc_net_has_listener(&ipv6_loop, 9875));
+        assert!(!proc_net_has_listener(&established, 9875));
+        assert!(!proc_net_has_listener(&time_wait, 9875));
+        assert!(!proc_net_has_listener(&other_port, 9875));
+        assert!(!proc_net_has_listener(hdr, 9875));
     }
 }

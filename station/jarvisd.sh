@@ -17,6 +17,8 @@ CTL_SOCK=$RUN/vqe.ctl
 EMPTY_LAUNCH=$RUN/empty-launch.json
 LOG=$RUN/jarvisd.log
 INIT=/etc/init.d/S98jarvisd
+CLOCK_DAT=/data/quasar/data/clock_display_settings.dat
+CLOCK_BAK=$D/clock_display_settings.dat.bak
 
 mounted() { grep -q " $1 " /proc/mounts; }
 running() { [ -f "$1" ] && kill -0 "$(cat "$1")" 2>/dev/null; }
@@ -28,12 +30,122 @@ no_alice_on() {
         printf '{}\n' > "$EMPTY_LAUNCH"
         mount --bind "$EMPTY_LAUNCH" "$LAUNCH"
     fi
-    if ! running "$VQE_PID" && [ -x "$D/jarvis-vqe" ]; then
-        LD_LIBRARY_PATH="/system/vendor/quasar/libs${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
-        start-stop-daemon -S -b -m -p "$VQE_PID" -x "$D/jarvis-vqe" -- \
-            --mic-sock "$RUN/mic.sock" --raw-sock "$RAW_SOCK" --ctl-sock "$CTL_SOCK" \
-            >>"$LOG" 2>&1
+    start_vqe
+}
+
+start_vqe() {
+    [ -x "$D/jarvis-vqe" ] || return 1
+    running "$VQE_PID" && return 0
+    rm -f "$VQE_PID" "$CTL_SOCK" "$RUN/mic.sock.seen"
+    LD_LIBRARY_PATH="/system/vendor/quasar/libs:/system/vendor/quasar/lib:/system/vendor/lib:/usr/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
+    start-stop-daemon -S -b -m -p "$VQE_PID" -x "$D/jarvis-vqe" -- \
+        --mic-sock "$RUN/mic.sock" --raw-sock "$RAW_SOCK" --ctl-sock "$CTL_SOCK" --log "$LOG" "$@" \
+        >>"$LOG" 2>&1
+}
+
+# Не посылаем сигнал по одному только pid-файлу: PID мог достаться другой программе.
+vqe_owned() {
+    case "$1" in ''|*[!0-9]*|0|1) return 1 ;; esac
+    vqe_exe=$(readlink "/proc/$1/exe" 2>/dev/null) || return 1
+    [ "$vqe_exe" = "$vqe_path" ] || [ "$vqe_exe" = "$vqe_path (deleted)" ]
+}
+
+vqe_allowed() {
+    [ -f "$NO_ALICE" ] && [ -x "$D/jarvis-vqe" ] && [ ! -f "$D/disabled" ] &&
+        [ ! -f "$D/no-mic" ] && ! pidof maind >/dev/null 2>&1
+}
+
+ensure_vqe() {
+    vqe_allowed || return 0
+    vqe_path=$(readlink -f "$D/jarvis-vqe") || return 1
+    vqe_pid=$(cat "$VQE_PID" 2>/dev/null)
+    if vqe_owned "$vqe_pid"; then
+        case "$1" in
+            refresh) [ "$vqe_exe" != "$vqe_path" ] || return 0 ;;
+            restart|raw) ;;
+            *) return 0 ;;
+        esac
+        echo "$(date) jarvis-vqe: перезапуск ($1)" >>"$LOG"
+        kill "$vqe_pid" 2>/dev/null
+        i=0
+        while vqe_owned "$vqe_pid" && [ "$i" -lt 10 ]; do sleep 0.2; i=$((i + 1)); done
+        if vqe_owned "$vqe_pid"; then
+            kill -9 "$vqe_pid" 2>/dev/null
+            sleep 0.2
+            vqe_owned "$vqe_pid" && return 1
+        fi
     fi
+    vqe_allowed || return 0
+    # Не дублируем захват, если служба успела запуститься во время переключения.
+    pidof jarvis-vqe >/dev/null 2>&1 && return 0
+    rm -f "$VQE_PID"
+    if [ "$1" = raw ]; then start_vqe --raw-only; else start_vqe; fi
+}
+
+# Остановить quasar. quasar_launcher / quasar_launcher2 держат профиль запуска открытым:
+# пока они живы, подменённый профиль не снять (umount: Device or resource busy).
+stop_quasar() {
+    killall quasar_launcher2 quasar_launcher 2>/dev/null
+    killall mediad maind 2>/dev/null
+    i=0
+    while pidof maind >/dev/null 2>&1 && [ "$i" -lt 20 ]; do sleep 0.5; i=$((i + 1)); done
+    killall -9 maind mediad 2>/dev/null
+    i=0
+    while (pidof quasar_launcher2 >/dev/null 2>&1 || pidof quasar_launcher >/dev/null 2>&1) && [ "$i" -lt 10 ]; do
+        sleep 0.5
+        i=$((i + 1))
+    done
+    killall -9 quasar_launcher2 quasar_launcher 2>/dev/null
+    sleep 1
+}
+
+start_quasar() {
+    start-stop-daemon -S -b -x /system/vendor/quasar/run.sh
+}
+
+# Снять все подмены профиля запуска; quasar к этому моменту должен быть остановлен.
+unmount_launch() {
+    i=0
+    while mounted "$LAUNCH" && [ "$i" -lt 5 ]; do
+        umount "$LAUNCH" 2>>"$LOG" || { sleep 1; i=$((i + 1)); }
+    done
+    ! mounted "$LAUNCH"
+}
+
+empty_launch() {
+    unmount_launch
+    printf '{}\n' > "$EMPTY_LAUNCH"
+    mount --bind "$EMPTY_LAUNCH" "$LAUNCH"
+}
+
+# Применить флаг no-alice сразу, без перезагрузки колонки: перезапускаем Алису и Джарвиса.
+apply_mode() {
+    sleep 1 # ответ панели успевает уйти до остановки ядра
+    stop
+    if [ -f "$NO_ALICE" ] && [ -x "$D/jarvis-vqe" ]; then
+        echo "$(date) no-alice: выключаю Алису без перезагрузки" >>"$LOG"
+        stop_quasar
+        empty_launch
+        [ -x /system/vendor/quasar/run.sh ] && start_quasar
+    else
+        echo "$(date) no-alice: возвращаю Алису без перезагрузки" >>"$LOG"
+        stop_quasar
+        unmount_launch || echo "$(date) no-alice: не снялся пустой профиль Алисы" >>"$LOG"
+        mic_on
+        [ -x /system/vendor/quasar/run.sh ] && start_quasar
+    fi
+    start
+}
+
+# Отдать дисплей часов Джарвису до запуска Алисы на Миди, сохранив бэкап настроек.
+midi_clock_handover() {
+    [ -f /sys/class/leds/cucumber:sync:clock-0/brightness ] || return 0
+    [ -f "$CLOCK_DAT" ] || return 0
+    pidof maind >/dev/null 2>&1 && return 0
+    grep -qE '"(isClockOn|clockEnabled)"[[:space:]]*:[[:space:]]*true' "$CLOCK_DAT" 2>/dev/null || return 0
+    [ -f "$CLOCK_BAK" ] || cp "$CLOCK_DAT" "$CLOCK_BAK" 2>/dev/null
+    printf '{"brightness":0.6,"clockEnabled":false,"isClockOn":false,"showClockDuringDnd":false}\n' > "$CLOCK_DAT.tmp" &&
+        mv "$CLOCK_DAT.tmp" "$CLOCK_DAT"
 }
 
 mic_on() {
@@ -46,6 +158,7 @@ mic_on() {
         fi
         echo "no-alice: нет jarvis-vqe, оставляю микрофон через Алису" >>"$LOG"
     fi
+    midi_clock_handover
     # профиль запуска Алисы с нашим vqe_tap.so; если не получилось — Джарвис работает без микрофона
     [ -f "$D/no-mic" ] && return 0
     mounted "$LAUNCH" && return 0
@@ -182,6 +295,13 @@ case "$1" in
 boot)
     [ -f "$D/disabled" ] && exit 0
     mkdir -p "$RUN"
+    # Автозапуск Джарвиса оказался позже Алисы: выключаем её сейчас, иначе флаг не действует.
+    if [ -f "$NO_ALICE" ] && [ -x "$D/jarvis-vqe" ] && pidof maind >/dev/null 2>&1; then
+        echo "$(date) no-alice: Алиса запустилась раньше Джарвиса — перезапускаю её без профиля" >>"$LOG"
+        stop_quasar
+        empty_launch
+        start_quasar
+    fi
     mic_on
     start
     ;;
@@ -193,6 +313,15 @@ stop)
     [ -s "$LOG" ] && tail -c 524288 "$LOG" > "$D/jarvisd.prev.log" 2>/dev/null && sync
     ;;
 restart) stop; start ;;
+reboot)
+    # Штатная перезагрузка иногда зависает на остановке служб: колонка остаётся включённой
+    # без Джарвиса. Через 30 с перезагружаем принудительно.
+    sync
+    reboot &
+    sleep 30
+    sync
+    reboot -f
+    ;;
 no-alice)
     case "$2" in
     on)
@@ -206,8 +335,12 @@ no-alice)
     status|"")
         [ -f "$NO_ALICE" ] && echo "on" || echo "off"
         ;;
+    apply)
+        mkdir -p "$RUN"
+        apply_mode
+        ;;
     *)
-        echo "usage: $0 no-alice on|off|status"
+        echo "usage: $0 no-alice on|off|status|apply"
         exit 2
         ;;
     esac
@@ -219,16 +352,24 @@ status)
     echo "микрофон: $(mic_state)"
     echo "автозапуск: $([ -f "$D/disabled" ] && echo выключен || echo включён)"
     ;;
+ensure-vqe)
+    mkdir -p "$RUN"
+    ensure_vqe "$2"
+    ;;
 uninstall)
     stop
+    [ -f "$CLOCK_BAK" ] && mv "$CLOCK_BAK" "$CLOCK_DAT" 2>/dev/null
     touch "$D/disabled"
     while mounted "$LAUNCH"; do umount "$LAUNCH" || break; done
     mount -o remount,rw / 2>/dev/null
     rm -f "$INIT" /etc/init.d/S96jarvisd
     mount -o remount,ro / 2>/dev/null
+    if [ -x "$D/jarvisd" ] && "$D/jarvisd" core-info 2>/dev/null | grep -q '"dns_filter":true'; then
+        "$D/jarvisd" dns-restore-hook "$D" || true
+    fi
     rm -rf "$D" "$RUN"
     sync
     reboot
     ;;
-*) echo "usage: $0 boot|start|stop|restart|no-alice|status|uninstall"; exit 2 ;;
+*) echo "usage: $0 boot|start|stop|restart|reboot|no-alice|status|uninstall"; exit 2 ;;
 esac

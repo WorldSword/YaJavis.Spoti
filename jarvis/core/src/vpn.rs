@@ -38,6 +38,7 @@ struct St {
     tun: Option<Tunnel>,
     err: String,
     cleared: bool,
+    removed: bool,
 }
 
 pub struct Proxy {
@@ -78,6 +79,9 @@ impl Proxy {
         if st.link != link {
             return Route::Blocked("VPN применяет настройки".into());
         }
+        if st.removed {
+            return Route::Direct;
+        }
         match &st.tun {
             Some(t) => Route::Tunnel(t.clone()),
             None => Route::Blocked(if st.err.is_empty() {
@@ -95,6 +99,11 @@ impl Proxy {
             Route::Tunnel(t) => json!({"socks": t.socks, "user": t.user, "pass": t.pass, "udp":t.udp}),
             Route::Blocked(why) => json!({"error": why}),
         }
+    }
+
+    /// Плагин VPN удалён, сервисы ходят напрямую.
+    pub fn removed(&self) -> bool {
+        self.st.read().unwrap().removed
     }
 
     pub fn status(&self) -> (Option<Value>, String) {
@@ -138,7 +147,12 @@ impl Proxy {
         {
             return;
         }
-        let (tun, err, cleared) = if link.is_empty() {
+        // Плагин VPN удалил сам пользователь: сохранённая ссылка не должна блокировать сеть.
+        // Ссылку и переключатели не трогаем — пригодятся, если плагин вернут.
+        let removed = !link.is_empty() && provider_removed(host);
+        let (tun, err, cleared) = if removed {
+            (None, String::new(), false)
+        } else if link.is_empty() {
             // Clearing the link also closes the module's listener and active streams.
             if let Ok(provider) = vpn_provider(host) {
                 let _ = provider
@@ -170,6 +184,7 @@ impl Proxy {
         st.tun = tun;
         st.err = err;
         st.cleared = cleared;
+        st.removed = removed;
     }
 
     pub async fn run(self: Arc<Self>, host: Arc<Host>) {
@@ -196,6 +211,7 @@ impl Proxy {
             };
             tokio::select! {
                 _ = self.notify.notified() => {}
+                _ = host.vpn_changed.notified() => {}
                 _ = tokio::time::sleep(delay) => {}
             }
         }
@@ -280,6 +296,13 @@ async fn probe_node(provider: &crate::plugins::Runtime, link: &str) -> Option<bo
         return None;
     }
     Some(value["ok"].as_bool()? && value["code"] == 204)
+}
+
+/// Официальный плагин VPN удалён руками, и другого провайдера нет. Сломанный, выключенный или ещё не
+/// восстановленный из копии плагин сюда не попадает: тогда мимо туннеля не ходим.
+fn provider_removed(host: &Host) -> bool {
+    let g = host.inner.lock().unwrap();
+    !g.plugins.contains_key("vpn") && g.state.get("vpn").is_some_and(|s| s.removed)
 }
 
 /// Включённый плагин с provides "vpn"; официальный «vpn» побеждает.
@@ -392,6 +415,14 @@ mod tests {
             assert!(proxy.set_link(&host, link).await.is_err());
             host.uninstall("vpn").await.unwrap();
             assert!(vpn_provider(&host).is_err());
+            assert_eq!(store.with(|s| s.vless.clone()), link);
+            proxy.refresh(&host).await;
+            // Обычный (не официальный) плагин не оставляет отметки «удалён» — остаёмся закрытыми.
+            assert!(matches!(proxy.route("openai"), Route::Blocked(_)));
+            host.inner.lock().unwrap().state.insert("vpn".into(), crate::plugins::PluginState { removed: true, official: true, ..Default::default() });
+            proxy.refresh(&host).await;
+            assert!(matches!(proxy.route("openai"), Route::Direct));
+            assert!(proxy.removed() && proxy.status().1.is_empty());
             proxy.set_link(&host, "").await.unwrap();
             assert_eq!(dir.parent(), Some(std::env::temp_dir().as_path()));
             assert!(
@@ -405,6 +436,41 @@ mod tests {
         .await
         .unwrap();
     }
+    /// Плагин перезапустили или обновили: адрес туннеля уже другой, старый нельзя держать до сверки по таймеру.
+    #[cfg(feature = "lua")]
+    #[tokio::test]
+    async fn restarted_plugin_drops_the_old_address_at_once() {
+        let dir = std::env::temp_dir().join(format!("jarvis-vpn-{}", crate::settings::rand_hex(6)));
+        let plugin = dir.join("plugins").join("my-vpn");
+        std::fs::create_dir_all(&plugin).unwrap();
+        std::fs::write(plugin.join("plugin.json"), json!({"id":"my-vpn","name":"VPN","version":"1","kind":"lua","main":"main.lua"}).to_string()).unwrap();
+        std::fs::write(plugin.join("main.lua"), "return {}").unwrap();
+        let store = Store::open(dir.join("settings.json")).unwrap();
+        store.update(|s| -> Result<(), std::io::Error> {
+            s.vless = "vless://first".into();
+            s.vpn.insert("openai".into(), true);
+            Ok(())
+        }).unwrap();
+        let host = Host::new(dir.clone(), crate::plugins::Hooks::default());
+        host.load().await;
+        // Манифест с "vpn" принимается только от официального плагина, здесь важен сам перезапуск.
+        host.inner.lock().unwrap().plugins.get_mut("my-vpn").unwrap().manifest.provides = vec!["vpn".into()];
+        host.set_enabled("my-vpn", true).await.unwrap();
+        let proxy = Proxy::new(store);
+        let run = tokio::spawn(proxy.clone().run(host.clone()));
+        // Первая сверка прошла, следующая по таймеру через 3 секунды.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        for on in [false, true] {
+            proxy.st.write().unwrap().tun = Some(Tunnel { socks: "127.0.0.1:1080".into(), user: "u".into(), pass: "p".into(), ..Default::default() });
+            host.set_enabled("my-vpn", on).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            assert!(matches!(proxy.route("openai"), Route::Blocked(_)), "ядро держит старый адрес туннеля, плагин включён: {on}");
+        }
+        run.abort();
+        host.stop_all().await;
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     #[test]
     fn changed_or_starting_vpn_never_uses_direct_or_old_route() {
         let dir = std::env::temp_dir().join(format!("jarvis-vpn-{}", crate::settings::rand_hex(6)));

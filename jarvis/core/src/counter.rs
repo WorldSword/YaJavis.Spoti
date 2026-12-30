@@ -320,4 +320,16 @@ mod tests {
         save_state(&missing_primary, Some(&fallback), &st);
         assert_eq!(load_state(&missing_primary, Some(&fallback)), st);
     }
+
+    #[test]
+    fn never_reads_amlogic_efuse_sysfs() {
+        let src = include_str!("counter.rs");
+        let code: String = src
+            .lines()
+            .filter(|l| !l.trim_start().starts_with("//") && !l.contains("efuse_sysfs"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let needle = concat!("/sys/class/", "efuse");
+        assert!(!code.contains(needle), "counter.rs must not access Amlogic efuse sysfs");
+    }
 }

@@ -21,7 +21,7 @@ pub async fn stats(State(app): State<App>, Query(query): Query<HashMap<String, S
     )
 }
 
-fn log_path(data_dir: &Path, source: &str) -> PathBuf {
+pub(crate) fn log_path(data_dir: &Path, source: &str) -> PathBuf {
     match source {
         "alice" => Path::new("/data/quasar/daemons_logs/maind.log").to_path_buf(),
         "media" => Path::new("/data/quasar/daemons_logs/mediad.log").to_path_buf(),
@@ -33,6 +33,95 @@ fn log_path(data_dir: &Path, source: &str) -> PathBuf {
                 data_dir.join("jarvisd.log")
             }
         }
+    }
+}
+
+fn sysfs_led_names() -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir("/sys/class/leds")
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| e.file_name().into_string().ok())
+        .collect();
+    names.sort();
+    names.truncate(120);
+    names
+}
+
+fn sysfs_framebuffers() -> Vec<Value> {
+    let read = |p: PathBuf| std::fs::read_to_string(p).map(|s| s.trim().to_string()).unwrap_or_default();
+    let mut entries: Vec<(String, PathBuf)> = std::fs::read_dir("/sys/class/graphics")
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| {
+            let name = e.file_name().into_string().ok()?;
+            name.starts_with("fb").then(|| (name, e.path()))
+        })
+        .collect();
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    entries
+        .into_iter()
+        .map(|(dev, path)| {
+            json!({
+                "dev": dev,
+                "name": read(path.join("name")),
+                "virtual_size": read(path.join("virtual_size")),
+                "stride": read(path.join("stride")),
+            })
+        })
+        .collect()
+}
+
+/// Deliberately separate from the log tail and crash report. The panel samples
+/// this only on request. No transcript, audio, device address or account data.
+pub async fn hardware(State(app): State<App>) -> Response {
+    use std::sync::atomic::Ordering;
+    let result = tokio::task::spawn_blocking(move || {
+        let s = app.store.get();
+        let eng = &app.engine;
+        let muted = eng.mic.is_muted();
+        let bt = crate::bluetooth::status();
+        let vqe = crate::vqe_ctl::status();
+        let levels = if muted || vqe.as_ref().is_some_and(|v| v.muted) {
+            Vec::new()
+        } else {
+            crate::mic_stats::read_blocks().into_iter().rev().take(2)
+                .map(|b| json!({"mic":b.mics,"speaker":b.spk})).collect()
+        };
+        let model = crate::hardware::station_model();
+        json!({
+            "version":crate::version(), "model":model.id, "arch":jarvis_station::arch(),
+            "uptime_s":app.started.elapsed().as_secs(), "no_alice":s.standalone_no_alice,
+            "no_alice_marker":app.data_dir.join("no-alice").exists(),
+            "alice_running":crate::alice::voice_daemon_running(),
+            "bluetooth":{"mode":s.bt_mode, "powered":bt.supported.then_some(bt.powered),
+                         "discoverable":bt.supported.then_some(bt.discoverable),
+                         "pairable":bt.supported.then_some(bt.pairable),
+                         "connected_count":bt.connections_known.then_some(bt.connected.len()),
+                         "phone_playing":eng.music.phone.playing(),
+                         "phone_volume_pct":eng.music.phone.volume_percent()},
+            "mic":{"online":eng.mic.online(), "delivery":eng.mic.delivery(), "muted":muted, "external":eng.mic.is_external_override(),
+                   "gain_db":s.mic_gain_db, "boost_db":s.mic_boost_db, "levels_dbfs":levels},
+            "vqe":vqe,
+            "wake":{"enabled":s.wake_enabled, "sensitivity":s.wake_sensitivity,
+                    "ready":eng.listener.ready.load(Ordering::Relaxed),
+                    "probability":f32::from_bits(eng.listener.last_prob.load(Ordering::Relaxed)),
+                    "secondary_probability":f32::from_bits(eng.listener.secondary_prob.load(Ordering::Relaxed)),
+                    "secondary_online":!muted && !eng.mic.is_external_override() && crate::audio::multi().online(),
+                    "last_peak":eng.listener.peaks().into_iter().max_by_key(|peak| peak.at_ms)},
+            "talking":eng.talking(), "playing":eng.music.playing(), "paused":eng.music.paused_recently(),
+            "lights":{"brightness":s.led.brightness, "auto":s.led.auto_brightness,
+                      "clock":s.modes.clock, "clock_brightness":s.modes.brightness,
+                      "music_mode":s.led.music_mode, "music_display":s.led.music_display, "music_brightness":s.led.music_brightness,
+                      "night":s.is_night(),"quiet":s.dnd(), "hardware":eng.leds.hardware_status(),
+                      "sysfs_leds":sysfs_led_names(), "framebuffers":sysfs_framebuffers()},
+            "volume":crate::speakervol::hardware_status()
+        })
+    }).await;
+    match result {
+        Ok(value) => reply(StatusCode::OK, value),
+        Err(_) => reply(StatusCode::INTERNAL_SERVER_ERROR, json!({"error":"Не удалось опросить оборудование"})),
     }
 }
 
@@ -58,7 +147,7 @@ pub async fn logs(State(app): State<App>, Query(query): Query<HashMap<String, St
     }
 }
 
-fn tail(path: &Path, n: usize, filter: &str) -> std::io::Result<Vec<String>> {
+pub(crate) fn tail(path: &Path, n: usize, filter: &str) -> std::io::Result<Vec<String>> {
     let mut file = std::fs::File::open(path)?;
     let size = file.metadata()?.len();
     let window = if filter.is_empty() {
@@ -106,7 +195,7 @@ fn push_secret(out: &mut BTreeSet<String>, value: &str) {
     }
 }
 
-fn collect_secrets(s: &crate::settings::Settings) -> Vec<String> {
+pub(crate) fn collect_secrets(s: &crate::settings::Settings) -> Vec<String> {
     let mut set = BTreeSet::new();
     push_secret(&mut set, &s.openai_key);
     push_secret(&mut set, &s.gemini_key);
@@ -120,6 +209,12 @@ fn collect_secrets(s: &crate::settings::Settings) -> Vec<String> {
     }
     push_secret(&mut set, &s.yandex_token);
     push_secret(&mut set, &s.vless);
+    for line in s.vless.lines() {
+        if let Some((key,value)) = line.split_once('=')
+            && matches!(key.trim().to_ascii_lowercase().as_str(), "privatekey" | "presharedkey" | "publickey" | "endpoint") {
+            push_secret(&mut set, value.split(['#', ';']).next().unwrap_or("").trim());
+        }
+    }
     if let Some((_, rest)) = s.vless.trim().split_once("://") {
         let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
         if let Some((userinfo, _)) = authority.rsplit_once('@')
@@ -595,6 +690,34 @@ fn network_section(app: &App, s: &crate::settings::Settings) -> String {
     out
 }
 
+/// Статус плагина без личного: там бывают имя, логин или название аккаунта (#396). Сбой и просьбу
+/// что-то настроить оставляем целиком.
+fn plugin_status(text: &str) -> String {
+    const TROUBLE: [&str; 13] = ["нужен", "нужна", "нужно", "нет ", "не ", "неверн", "укажи", "введи", "конфликт", "ошибка", "сбой", "error", "http"];
+    const STATE: [&str; 10] = ["на связи", "подключ", "отключ", "включ", "выключ", "готов", "работа", "запуск", "загру", "ожида"];
+    let (text, low) = (text.trim(), text.trim().to_lowercase());
+    if text.is_empty() || TROUBLE.iter().any(|w| low.starts_with(w)) || low.contains("ограничил") {
+        return text.into();
+    }
+    if !STATE.iter().any(|w| low.starts_with(w)) {
+        return format!("[скрыт, символов: {}]", text.chars().count());
+    }
+    let words: Vec<&str> = text.split_whitespace().collect();
+    let plain = words.windows(2).take_while(|w| !w[0].ends_with(':') && w[1].chars().all(|c| matches!(c, 'а'..='я' | 'ё' | '0'..='9' | '.' | ',' | '%' | '/'))).count() + 1;
+    let kept = words[..plain].join(" ");
+    if plain == words.len() { kept } else { format!("{kept} […]") }
+}
+
+/// Идентификатор колонки в журналах Алисы: в хвосте, который попадёт в отчёт, подписи рядом может и не быть.
+fn alice_device_ids(log: &str) -> Vec<String> {
+    let re = regex_lite::Regex::new(r"(?:deviceId=|Receiver-|endpointId=|endpoint id=|for endpoint |Stop discoveryItem |Queue connecting to |discoveryItem )([A-Za-z0-9_-]{8,})").expect("device id regex");
+    let mut ids: Vec<String> = re.captures_iter(log).map(|c| c[1].to_string())
+        .filter(|id| id.bytes().any(|b| b.is_ascii_digit()) && id.bytes().any(|b| b.is_ascii_alphabetic())).collect();
+    ids.sort_by_key(|id| std::cmp::Reverse(id.len()));
+    ids.dedup();
+    ids
+}
+
 fn plugins_section(app: &App) -> String {
     let mut out = String::new();
     for p in app.plugins.list() {
@@ -609,7 +732,7 @@ fn plugins_section(app: &App) -> String {
             short(&p["official"]),
             short(&p["source"]),
             p["size"].as_u64().unwrap_or(0) / 1024,
-            p.get("status").map(|v| format!(" status={}", short(v))).unwrap_or_default(),
+            p.get("status").map(|v| format!(" status={}", plugin_status(&short(v)))).unwrap_or_default(),
             p.get("error").map(|v| format!(" error={}", short(v))).unwrap_or_default(),
         );
     }
@@ -624,8 +747,21 @@ fn runtime_section(app: &App, s: &crate::settings::Settings) -> String {
     let _ = writeln!(out, "разговор_идёт: {}", app.engine.talking());
     let _ = writeln!(out, "музыка_играет: {}", app.engine.music_playing());
     let _ = writeln!(out, "перебивание_голосом: {}", s.voice_barge_in);
+    let _ = writeln!(out, "эхо_по_сырому_микрофону: {}, три_канала_рядом_с_алисой: {}", s.echo_raw_mic, s.alice_wake_channels);
+    let _ = writeln!(out, "молчать_когда_говорят_о_нём: {}, не_отвлекаться_на_чужие_имена: {}, шёпот_на_шёпот: {}", s.ignore_mentions, s.keep_assistant, s.whisper_reply);
     let _ = writeln!(out, "быстрый_отклик: {}", serde_json::to_string(&app.engine.wake_reply_status()).unwrap_or_default());
     let _ = writeln!(out, "таймеров: {}", app.timers.list().len());
+    if app.engine.music.phone.playing() {
+        let level = app.engine.music.phone.volume_percent()
+            .map(|v| format!("{v}%")).unwrap_or_else(|| "не передаётся".into());
+        let _ = writeln!(out, "Bluetooth: громкость телефона {level}, приглушение колонки {}", crate::speakervol::is_ducked());
+    }
+    let _ = writeln!(
+        out,
+        "штатные_слова_работают: алиса={} яндекс={}",
+        app.engine.alice_wake_available(),
+        app.engine.yandex_wake_available()
+    );
     out
 }
 
@@ -707,11 +843,135 @@ fn environment_section(data_dir: &Path) -> String {
     }
     let procs: Vec<String> = seen.iter().map(|(k, v)| format!("{k}×{v}")).collect();
     let _ = writeln!(out, "processes: {}", if procs.is_empty() { "(не найдены)".into() } else { procs.join(", ") });
-    for card in ["card0/pcm0p/sub0/status", "card0/pcm0c/sub0/status"] {
+    for card in [
+        "card0/pcm0p/sub0/status",
+        "card0/pcm0c/sub0/status",
+        "card0/pcm1c/sub0/status",
+        "card0/pcm2c/sub0/status",
+    ] {
         let state = read(&format!("/proc/asound/{card}"));
         let first = state.lines().next().unwrap_or("нет").to_string();
         let _ = writeln!(out, "asound {card}: {first}");
     }
+    let qver = [
+        "/system/vendor/quasar/version_full",
+        "/system/vendor/quasar/VERSION",
+        "/system/vendor/quasar/version",
+        "/system/vendor/quasar/BUILD",
+        "/etc/yandex-release",
+        "/etc/version",
+    ]
+        .into_iter()
+        .find_map(|p| {
+            let v = read(p);
+            if v.is_empty() { None } else { Some(format!("{p}={}", v.lines().next().unwrap_or(""))) }
+        })
+        .unwrap_or_else(|| "(нет)".into());
+    let _ = writeln!(out, "quasar_version: {qver}");
+    let _ = writeln!(
+        out,
+        "quasar_run_sh: {}",
+        if Path::new("/system/vendor/quasar/run.sh").exists() { "есть" } else { "нет" }
+    );
+    let jsh_features = match std::fs::read_to_string(data_dir.join("jarvisd.sh")) {
+        Ok(text) => format!(
+            "apply_mode={} reboot={} qlib_path={}",
+            text.contains("apply_mode"),
+            text.contains("reboot)"),
+            text.contains("/system/vendor/quasar/lib:")
+        ),
+        Err(_) => "(нет)".into(),
+    };
+    let _ = writeln!(out, "jarvisd.sh_features: {jsh_features}");
+    let mut qlibs = Vec::new();
+    for dir in ["/system/vendor/quasar/libs", "/system/vendor/quasar/lib", "/system/vendor/lib"] {
+        if let Ok(rd) = std::fs::read_dir(dir) {
+            let mut so: Vec<String> = rd
+                .flatten()
+                .filter_map(|e| e.file_name().into_string().ok())
+                .filter(|n| n.contains(".so"))
+                .collect();
+            so.sort();
+            let interesting: Vec<String> = so
+                .iter()
+                .filter(|n| {
+                    ["evil", "vqe", "asound", "tflite", "speechkit", "bio", "onnx"]
+                        .iter()
+                        .any(|k| n.to_ascii_lowercase().contains(k))
+                })
+                .take(12)
+                .cloned()
+                .collect();
+            qlibs.push(format!("{dir}(total={}, matched=[{}])", so.len(), interesting.join(",")));
+        }
+    }
+    let _ = writeln!(out, "quasar_libs: {}", if qlibs.is_empty() { "(нет)".into() } else { qlibs.join("; ") });
+    let models = |kind: &str| {
+        let all = crate::cmdspot::activation_model_dirs_for(kind);
+        if all.is_empty() {
+            "(нет)".to_string()
+        } else {
+            all.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join(",")
+        }
+    };
+    let _ = writeln!(out, "spotter_models: alisa=[{}] yandex=[{}]", models("alisa"), models("yandex"));
+    // только имена файлов: какое устройство моделей у этой прошивки (flags/multiflags, части 0/1)
+    for kind in ["alisa", "yandex"] {
+        let dir = Path::new("/system/vendor/quasar/spotter_models/activation").join(kind);
+        let Ok(rd) = std::fs::read_dir(&dir) else { continue };
+        let mut names: Vec<String> = Vec::new();
+        for e in rd.flatten() {
+            let name = e.file_name().to_string_lossy().into_owned();
+            if e.path().is_dir() {
+                let mut sub: Vec<String> = std::fs::read_dir(e.path())
+                    .into_iter()
+                    .flatten()
+                    .flatten()
+                    .map(|s| s.file_name().to_string_lossy().into_owned())
+                    .collect();
+                sub.sort();
+                sub.truncate(10);
+                names.push(format!("{name}/{{{}}}", sub.join(",")));
+            } else {
+                names.push(name);
+            }
+        }
+        names.sort();
+        names.truncate(16);
+        let _ = writeln!(out, "spotter_layout {kind}: {}", names.join(" "));
+    }
+    let vqe_pid = read("/tmp/jarvisd/vqe.pid");
+    let vqe_alive = !vqe_pid.is_empty() && Path::new("/proc").join(&vqe_pid).exists();
+    let _ = writeln!(out, "jarvis_vqe_pid: {} alive={}", if vqe_pid.is_empty() { "(нет)" } else { &vqe_pid }, vqe_alive);
+    let leds = sysfs_led_names();
+    let _ = writeln!(out, "leds_sysfs: {}", if leds.is_empty() { "(нет)".into() } else { leds.join(", ") });
+    let fbs: Vec<String> = sysfs_framebuffers()
+        .into_iter()
+        .map(|fb| {
+            format!(
+                "{}(name={},size={},stride={})",
+                fb["dev"].as_str().unwrap_or(""),
+                fb["name"].as_str().unwrap_or(""),
+                fb["virtual_size"].as_str().unwrap_or(""),
+                fb["stride"].as_str().unwrap_or("")
+            )
+        })
+        .collect();
+    let _ = writeln!(out, "framebuffers: {}", if fbs.is_empty() { "(нет)".into() } else { fbs.join(", ") });
+    if crate::vqe_ctl::is_standalone_vqe() {
+        let vs = match crate::vqe_ctl::status() {
+            Some(st) => format!(
+                "preset={} fallback_raw={} degraded={} frames={} xruns={} muted={}",
+                st.preset, st.fallback_raw, st.degraded, st.frames, st.xruns, st.muted
+            ),
+            None => "(нет ответа)".into(),
+        };
+        let _ = writeln!(out, "vqe_status: {vs}");
+    }
+    let mics_raw = read("/tmp/jarvisd/mics.txt");
+    let mut mics_tail: Vec<&str> = mics_raw.lines().map(str::trim).filter(|l| !l.is_empty()).rev().take(5).collect();
+    mics_tail.reverse();
+    let _ = writeln!(out, "mics_txt: {}", if mics_tail.is_empty() { "(нет)".into() } else { mics_tail.join(" | ") });
     out
 }
 
@@ -749,7 +1009,8 @@ pub(crate) fn scrub_personal(text: &str, private_words: &[String]) -> String {
     out = ip
         .replace_all(&out, |c: &Captures| {
             let whole = &c[0];
-            if c[1] == *"127" || whole == "0.0.0.0" || c.iter().skip(1).flatten().any(|m| m.as_str().parse::<u16>().map_or(true, |n| n > 255)) {
+            // Версия из четырёх чисел (0.11.8.1) — не адрес.
+            if c[1] == *"0" || c[1] == *"127" || whole == "0.0.0.0" || whole == crate::version().trim_start_matches('v') || c.iter().skip(1).flatten().any(|m| m.as_str().parse::<u16>().map_or(true, |n| n > 255)) {
                 whole.to_string()
             } else {
                 "[IP]".to_string()
@@ -768,7 +1029,7 @@ pub(crate) fn scrub_personal(text: &str, private_words: &[String]) -> String {
     out
 }
 
-fn private_words(s: &crate::settings::Settings) -> Vec<String> {
+pub(crate) fn private_words(s: &crate::settings::Settings) -> Vec<String> {
     let mut words = vec![s.city.clone(), s.speaker_room.clone()];
     for p in &s.profiles {
         words.push(p.city.clone());
@@ -790,7 +1051,9 @@ pub(crate) struct ReportData {
     pub model_name: String,
     pub model_id: String,
     pub uptime_s: u64,
+    pub no_alice: bool,
     pub mic_online: bool,
+    pub mic_delivery: String,
     pub mic_muted: bool,
     pub mic_why: String,
     pub mic_seen: String,
@@ -799,6 +1062,8 @@ pub(crate) struct ReportData {
     pub wake_model_ready: bool,
     pub speaker_volume: i64,
     pub free_data_mb: u64,
+    pub firmware: String,
+    pub firmware_variant: String,
     pub profiles_count: usize,
     pub active_engine: String,
     pub active_model: String,
@@ -816,6 +1081,7 @@ pub(crate) struct ReportData {
     pub voice_error_alice: bool,
     pub mic_boost_db: i64,
     pub mic_gain_db: i64,
+    pub own_voice: String,
     pub follow_up_s: f64,
     pub train_mode: bool,
     pub train_voice_review: bool,
@@ -843,6 +1109,22 @@ pub(crate) struct ReportData {
     pub private_words: Vec<String>,
 }
 
+/// Сборка прошивки из /etc/os-release: по ней видно, что у двух одинаковых колонок разные версии Алисы.
+pub(crate) fn firmware_build(os_release: &str) -> String {
+    let field = |name: &str| {
+        os_release.lines()
+            .find_map(|line| line.strip_prefix(name)?.strip_prefix('='))
+            .map(|v| v.trim().trim_matches(['"', '\'']))
+            .filter(|v| !v.is_empty())
+    };
+    let system = [field("PRETTY_NAME"), field("BUILD_TYPE")].into_iter().flatten().collect::<Vec<_>>().join(", ");
+    match field("BUILD_ID") {
+        Some(build) if system.is_empty() => build.into(),
+        Some(build) => format!("{build} ({system})"),
+        None => system,
+    }
+}
+
 pub(crate) fn render_report(data: &ReportData, extra_secrets: &[String]) -> String {
     let mut out = String::new();
     let _ = writeln!(out, "# YaJarvis diagnostic report");
@@ -857,8 +1139,16 @@ pub(crate) fn render_report(data: &ReportData, extra_secrets: &[String]) -> Stri
     let _ = writeln!(out, "version: {}", data.version);
     let _ = writeln!(out, "arch: {}", data.arch);
     let _ = writeln!(out, "model: {} ({})", data.model_name, data.model_id);
+    if !data.firmware.is_empty() {
+        let _ = writeln!(out, "firmware: {}", redact_secrets(&data.firmware, extra_secrets));
+    }
+    if !data.firmware_variant.is_empty() {
+        let _ = writeln!(out, "firmware_variant: {}", redact_secrets(&data.firmware_variant, extra_secrets));
+    }
     let _ = writeln!(out, "uptime_s: {}", data.uptime_s);
+    let _ = writeln!(out, "no_alice: {}", data.no_alice);
     let _ = writeln!(out, "mic_online: {}", data.mic_online);
+    let _ = writeln!(out, "mic_delivery: {}", data.mic_delivery);
     let _ = writeln!(out, "mic_muted: {}", data.mic_muted);
     if !data.mic_why.is_empty() {
         let _ = writeln!(out, "mic_why: {}", redact_secrets(&data.mic_why, extra_secrets));
@@ -889,6 +1179,7 @@ pub(crate) fn render_report(data: &ReportData, extra_secrets: &[String]) -> Stri
     let _ = writeln!(out, "voice_error_alice: {}", data.voice_error_alice);
     let _ = writeln!(out, "mic_boost_db: {}", data.mic_boost_db);
     let _ = writeln!(out, "mic_gain_db: {}", data.mic_gain_db);
+    let _ = writeln!(out, "own_voice: {}", data.own_voice);
     let _ = writeln!(out, "follow_up_s: {}", data.follow_up_s);
     let _ = writeln!(out, "train_mode: {}", data.train_mode);
     let _ = writeln!(out, "train_voice_review: {}", data.train_voice_review);
@@ -974,9 +1265,10 @@ pub(crate) fn render_report(data: &ReportData, extra_secrets: &[String]) -> Stri
         let _ = writeln!(out);
     }
 
+    let alice_title = if data.no_alice { "[maind.log (архив — Алиса выключена)]" } else { "[maind.log]" };
     for (title, lines) in [
         ("[jarvisd.log]", &data.jarvis_log),
-        ("[maind.log]", &data.alice_log),
+        (alice_title, &data.alice_log),
         ("[mediad.log]", &data.media_log),
     ] {
         let _ = writeln!(out, "{title}");
@@ -1009,7 +1301,10 @@ fn read_tap_note(path: &Path) -> String {
 
 pub async fn report(State(app): State<App>) -> Response {
     let s = app.store.get();
-    let extra_secrets = collect_secrets(&s);
+    // И токены из настроек плагинов: плагин мог напечатать ссылку с ним в общий журнал.
+    let data_dir = app.data_dir.clone();
+    let extra_secrets = tokio::task::spawn_blocking(move || crate::logkeep::known_secrets(&data_dir).0).await
+        .unwrap_or_else(|_| collect_secrets(&s));
     let model = crate::hardware::station_model();
     let active = s.active_profile();
     let active_model = if !active.live_model.is_empty() {
@@ -1032,6 +1327,8 @@ pub async fn report(State(app): State<App>) -> Response {
         ("keys".to_string(), keys_section(&app, &s)),
         ("network".to_string(), network_section(&app, &s)),
         ("plugins_detail".to_string(), plugins_section(&app)),
+        ("saved_journal (переживает перезагрузку)".to_string(), crate::logkeep::tail(&app.data_dir, 200)),
+        ("maintenance".to_string(), crate::maintenance::report_section(&app.data_dir)),
         ("runtime".to_string(), runtime_section(&app, &s)),
         ("settings_all".to_string(), settings_section(&s)),
     ];
@@ -1040,10 +1337,17 @@ pub async fn report(State(app): State<App>) -> Response {
         "environment".to_string(),
         tokio::task::spawn_blocking(move || environment_section(&env_dir)).await.unwrap_or_default(),
     ));
+    let voices = if app.engine.talking() {
+        "идёт разговор, проверка пропущена".to_string()
+    } else {
+        let bio = app.bio.clone();
+        tokio::task::spawn_blocking(move || bio.report()).await.unwrap_or_default()
+    };
+    sections.push(("voice_id (узнавание по голосу)".to_string(), voices));
     sections.push(("journal (последние реплики, без текста)".to_string(), journal_section(&app, &tz)));
 
     let data_dir = app.data_dir.clone();
-    let (speaker_volume, free_data_mb, mic_seen, mic_diag, jarvis_log, alice_log, media_log) =
+    let (speaker_volume, free_data_mb, mic_seen, mic_diag, jarvis_log, alice_log, media_log, station_ids, fw) =
         tokio::task::spawn_blocking(move || {
             let vol = super::vol();
             let free = crate::plugins::install::free_mb(&data_dir);
@@ -1060,10 +1364,18 @@ pub async fn report(State(app): State<App>) -> Response {
                 read_tail("jarvis", 800),
                 read_tail("alice", 100),
                 read_tail("media", 100),
+                ["maind.log", "maind.log.1", "mediad.log"].iter()
+                    .filter_map(|name| std::fs::read(Path::new("/data/quasar/daemons_logs").join(name)).ok())
+                    .flat_map(|log| alice_device_ids(&String::from_utf8_lossy(&log))).collect::<Vec<_>>(),
+                super::firmware_info::collect(),
             )
         })
         .await
-        .unwrap_or((-1, 0, String::new(), String::new(), Err("(ошибка чтения)".into()), Err("(ошибка чтения)".into()), Err("(ошибка чтения)".into())));
+        .unwrap_or((-1, 0, String::new(), String::new(), Err("(ошибка чтения)".into()), Err("(ошибка чтения)".into()), Err("(ошибка чтения)".into()), vec![], super::firmware_info::FirmwareInfo::default()));
+
+    if !fw.section.is_empty() {
+        sections.insert(0, ("firmware".to_string(), fw.section));
+    }
 
     let payload = ReportData {
         timestamp: jiff::Timestamp::now().to_string(),
@@ -1072,7 +1384,9 @@ pub async fn report(State(app): State<App>) -> Response {
         model_name: model.name.to_string(),
         model_id: model.id.to_string(),
         uptime_s: app.started.elapsed().as_secs(),
+        no_alice: app.data_dir.join("no-alice").exists() || s.standalone_no_alice,
         mic_online: app.engine.mic.online(),
+        mic_delivery: app.engine.mic.delivery().to_string(),
         mic_muted: app.engine.mic.is_muted(),
         mic_why: app.engine.mic.why(),
         mic_seen,
@@ -1085,6 +1399,8 @@ pub async fn report(State(app): State<App>) -> Response {
             .load(std::sync::atomic::Ordering::Relaxed),
         speaker_volume,
         free_data_mb,
+        firmware: fw.summary,
+        firmware_variant: fw.variant,
         profiles_count: s.profiles.len(),
         active_engine: active.engine.clone(),
         active_model,
@@ -1102,6 +1418,7 @@ pub async fn report(State(app): State<App>) -> Response {
         voice_error_alice: s.voice_error_alice,
         mic_boost_db: s.mic_boost_db,
         mic_gain_db: s.mic_gain_db,
+        own_voice: app.engine.own_voice.report(crate::own_voice::unix_now()),
         follow_up_s: s.follow_up_s,
         train_mode: s.train_mode,
         train_voice_review: s.train_voice_review,
@@ -1124,7 +1441,7 @@ pub async fn report(State(app): State<App>) -> Response {
         alice_log,
         media_log,
         sections,
-        private_words: private_words(&s),
+        private_words: private_words(&s).into_iter().chain(station_ids).collect(),
     };
 
     let body = render_report(&payload, &extra_secrets).into_bytes();
@@ -1151,6 +1468,14 @@ mod tests {
     use super::*;
 
     #[test]
+    fn report_names_the_firmware_build() {
+        let midi = "NAME=Buildroot\nVERSION=-g32038a65\nID=buildroot\nVERSION_ID=2023.11.1\nPRETTY_NAME=\"Buildroot 2023.11.1\"\nBUILD_ID=4923786594\nBUILD_TYPE=user\n";
+        assert_eq!(firmware_build(midi), "4923786594 (Buildroot 2023.11.1, user)");
+        assert_eq!(firmware_build("PRETTY_NAME='Buildroot 2020'\n"), "Buildroot 2020");
+        assert_eq!(firmware_build(""), "");
+    }
+
+    #[test]
     fn log_tail_filters_caps_bytes_and_preserves_utf8() {
         let path = std::env::temp_dir().join(format!("jarvis-logs-{}", crate::settings::rand_hex(8)));
         std::fs::write(&path, format!("old\nОшибка первая\nOK\nошибка {}\n", "я".repeat(900))).unwrap();
@@ -1162,6 +1487,16 @@ mod tests {
         std::fs::write(&path, format!("{}\nlast\n", "x".repeat(2 << 20))).unwrap();
         assert_eq!(tail(&path, 400, "").unwrap(), vec!["last"]);
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn wireguard_fields_are_redacted_outside_the_profile() {
+        let mut s = crate::settings::Settings::default();
+        s.vless = "[Interface]\nPrivateKey = private-example= # client\n[Peer]\nPresharedKey = shared-example=\nEndpoint = test.example:51820".into();
+        let log = redact_secrets("private-example= shared-example= test.example:51820", &collect_secrets(&s));
+        for secret in ["private-example", "shared-example", "test.example"] {
+            assert!(!log.contains(secret));
+        }
     }
 
     #[test]
@@ -1293,6 +1628,24 @@ mod tests {
     }
 
     #[test]
+    fn plugin_status_and_station_id_stay_private() {
+        for (status, kept) in [
+            ("Иван Петров · Плюс", "[скрыт, символов: 18]"), ("ivan.petrov · 2 акк.", "[скрыт, символов: 20]"),
+            ("Подключено: ivan", "Подключено: […]"), ("Готов: вася", "Готов: […]"), ("Подключён как Иван Петров", "Подключён как […]"),
+            ("Подключено 3 устройства", "Подключено 3 устройства"), ("Нужен OAuth-токен", "Нужен OAuth-токен"), ("", ""),
+            ("Неверный Bot Token (401 Unauthorized)", "Неверный Bot Token (401 Unauthorized)"), ("На связи", "На связи"),
+            ("Telegram ограничил частоту запросов (429)", "Telegram ограничил частоту запросов (429)"),
+        ] {
+            assert_eq!(plugin_status(status), kept, "{status}");
+        }
+        let log = "deviceId=XW0000000000A7 ok\nCommiting service YandexIOReceiver-XW0000000000A7\nid=PhoneCallsCapability to endpoint id=phonecalls\n[glagol] Stop discoveryItem R104WGC005FD4T\nQueue connecting to R104WGC005FD4T cucumber";
+        let ids = alice_device_ids(log);
+        assert_eq!(ids, ["XW0000000000A7", "R104WGC005FD4T"]);
+        assert!(!scrub_personal("StereoPairCapability@XW0000000000A7 (local)", &ids).contains("XW0000000000A7"));
+        assert!(!scrub_personal("Queue connecting to R104WGC005FD4T cucumber", &ids).contains("R104WGC005FD4T"));
+    }
+
+    #[test]
     fn settings_section_keeps_flags_and_drops_private_fields() {
         let mut s = crate::settings::Settings::default();
         s.city = "Тестоград".into();
@@ -1323,7 +1676,9 @@ mod tests {
             model_name: "Станция Мини 2".into(),
             model_id: "yandexmini_2".into(),
             uptime_s: 42,
+            no_alice: false,
             mic_online: true,
+            mic_delivery: String::new(),
             mic_muted: false,
             mic_why: String::new(),
             mic_seen: "6 0 160".into(),
@@ -1332,6 +1687,8 @@ mod tests {
             wake_model_ready: true,
             speaker_volume: 5,
             free_data_mb: 120,
+            firmware: "4923786594 (Buildroot 2023.11.1, user)".into(),
+            firmware_variant: "user".into(),
             profiles_count: 1,
             active_engine: "gemini".into(),
             active_model: "gemini-3.8-live".into(),
@@ -1349,6 +1706,7 @@ mod tests {
             voice_error_alice: true,
             mic_boost_db: 0,
             mic_gain_db: 0,
+            own_voice: String::new(),
             follow_up_s: 6.0,
             train_mode: false,
             train_voice_review: false,
@@ -1375,6 +1733,8 @@ mod tests {
         };
         let report_text = render_report(&payload, &extras);
         assert!(report_text.contains("[system]"));
+        assert!(report_text.contains("firmware: 4923786594 (Buildroot 2023.11.1, user)"));
+        assert!(report_text.contains("firmware_variant: user"));
         assert!(report_text.contains("[settings]"));
         assert!(report_text.contains("vpn_subscriptions_count: 1"));
         assert!(report_text.contains("[initial_audio]"));
@@ -1388,5 +1748,75 @@ mod tests {
         assert!(report_text.contains("line1 bad key [REDACTED]"));
         assert!(report_text.contains("[keys]
 openai: [REDACTED]"));
+    }
+
+    #[test]
+    fn render_report_marks_maind_log_as_archive_when_no_alice() {
+        let payload = ReportData {
+            timestamp: "2026-12-15T12:00:00Z".into(),
+            version: "0.10.39-dev.47".into(),
+            arch: "arm64".into(),
+            model_name: "Station Midi".into(),
+            model_id: "cucumber".into(),
+            uptime_s: 42,
+            no_alice: true,
+            mic_online: true,
+            mic_delivery: String::new(),
+            mic_muted: false,
+            mic_why: String::new(),
+            mic_seen: String::new(),
+            mic_diag: String::new(),
+            leds_available: true,
+            wake_model_ready: true,
+            speaker_volume: 5,
+            free_data_mb: 120,
+            firmware: "4923786594 (Buildroot 2023.11.1, user)".into(),
+            firmware_variant: "user".into(),
+            profiles_count: 1,
+            active_engine: "gemini".into(),
+            active_model: "gemini-live".into(),
+            active_classic: false,
+            active_idle_s: 8.0,
+            active_stt_silence_s: 0.7,
+            active_stt_engine: String::new(),
+            active_llm_engine: String::new(),
+            active_tts_engine: String::new(),
+            wake_enabled: true,
+            wake_sensitivity: 5,
+            wake_check: false,
+            wake_interrupt: true,
+            wake_reply_enabled: true,
+            voice_error_alice: true,
+            mic_boost_db: 0,
+            mic_gain_db: 0,
+            own_voice: String::new(),
+            follow_up_s: 6.0,
+            train_mode: false,
+            train_voice_review: false,
+            lan_only: true,
+            home_via: "zigbee".into(),
+            radio_off: false,
+            gemini_keys_count: 1,
+            eleven_keys_count: 0,
+            has_openai: false,
+            has_grok: false,
+            has_chatgpt: false,
+            has_vless: false,
+            vless_error: String::new(),
+            vpn_subscriptions_count: 0,
+            vpn_enabled_services: vec![],
+            initial_audio: json!({}),
+            plugins: json!({}),
+            telemetry: None,
+            jarvis_log: Ok(vec![]),
+            alice_log: Ok(vec!["NAlice.TNoSpeechDetectedError".into()]),
+            media_log: Ok(vec![]),
+            sections: vec![],
+            private_words: vec![],
+        };
+        let report_text = render_report(&payload, &[]);
+        assert!(report_text.contains("no_alice: true"));
+        assert!(report_text.contains("[maind.log (архив — Алиса выключена)]"));
+        assert!(!report_text.contains("\n[maind.log]\n"));
     }
 }

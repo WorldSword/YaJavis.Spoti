@@ -1,6 +1,7 @@
 //! Потоковое декодирование MP3 (`nanomp3`), линейный ресемплинг до 48 кГц,
 //! вывод в `aplay`/`mini1-pcm` и MD5-подпись для лёгких Lua-плагинов музыки.
 
+use crate::bluetooth::mix;
 use futures_util::StreamExt;
 use reqwest::StatusCode;
 use serde_json::{Value, json};
@@ -21,7 +22,208 @@ const TARGET_RATE: u32 = 48_000;
 const CHANNELS: usize = 2;
 const BYTES_PER_SEC: f64 = (TARGET_RATE as usize * CHANNELS * 2) as f64;
 const MIN_BUFFER_BYTES: usize = 24 * 1024;
+/// Сколько раз за трек возобновляется оборвавшийся поток: узлы-кэши CDN в сетях провайдеров
+/// закрывают соединение посреди трека, а запрос с полученного байта продолжает его. Перед
+/// повтором — короткая пауза, чтобы узел успел закрыть прежнее соединение.
+const MAX_STREAM_REOPENS: u8 = 5;
+const STREAM_REOPEN_PAUSE: Duration = Duration::from_millis(150);
 const LEAD: Duration = Duration::from_millis(350);
+/// Смена трека вручную, пока играл прежний (веб, голос, свайп): старый уходит по косинусу, новый
+/// входит по синусу (постоянная мощность). Пользователь просил минимум — только чтобы не щёлкнуло.
+/// Сам по себе трек доигрывает до конца, поэтому автопереход сюда не попадает.
+const CROSSFADE_MS: u32 = 40;
+/// Пауза и стоп — мягкое затухание, начало после тишины — мягкое появление.
+const FADE_OUT_MS: u32 = 600;
+const FADE_IN_MS: u32 = 400;
+/// Перемотка внутри того же трека — минимальная склейка без щелчка.
+const SEEK_FADE_MS: u32 = 30;
+
+
+/// Эквалайзер музыки (бас, середина, верха в дБ, −12..12), как пользовательский эквалайзер Алисы.
+static EQ_DB: std::sync::Mutex<[f32; 3]> = std::sync::Mutex::new([0.0; 3]);
+static ROOM_DB: Mutex<[i64;5]> = Mutex::new([0;5]);
+pub fn set_room(db:[i64;5]) {
+    let mut room=ROOM_DB.lock().unwrap();
+    let db=db.map(|v|v.clamp(-6,0));
+    if *room!=db { *room=db; EQ_GEN.fetch_add(1,Ordering::SeqCst); }
+}
+static EQ_GEN: AtomicU64 = AtomicU64::new(1);
+
+pub(crate) fn eq_active() -> bool {
+    EQ_DB.lock().unwrap().iter().any(|&g| g.abs() >= 0.5)
+        || ROOM_DB.lock().unwrap().iter().any(|&g| g < 0)
+}
+
+pub fn set_eq(db: [i64; 3]) {
+    let db = db.map(|d| d.clamp(-12, 12) as f32);
+    let mut cur = EQ_DB.lock().unwrap();
+    if *cur != db {
+        *cur = db;
+        EQ_GEN.fetch_add(1, Ordering::SeqCst);
+        log::info!("эквалайзер музыки: бас {} дБ, середина {} дБ, верха {} дБ", db[0], db[1], db[2]);
+    }
+}
+
+/// Биквад-фильтр (формулы RBJ Audio EQ Cookbook), состояние на два канала.
+#[derive(Clone, Copy)]
+struct Biquad {
+    b: [f32; 3],
+    a: [f32; 2],
+    z: [[f32; 2]; 2],
+}
+
+impl Biquad {
+    fn new(kind: u8, f0: f32, gain_db: f32) -> Self {
+        let fs = TARGET_RATE as f32;
+        let a = 10f32.powf(gain_db / 40.0);
+        let w = 2.0 * std::f32::consts::PI * f0 / fs;
+        let (sin, cos) = w.sin_cos();
+        let (b0, b1, b2, a0, a1, a2) = match kind {
+            // полка снизу, S = 1
+            0 => {
+                let alpha = sin / 2.0 * std::f32::consts::SQRT_2;
+                let s = 2.0 * a.sqrt() * alpha;
+                (
+                    a * ((a + 1.0) - (a - 1.0) * cos + s),
+                    2.0 * a * ((a - 1.0) - (a + 1.0) * cos),
+                    a * ((a + 1.0) - (a - 1.0) * cos - s),
+                    (a + 1.0) + (a - 1.0) * cos + s,
+                    -2.0 * ((a - 1.0) + (a + 1.0) * cos),
+                    (a + 1.0) + (a - 1.0) * cos - s,
+                )
+            }
+            // колокол посередине, Q = 0.8
+            1 => {
+                let alpha = sin / (2.0 * 0.8);
+                (1.0 + alpha * a, -2.0 * cos, 1.0 - alpha * a, 1.0 + alpha / a, -2.0 * cos, 1.0 - alpha / a)
+            }
+            // полка сверху, S = 1
+            _ => {
+                let alpha = sin / 2.0 * std::f32::consts::SQRT_2;
+                let s = 2.0 * a.sqrt() * alpha;
+                (
+                    a * ((a + 1.0) + (a - 1.0) * cos + s),
+                    -2.0 * a * ((a - 1.0) + (a + 1.0) * cos),
+                    a * ((a + 1.0) + (a - 1.0) * cos - s),
+                    (a + 1.0) - (a - 1.0) * cos + s,
+                    2.0 * ((a - 1.0) - (a + 1.0) * cos),
+                    (a + 1.0) - (a - 1.0) * cos - s,
+                )
+            }
+        };
+        Self { b: [b0 / a0, b1 / a0, b2 / a0], a: [a1 / a0, a2 / a0], z: [[0.0; 2]; 2] }
+    }
+
+    fn run(&mut self, ch: usize, x: f32) -> f32 {
+        let z = &mut self.z[ch];
+        let y = self.b[0] * x + z[0];
+        z[0] = self.b[1] * x - self.a[0] * y + z[1];
+        z[1] = self.b[2] * x - self.a[1] * y;
+        y
+    }
+}
+
+/// Эквалайзер одного потока: пересобирается, когда в панели двигают ползунки.
+pub(crate) struct Eq {
+    generation: u64,
+    bands: Vec<Biquad>,
+    pre: f32,
+}
+
+impl Eq {
+    pub(crate) fn new() -> Self {
+        Self { generation: 0, bands: vec![], pre: 1.0 }
+    }
+
+    pub(crate) fn refresh(&mut self) {
+        let generation = EQ_GEN.load(Ordering::Relaxed);
+        if generation == self.generation {
+            return;
+        }
+        self.generation = generation;
+        let db = *EQ_DB.lock().unwrap();
+        self.bands = [(0u8, 120.0f32), (1, 1000.0), (2, 7000.0)]
+            .iter()
+            .zip(db)
+            .filter(|(_, g)| g.abs() >= 0.5)
+            .map(|(&(kind, f), g)| Biquad::new(kind, f, g))
+            .collect();
+        for (freq,cut) in crate::acoustics::BANDS.into_iter().zip(*ROOM_DB.lock().unwrap()) {
+            if cut<0 { self.bands.push(Biquad::new(1,freq,cut as f32)); }
+        }
+        // подъём не должен перегружать: заранее убавляем на самый большой подъём
+        let boost = db.iter().copied().fold(0.0f32, f32::max);
+        self.pre = 10f32.powf(-boost / 20.0);
+    }
+
+    pub(crate) fn process(&mut self, l: f32, r: f32) -> (f32, f32) {
+        if self.bands.is_empty() {
+            return (l, r);
+        }
+        let (mut l, mut r) = (l * self.pre, r * self.pre);
+        for b in &mut self.bands {
+            l = b.run(0, l);
+            r = b.run(1, r);
+        }
+        (l, r)
+    }
+
+    pub(crate) fn process_s16le(&mut self, bytes: &mut [u8]) {
+        self.refresh();
+        if self.bands.is_empty() {
+            return;
+        }
+        for x in bytes.chunks_exact_mut(4) {
+            let l = i16::from_le_bytes([x[0], x[1]]) as f32;
+            let r = i16::from_le_bytes([x[2], x[3]]) as f32;
+            let (l, r) = self.process(l, r);
+            x[0..2].copy_from_slice(&(l.round().clamp(-32767.0, 32767.0) as i16).to_le_bytes());
+            x[2..4].copy_from_slice(&(r.round().clamp(-32767.0, 32767.0) as i16).to_le_bytes());
+        }
+    }
+}
+
+/// Громкость точки перехода 0..1 по кривой постоянной мощности: sin для входа, cos для выхода.
+fn fade_in_gain(pos: u64, total: u64) -> f32 {
+    if total == 0 || pos >= total {
+        return 1.0;
+    }
+    (std::f64::consts::FRAC_PI_2 * pos as f64 / total as f64).sin() as f32
+}
+
+fn fade_out_gain(pos: u64, total: u64) -> f32 {
+    if total == 0 {
+        return 1.0;
+    }
+    if pos >= total {
+        return 0.0;
+    }
+    (std::f64::consts::FRAC_PI_2 * pos as f64 / total as f64).cos() as f32
+}
+
+/// Задача потока и её «ручка» затухания (мс, 0 — играет дальше).
+struct Running {
+    handle: JoinHandle<()>,
+    fade_out: Arc<AtomicU32>,
+    url: String,
+}
+
+impl Running {
+    /// Плавно увести поток и через запас времени убрать его совсем.
+    fn fade_away(self, ms: u32) {
+        self.fade_out.store(ms.max(1), Ordering::SeqCst);
+        let handle = self.handle;
+        let wait = Duration::from_millis(u64::from(ms)) + LEAD + Duration::from_millis(2500);
+        if let Ok(rt) = tokio::runtime::Handle::try_current() {
+            rt.spawn(async move {
+                tokio::time::sleep(wait).await;
+                handle.abort();
+            });
+        } else {
+            handle.abort();
+        }
+    }
+}
 
 /// Вычислить строчный hex MD5 (RFC 1321) без дополнительных зависимостей.
 pub fn md5_hex(data: &[u8]) -> String {
@@ -100,24 +302,59 @@ pub fn permitted_url(raw: &str, allowed: &[String]) -> Result<reqwest::Url, Stri
     {
         return Err("Недопустимый URL аудиопотока".into());
     }
-    let Some(host) = url.host_str().map(str::to_ascii_lowercase) else {
+    let Some(host) = url.host_str() else {
         return Err("Некорректный хост аудиопотока".into());
     };
-    let origin = url.origin().ascii_serialization();
-    let ok = allowed.iter().any(|rule| {
-        let r = rule.to_ascii_lowercase();
-        r == host
-            || r == origin
-            || r.strip_prefix("*.")
-                .is_some_and(|suffix| host.ends_with(&format!(".{suffix}")))
-    });
-    if !ok {
+    if !crate::plugins::permitted_host(host, &url.origin().ascii_serialization(), allowed) {
         return Err(format!("Хост «{host}» не разрешён в network_allow плагина"));
     }
     Ok(url)
 }
 
-struct Aplay(Option<tokio::process::Child>);
+pub(crate) type Pipe = Box<dyn tokio::io::AsyncWrite + Unpin + Send>;
+
+/// Открытый вывод музыки. Если его бросить, звук прервётся.
+pub(crate) enum Output {
+    Process(Aplay),
+    Mixer(mix::Input),
+}
+
+impl Output {
+    pub(crate) fn open(helper: Option<&Path>, bt_pcm: Option<&str>) -> Result<(Pipe, Self), String> {
+        if let Some(pcm) = bt_pcm.filter(|pcm| mix::mixes(pcm)) {
+            let (pipe, input) = mix::open(pcm, CHANNELS, 64 * 1024).map_err(|e| format!("Bluetooth: {e}"))?;
+            #[cfg(unix)]
+            let pipe = tokio::net::unix::pipe::Sender::from_file(pipe).map_err(|e| format!("Bluetooth: {e}"))?;
+            #[cfg(not(unix))]
+            let pipe = tokio::fs::File::from_std(pipe);
+            return Ok((Box::new(pipe), Self::Mixer(input)));
+        }
+        let mut child = output_for_device(helper, bt_pcm)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .map_err(|e| format!("Не удалось запустить aplay: {e}"))?;
+        let pipe = child.stdin.take().ok_or("Нет входа aplay")?;
+        Ok((Box::new(pipe), Self::Process(Aplay(Some(child)))))
+    }
+
+    /// Доиграл ли закрытый канал. Про процесс отвечает `finish`.
+    pub(crate) fn ended(&self) -> bool {
+        matches!(self, Self::Mixer(input) if input.ended().is_some())
+    }
+
+    /// Дать доиграть. Канал к этому моменту уже закрыт.
+    async fn finish(self) {
+        match self {
+            Self::Process(mut child) => child.finish().await,
+            Self::Mixer(input) => input.finish(Duration::from_secs(2)).await,
+        }
+    }
+}
+
+pub(crate) struct Aplay(pub(crate) Option<tokio::process::Child>);
 
 impl Aplay {
     async fn finish(&mut self) {
@@ -125,6 +362,7 @@ impl Aplay {
             let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
             if child.id().is_some() {
                 let _ = child.kill().await;
+                crate::dmix::free_abandoned();
             }
         }
     }
@@ -149,13 +387,14 @@ impl Drop for Aplay {
                     .is_err()
                 {
                     let _ = child.kill().await;
+                    crate::dmix::free_abandoned();
                 }
             });
         }
     }
 }
 
-fn mini1_helper(data: &Path) -> Option<PathBuf> {
+pub(crate) fn mini1_helper(data: &Path) -> Option<PathBuf> {
     data.join("mini1-pcm")
         .is_file()
         .then(|| data.join("mini1-pcm"))
@@ -177,16 +416,34 @@ fn downmix(stereo_pcm: &[u8], out: &mut Vec<u8>) {
     }
 }
 
-fn output_command(helper: Option<&Path>) -> tokio::process::Command {
-    match helper {
-        Some(helper) => {
+pub(crate) fn output_command(helper: Option<&Path>) -> tokio::process::Command {
+    let bt_pcm = crate::bluetooth::output_pcm_for(crate::bluetooth::AudioRole::Music);
+    if bt_pcm.is_none() { crate::dmix::free_abandoned(); }
+    output_for_device(helper, bt_pcm.as_deref())
+}
+
+fn output_for_device(helper: Option<&Path>, bt_pcm: Option<&str>) -> tokio::process::Command {
+    match (bt_pcm, helper) {
+        (Some(dev), _) => {
+            let aplay = if Path::new("/usr/bin/aplay").exists() {
+                "/usr/bin/aplay"
+            } else {
+                "aplay"
+            };
+            let mut command = tokio::process::Command::new(aplay);
+            command.args([
+                "-q", "-D", dev, "-t", "raw", "-f", "S16_LE", "-r", "48000", "-c", "2",
+            ]);
+            command
+        }
+        (None, Some(helper)) => {
             let mut command = tokio::process::Command::new(helper);
             command
                 .env("LD_LIBRARY_PATH", "/system/vendor/quasar/libs")
                 .arg("48000");
             command
         }
-        None => {
+        (None, None) => {
             let aplay = if Path::new("/usr/bin/aplay").exists() {
                 "/usr/bin/aplay"
             } else {
@@ -201,7 +458,7 @@ fn output_command(helper: Option<&Path>) -> tokio::process::Command {
     }
 }
 
-async fn write_audio(stdin: &mut tokio::process::ChildStdin, data: &[u8]) -> io::Result<()> {
+pub(crate) async fn write_audio(stdin: &mut Pipe, data: &[u8]) -> io::Result<()> {
     tokio::time::timeout(Duration::from_secs(3), stdin.write_all(data))
         .await
         .map_err(|_| io::Error::other("ALSA не принимает звук"))?
@@ -381,16 +638,16 @@ pub struct Mp3StreamPlayer {
     allowed_hosts: Vec<String>,
     gain: Arc<AtomicU32>,
     state: Arc<Mutex<StreamState>>,
-    task: Mutex<Option<JoinHandle<()>>>,
+    task: Mutex<Option<Running>>,
     generation: AtomicU64,
 }
 
 impl Drop for Mp3StreamPlayer {
     fn drop(&mut self) {
         if let Ok(mut guard) = self.task.lock()
-            && let Some(handle) = guard.take()
+            && let Some(running) = guard.take()
         {
-            handle.abort();
+            running.handle.abort();
         }
     }
 }
@@ -419,8 +676,8 @@ impl Mp3StreamPlayer {
 
     pub fn stop(&self) {
         self.generation.fetch_add(1, Ordering::SeqCst);
-        if let Some(handle) = self.task.lock().unwrap().take() {
-            handle.abort();
+        if let Some(running) = self.task.lock().unwrap().take() {
+            running.fade_away(FADE_OUT_MS);
         }
         let mut st = self.state.lock().unwrap();
         *st = StreamState {
@@ -453,9 +710,28 @@ impl Mp3StreamPlayer {
         let url = permitted_url(raw_url, &self.allowed_hosts)?;
         let client = build_stream_client(&route)?;
         let generation = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
-        if let Some(prev) = self.task.lock().unwrap().take() {
-            prev.abort();
-        }
+        let was_playing = self.state.lock().unwrap().playing;
+        let fade_in_ms = match self.task.lock().unwrap().take() {
+            // перемотка того же трека — короткая склейка. Плагин на каждую перемотку берёт новую
+            // подписанную ссылку, поэтому старт не с начала во время игры — тоже перемотка.
+            Some(prev) if prev.url == url.as_str() || (was_playing && start_sec > 0.5) => {
+                prev.fade_away(SEEK_FADE_MS);
+                SEEK_FADE_MS
+            }
+            // смена трека, пока играл прежний: настоящий кроссфейд внахлёст
+            Some(prev) if was_playing => {
+                prev.fade_away(CROSSFADE_MS);
+                CROSSFADE_MS
+            }
+            Some(prev) => {
+                prev.fade_away(FADE_OUT_MS);
+                FADE_IN_MS
+            }
+            None => FADE_IN_MS,
+        };
+        let fade_out = Arc::new(AtomicU32::new(0));
+        let fade_out_task = fade_out.clone();
+        let url_text = url.as_str().to_owned();
         {
             let mut st = self.state.lock().unwrap();
             *st = StreamState {
@@ -479,13 +755,13 @@ impl Mp3StreamPlayer {
         let handle = tokio::spawn(async move {
             let state_cb = state.clone();
             let res = stream_mp3(
-                &client,
-                &url,
-                &allowed,
+                Some((&client, &url, &allowed)),
                 start_sec.max(0.0),
                 known_dur.max(0.0),
                 mini1_helper(&data_dir).as_deref(),
                 &gain,
+                fade_in_ms,
+                &fade_out_task,
                 |pos, dur| {
                     let mut st = state_cb.lock().unwrap();
                     if st.generation == generation {
@@ -512,29 +788,48 @@ impl Mp3StreamPlayer {
                 st.error = err;
             }
         });
-        *self.task.lock().unwrap() = Some(handle);
+        *self.task.lock().unwrap() = Some(Running { handle, fade_out, url: url_text });
         Ok(generation)
     }
 }
 
+// Short, low-level left and right notes through the same decoder, resampler
+// and output path as jarvis.audio.play. No change to music gain or queue.
+pub async fn check_channels(data_dir: &Path) -> Result<(), String> {
+    stream_mp3(None, 0., 2.1, mini1_helper(data_dir).as_deref(),
+        &Arc::new(AtomicU32::new(1f32.to_bits())), 0, &Arc::new(AtomicU32::new(0)), |_, _| {}).await
+}
+
+type StreamSource<'a> = (&'a reqwest::Client, &'a reqwest::Url, &'a [String]);
+
 #[allow(clippy::too_many_arguments)]
 async fn stream_mp3(
-    http: &reqwest::Client,
-    url: &reqwest::Url,
-    allowed: &[String],
+    source: Option<StreamSource<'_>>,
     start_sec: f64,
     known_dur: f64,
     helper: Option<&Path>,
     gain_atomic: &Arc<AtomicU32>,
+    fade_in_ms: u32,
+    fade_out: &Arc<AtomicU32>,
     mut progress: impl FnMut(f64, f64),
 ) -> Result<(), String> {
+    let fade_in_total = u64::from(fade_in_ms) * u64::from(TARGET_RATE) / 1000;
+    let mut written: u64 = 0;
+    let mut eq = Eq::new();
+    // (сколько сэмплов уже затухает, всего сэмплов затухания)
+    let mut fading: Option<(u64, u64)> = None;
     let mut range_start = 0u64;
-    let mut initial_resp = open_stream_response(http, url, allowed, None).await?;
+    let mut initial_resp = match source {
+        Some((http, url, allowed)) => open_stream_response(http, url, allowed, None).await?,
+        None => reqwest::Response::from(axum::http::Response::new(
+            &include_bytes!("../assets/stereo-check.mp3")[..]
+        )),
+    };
     let content_len = initial_resp.content_length().unwrap_or(0);
     if start_sec > 0.5 && known_dur > 1.0 && content_len > 65536 {
         let est = ((start_sec / known_dur) * content_len as f64) as u64;
         let cand = est.saturating_sub(32768).min(content_len.saturating_sub(32768));
-        if cand > 0
+        if cand > 0 && let Some((http, url, allowed)) = source
             && let Ok(r) = open_stream_response(http, url, allowed, Some(cand)).await
         {
             if r.status() == StatusCode::PARTIAL_CONTENT {
@@ -560,9 +855,9 @@ async fn stream_mp3(
     let mut mono_bytes: Vec<u8> = Vec::with_capacity(4096);
     let mut resampler = Resampler::default();
 
-    let mono = helper.is_some();
-    let mut player_guard: Option<Aplay> = None;
-    let mut stdin: Option<tokio::process::ChildStdin> = None;
+    let mut device = None;
+    let mut player_guard: Option<Output> = None;
+    let mut stdin: Option<Pipe> = None;
     let mut gain = f32::from_bits(gain_atomic.load(Ordering::Relaxed)).clamp(0.0, 1.0);
     let mut next_write = Instant::now();
     let mut decoded_secs = if range_start > 0 && known_dur > 0.0 && content_len > 0 {
@@ -571,6 +866,7 @@ async fn stream_mp3(
         0.0
     };
     let mut first_audio = true;
+    let mut group = crate::multiroom::Lead::connected();
 
     loop {
         while !eof && buf.len() < MIN_BUFFER_BYTES {
@@ -598,10 +894,15 @@ async fn stream_mp3(
                     }
                 }
                 Some(Err(e)) => {
-                    if reopened < 1 && decoded_secs > 1.0 && bytes_received > 0 {
+                    if reopened < MAX_STREAM_REOPENS && decoded_secs > 1.0 && bytes_received > 0 {
                         reopened += 1;
-                        log::info!("аудиопоток: обрыв на {:.1} с, дочитываю с байта {bytes_received}", decoded_secs);
-                        if let Ok(r) = open_stream_response(http, url, allowed, Some(bytes_received)).await
+                        log::info!(
+                            "аудиопоток: обрыв на {:.1} с, дочитываю с байта {bytes_received} ({reopened}/{MAX_STREAM_REOPENS})",
+                            decoded_secs
+                        );
+                        tokio::time::sleep(STREAM_REOPEN_PAUSE).await;
+                        if let Some((http, url, allowed)) = source
+                            && let Ok(r) = open_stream_response(http, url, allowed, Some(bytes_received)).await
                             && r.status() == StatusCode::PARTIAL_CONTENT
                         {
                             stream = r.bytes_stream();
@@ -631,9 +932,15 @@ async fn stream_mp3(
                     continue;
                 }
                 Some(Err(e)) => {
-                    if reopened < 1 && decoded_secs > 1.0 && bytes_received > 0 {
+                    if reopened < MAX_STREAM_REOPENS && decoded_secs > 1.0 && bytes_received > 0 {
                         reopened += 1;
-                        if let Ok(r) = open_stream_response(http, url, allowed, Some(bytes_received)).await
+                        log::info!(
+                            "аудиопоток: обрыв на {:.1} с, дочитываю с байта {bytes_received} ({reopened}/{MAX_STREAM_REOPENS})",
+                            decoded_secs
+                        );
+                        tokio::time::sleep(STREAM_REOPEN_PAUSE).await;
+                        if let Some((http, url, allowed)) = source
+                            && let Ok(r) = open_stream_response(http, url, allowed, Some(bytes_received)).await
                             && r.status() == StatusCode::PARTIAL_CONTENT
                         {
                             stream = r.bytes_stream();
@@ -692,40 +999,69 @@ async fn stream_mp3(
         } else {
             gain + (target_gain - gain) * 0.1
         };
+        if fading.is_none() {
+            let ms = fade_out.load(Ordering::SeqCst);
+            if ms > 0 {
+                fading = Some((0, u64::from(ms) * u64::from(TARGET_RATE) / 1000));
+            }
+        }
+        if group.as_ref().is_some_and(|g|g.stale()) {
+            if let (Some(mut lead), Some(pipe))=(group.take(),stdin.as_mut()) {
+                lead.finish(pipe).await.map_err(|e|e.to_string())?;
+            }
+        }
+        if group.is_none(){group=crate::multiroom::Lead::connected();}
         out_bytes.clear();
+        eq.refresh();
         for &(l, r) in &resampled {
-            let ls = (l * gain * 32767.0).round().clamp(-32767.0, 32767.0) as i16;
-            let rs = (r * gain * 32767.0).round().clamp(-32767.0, 32767.0) as i16;
+            let (l, r) = if group.is_some() { (l,r) } else { eq.process(l, r) };
+            let mut k = gain * fade_in_gain(written, fade_in_total);
+            written += 1;
+            if let Some((pos, total)) = &mut fading {
+                k *= fade_out_gain(*pos, *total);
+                *pos += 1;
+            }
+            let ls = (l * k * 32767.0).round().clamp(-32767.0, 32767.0) as i16;
+            let rs = (r * k * 32767.0).round().clamp(-32767.0, 32767.0) as i16;
             out_bytes.extend_from_slice(&ls.to_le_bytes());
             out_bytes.extend_from_slice(&rs.to_le_bytes());
         }
 
+        // Follow a newly connected headset without restarting the track.
+        let route = crate::bluetooth::output_pcm_for(crate::bluetooth::AudioRole::Music);
+        if route != device {
+            stdin = None;
+            drop(player_guard.take());
+            device = route;
+        }
+        let mono = helper.is_some() && device.is_none();
         if stdin.is_none() {
-            let mut c = output_command(helper)
-                .stdin(Stdio::piped())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .kill_on_drop(true)
-                .spawn()
-                .map_err(|e| format!("Не удалось запустить aplay: {e}"))?;
-            let pipe = c.stdin.take().ok_or("Нет входа aplay")?;
+            let (pipe, output) = Output::open(helper, device.as_deref())?;
             stdin = Some(pipe);
-            player_guard = Some(Aplay(Some(c)));
+            player_guard = Some(output);
             next_write = Instant::now();
         }
         let Some(ref mut writer) = stdin else { break };
-        if !first_audio
+        if !first_audio && group.is_none()
             && let Some(deadline) = next_write.checked_sub(LEAD)
         {
             tokio::time::sleep_until(deadline.into()).await;
         }
         first_audio = false;
-        if mono {
+        if let Some(lead)=group.as_mut() {
+            lead.push(&out_bytes,&mut eq,mono,writer).await.map_err(|e|format!("Вывод в группу: {e}"))?;
+            // Lead already paces these frames. Never carry a local prebuffer
+            // deadline across a group change, reconnect or return to solo.
+            next_write = Instant::now();
+        } else if mono {
             downmix(&out_bytes, &mut mono_bytes);
             write_audio(writer, &mono_bytes)
                 .await
                 .map_err(|e| format!("Аудио вывод: {e}"))?;
         } else {
+            if device.is_none() {
+                crate::audio::send_vqe_ref_stereo_48k(&out_bytes);
+            }
             write_audio(writer, &out_bytes)
                 .await
                 .map_err(|e| format!("Аудио вывод: {e}"))?;
@@ -738,11 +1074,18 @@ async fn stream_mp3(
             decoded_secs
         };
         progress(decoded_secs.min(est_dur.max(decoded_secs)), est_dur);
+        // затухание дошло до нуля: дальше не пишем, aplay доигрывает буфер и выходит сам
+        if fading.is_some_and(|(pos, total)| pos >= total) {
+            break;
+        }
     }
 
+    if let (Some(lead),Some(pipe))=(group.as_mut(),stdin.as_mut()) {
+        lead.finish(pipe).await.map_err(|e|e.to_string())?;
+    }
     drop(stdin);
-    if let Some(mut guard) = player_guard {
-        guard.finish().await;
+    if let Some(output) = player_guard {
+        output.finish().await;
     }
     Ok(())
 }
@@ -750,6 +1093,195 @@ async fn stream_mp3(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Bluetooth-колонка для теста. Поддельные `aplay` и `dbus-send` ведут себя как BlueALSA: второй поток
+    /// получает отказ, а колонка освобождается не сразу. Маршрут, PATH и микшер общие на весь процесс,
+    /// поэтому `play` выполняется в отдельном. Возвращает, что прозвучало: отсчёты слева и справа.
+    #[cfg(target_os = "linux")]
+    fn on_bluetooth_speaker(play: impl Fn(&Path)) -> Option<Vec<(i16, i16)>> {
+        use std::{fs, os::unix::fs::PermissionsExt, process::Command};
+        const DIR: &str = "JARVIS_TEST_BLUETOOTH_DIR";
+        if Path::new("/usr/bin/aplay").exists() { return None; } // настоящий звук тесту не нужен
+        if let Some(dir) = std::env::var_os(DIR) {
+            use crate::bluetooth::{AudioRole, output_pcm_for, sync_settings};
+            sync_settings(&crate::settings::Settings { bt_mode: "source".into(), ..Default::default() });
+            assert!(output_pcm_for(AudioRole::Voice).is_some(), "колонка не найдена");
+            play(Path::new(&dir));
+            speaker_busy(Path::new(&dir), false);
+            return None;
+        }
+        let dir = std::env::temp_dir().join(format!("jarvis-bt-{}", crate::settings::rand_hex(6)));
+        fs::create_dir(&dir).unwrap();
+        for (name, script) in [
+            ("dbus-send", "[ -e \"${0%/*}/gone\" ] || echo 'object path \"/org/bluealsa/hci0/dev_AA_BB_CC_DD_EE_FF/a2dpsrc/sink\"'\n"),
+            ("aplay", r#"cd "${0%/*}"
+trap : INT
+mkdir busy 2>/dev/null || { echo refused >> log; exit 1; }
+echo opened >> log
+cat >> pcm
+sleep 0.1
+echo closed >> log
+rmdir busy
+"#),
+        ] {
+            fs::write(dir.join(name), format!("#!/bin/sh\n{script}")).unwrap();
+            fs::set_permissions(dir.join(name), fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let path = std::env::var("PATH").unwrap_or_default();
+        let test = std::thread::current().name().unwrap().to_owned();
+        let run = Command::new(std::env::current_exe().unwrap()).args(["--exact", &test, "--nocapture"])
+            .env(DIR, &dir).env("PATH", format!("{}:{path}", dir.display())).output().unwrap();
+        assert!(run.status.success(), "{}", String::from_utf8_lossy(&run.stderr));
+        assert_eq!(fs::read_to_string(dir.join("log")).unwrap(), "opened\nclosed\n", "звук должен идти одним потоком");
+        let frames = fs::read(dir.join("pcm")).unwrap().chunks_exact(4)
+            .map(|f| (i16::from_le_bytes([f[0], f[1]]), i16::from_le_bytes([f[2], f[3]]))).collect();
+        fs::remove_dir_all(dir).unwrap();
+        Some(frames)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn speaker_busy(dir: &Path, wanted: bool) {
+        let since = Instant::now();
+        while dir.join("busy").exists() != wanted {
+            assert!(since.elapsed() < Duration::from_secs(8), "колонка занята: {}", !wanted);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// 0,2 с голоса: ровно 1000 в обоих каналах.
+    #[cfg(target_os = "linux")]
+    fn answer(dir: &Path) -> Arc<crate::audio::Player> {
+        let player = crate::audio::Player::new(dir, Box::new(|| 50), Box::new(|| 1.0));
+        player.start(48_000).unwrap();
+        player.set_direct(true);
+        for _ in 0..10 { player.write(&[1000; 960]).unwrap(); }
+        assert!(!player.moved());
+        assert_eq!(player.delay(), crate::bluetooth::mix::DELAY);
+        player.finish_checked(Duration::from_secs(3)).unwrap();
+        player
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn answer_sounds_over_music_on_a_bluetooth_speaker() {
+        let Some(frames) = on_bluetooth_speaker(|dir| {
+            let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+            let data = dir.to_owned();
+            let music = rt.spawn(async move { check_channels(&data).await });
+            speaker_busy(dir, true);
+            std::thread::sleep(Duration::from_millis(500));
+            let player = answer(dir);
+            rt.block_on(music).unwrap().unwrap();
+            // Колонку отключили посреди разговора: следующая реплика должна открыть другой выход.
+            player.start(48_000).unwrap();
+            std::fs::write(dir.join("gone"), "").unwrap();
+            assert!(player.moved());
+            player.stop(true);
+        }) else { return };
+        // Музыка — ноты то слева, то справа.
+        let near = |v: i16, level: i32| (i32::from(v) - level).abs() <= 8;
+        let voice: Vec<usize> = (0..frames.len()).filter(|&i| near(frames[i].0, 1000) || near(frames[i].1, 1000)).collect();
+        assert!((9_000..11_000).contains(&voice.len()), "голоса {} отсчётов из 9600", voice.len());
+        let mixed = voice.iter().filter(|&&i| !near(frames[i].0, 1000) || !near(frames[i].1, 1000)).count();
+        assert!(mixed > 4_000, "музыка под голосом молчит: {mixed}");
+        let after = frames[voice[voice.len() - 1]..].iter().filter(|f| !near(f.0, 0) || !near(f.1, 0)).count();
+        assert!(after > 10_000, "музыка не продолжилась: {after}");
+    }
+
+    /// То же для плагина со своим процессом: Spotify, YouTube.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn answer_sounds_over_a_plugin_stream_on_a_bluetooth_speaker() {
+        use base64::{Engine, engine::general_purpose::STANDARD as B64};
+        let Some(frames) = on_bluetooth_speaker(|dir| {
+            let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+            let music = rt.spawn(async {
+                let block = B64.encode([300i16.to_le_bytes(), 500i16.to_le_bytes()].concat().repeat(960));
+                let mut slot = None;
+                for i in 0..75 {
+                    let reply = crate::multiroom::PluginOutput::route(&mut slot, json!({"first": i == 0, "pcm": block})).await.unwrap();
+                    assert_eq!(reply, json!({"active": true, "paced": true, "pcm": ""}));
+                }
+                while crate::multiroom::PluginOutput::route(&mut slot, json!({"first": false, "pcm": ""})).await.unwrap()["active"] == true {}
+            });
+            speaker_busy(dir, true);
+            std::thread::sleep(Duration::from_millis(400));
+            answer(dir);
+            rt.block_on(music).unwrap();
+        }) else { return };
+        let count = |frame| frames.iter().filter(|&&f| f == frame).count();
+        assert_eq!(count((1300, 1500)), 9_600, "голос поверх музыки");
+        assert_eq!(count((300, 500)), 75 * 960 - 9_600, "музыка без голоса");
+    }
+
+    #[test]
+    fn channel_check_has_separate_quiet_left_then_right_notes() {
+        let mut bytes = &include_bytes!("../assets/stereo-check.mp3")[..];
+        bytes = &bytes[nanomp3::id3v2_len(bytes)..];
+        let mut decoder = Box::new(nanomp3::Decoder::new());
+        let mut pcm = vec![0.0; nanomp3::MAX_SAMPLES_PER_FRAME];
+        let mut peaks = [[0f32; 2]; 2];
+        let mut n = 0;
+        while !bytes.is_empty() {
+            let (used, frame) = decoder.decode(bytes, &mut pcm);
+            assert!(used > 0);
+            bytes = &bytes[used..];
+            let frame = frame.unwrap();
+            assert_eq!(frame.sample_rate, 44100);
+            assert_eq!(frame.channels.num(), 2);
+            for pair in pcm[..2 * frame.samples_produced].chunks_exact(2) {
+                let half = usize::from(n >= 44100);
+                for i in 0..2 {
+                    peaks[half][i] = peaks[half][i].max(pair[i].abs());
+                }
+                n += 1;
+            }
+        }
+        assert!((90_000..100_000).contains(&n));
+        for (i, peak) in peaks.iter().enumerate() {
+            assert!((0.005..0.012).contains(&peak[i]), "{peaks:?}");
+            assert!(peak[1-i] < 0.0005, "{peaks:?}");
+        }
+    }
+
+    #[test]
+    fn eq_is_transparent_when_flat_and_boosts_bass() {
+        let mut eq = Eq::new();
+        set_eq([0, 0, 0]);
+        eq.refresh();
+        assert_eq!(eq.process(0.3, -0.2), (0.3, -0.2));
+        // +6 дБ баса: синус 60 Гц выходит громче, чем 5 кГц
+        let mut bass = Biquad::new(0, 120.0, 6.0);
+        let amp = |bq: &mut Biquad, f: f32| {
+            let mut peak = 0f32;
+            for i in 0..48_000 {
+                let x = (2.0 * std::f32::consts::PI * f * i as f32 / TARGET_RATE as f32).sin();
+                let y = bq.run(0, x);
+                if i > 24_000 {
+                    peak = peak.max(y.abs());
+                }
+            }
+            peak
+        };
+        let low = amp(&mut bass, 60.0);
+        let mut bass2 = Biquad::new(0, 120.0, 6.0);
+        let high = amp(&mut bass2, 5000.0);
+        assert!(low > 1.7 && (high - 1.0).abs() < 0.05, "low {low} high {high}");
+    }
+
+    #[test]
+    fn crossfade_keeps_constant_power() {
+        let total = 48_000;
+        for pos in (0..=total).step_by(4_000) {
+            let a = fade_out_gain(pos, total);
+            let b = fade_in_gain(pos, total);
+            let power = a * a + b * b;
+            assert!((power - 1.0).abs() < 1e-4, "{pos}: {power}");
+        }
+        assert_eq!(fade_out_gain(total, total), 0.0);
+        assert_eq!(fade_in_gain(total, total), 1.0);
+        assert_eq!(fade_in_gain(0, 0), 1.0);
+    }
 
     #[test]
     fn md5_matches_rfc1321_and_yandex_vector() {
@@ -791,5 +1323,57 @@ mod tests {
             (total_out as isize - expected as isize).abs() <= 4,
             "got {total_out}, expected ~{expected}"
         );
+    }
+
+    fn allow(rules: &[&str]) -> Vec<String> {
+        rules.iter().map(|rule| (*rule).to_string()).collect()
+    }
+
+    #[test]
+    fn permitted_url_keeps_exact_wildcard_and_origin_rules() {
+        let rules = allow(&[
+            "API.Example.com",
+            "*.example.org",
+            "https://secure.example.net:8443",
+        ]);
+        assert!(permitted_url("http://api.example.com/x", &rules).is_ok());
+        assert!(permitted_url("https://sub.example.org/x", &rules).is_ok());
+        assert!(permitted_url("https://example.org/x", &rules).is_err());
+        assert!(permitted_url("https://secure.example.net:8443/x", &rules).is_ok());
+        assert!(permitted_url("https://secure.example.net/x", &rules).is_err());
+        assert!(permitted_url("http://evil.example/x", &rules).is_err());
+    }
+
+    #[test]
+    fn permitted_url_matches_ipv4_and_ipv6_cidr() {
+        let v4 = allow(&["192.168.0.0/16", "10.0.0.0/8"]);
+        assert!(permitted_url("http://192.168.1.50/x", &v4).is_ok());
+        assert!(permitted_url("http://10.200.3.4/x", &v4).is_ok());
+        assert!(permitted_url("http://8.8.8.8/x", &v4).is_err());
+        // CIDR не резолвит DNS: имя localhost не покрыто подсетью 127.0.0.0/8.
+        assert!(permitted_url("http://localhost/x", &allow(&["127.0.0.0/8"])).is_err());
+        let v6 = allow(&["::1/128"]);
+        assert!(permitted_url("http://[::1]:8080/x", &v6).is_ok());
+        assert!(permitted_url("http://[::2]:8080/x", &v6).is_err());
+        let net6 = allow(&["2001:db8::/32"]);
+        assert!(permitted_url("http://[2001:db8:abcd::1]/x", &net6).is_ok());
+        assert!(permitted_url("http://[2001:db9::1]/x", &net6).is_err());
+    }
+
+    #[test]
+    fn permitted_url_ignores_malformed_cidr_rules() {
+        for rule in [
+            "192.168.0.0/33",
+            "1.2.3.4/",
+            "/24",
+            "2001:db8::/129",
+            "10.0.0.0/x",
+        ] {
+            assert!(
+                permitted_url("http://10.0.0.1/x", &allow(&[rule])).is_err(),
+                "{rule}"
+            );
+        }
+        assert!(permitted_url("http://10.0.0.1/x", &allow(&["10.0.0.0/8"])).is_ok());
     }
 }

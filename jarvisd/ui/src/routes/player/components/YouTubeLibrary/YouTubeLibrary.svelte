@@ -1,5 +1,5 @@
 <script>
-  import { onMount } from "svelte";
+  import { onMount, untrack } from "svelte";
   import { icon, toast } from "#helpers/core.js";
   import { speaker } from "#state/panelState.js";
   import {
@@ -14,7 +14,17 @@
   import qStyles from "../PlayerQueue/PlayerQueue.module.css";
   import styles from "./YouTubeLibrary.module.css";
 
-  let tab = $state("liked");
+  let {
+    footer = null,
+    embed = false,
+    externalTab = undefined,
+    externalPlaylist = undefined,
+    onlibrary = undefined,
+    onselectplaylist = undefined,
+  } = $props();
+  let pickedTab = $state("liked");
+  let tab = $derived(externalTab || pickedTab);
+  let lastExtPlaylistKey = "";
   let library = $state.raw(null);
   let loading = $state(false);
   let loadError = $state("");
@@ -23,6 +33,11 @@
   let playlistTracks = $state.raw([]);
   let playlistLoading = $state(false);
   let playlistError = $state("");
+  let likedPageLoading = $state(false);
+  let playlistPageLoading = $state(false);
+  let likedHasMore = $state(true);
+  let playlistHasMore = $state(true);
+  let pageSentinel = $state(null);
   let busy = $state(false);
   let likedSet = $state.raw(new Set());
   let lastSignedKey = "";
@@ -47,8 +62,12 @@
       : "",
   );
   let liked = $derived(library?.liked || []);
+  let likedCount = $derived(library?.liked_total ?? liked.length);
   let playlists = $derived(library?.playlists || []);
   let needle = $derived(filterText.trim().toLowerCase());
+  let canLoadMore = $derived(signedIn && (tab === "liked"
+    ? library && likedHasMore && !loading && !likedPageLoading && !loadError
+    : selectedPlaylist && playlistHasMore && !playlistLoading && !playlistPageLoading && !playlistError));
   let filteredLiked = $derived(
     liked
       .map((track, index) => ({ track, index }))
@@ -73,22 +92,49 @@
       ),
   );
 
+  $effect(() => {
+    if (!canLoadMore) return;
+    if (needle) {
+      untrack(() => void loadMore());
+      return;
+    }
+    if (!pageSentinel) return;
+    const observer = new IntersectionObserver((entries) => {
+      if (entries.some((entry) => entry.isIntersecting)) void loadMore();
+    }, { rootMargin: "320px" });
+    observer.observe(pageSentinel);
+    return () => observer.disconnect();
+  });
+
+  $effect(() => {
+    const extKey = externalPlaylist?.key || "";
+    if (extKey !== lastExtPlaylistKey) {
+      lastExtPlaylistKey = extKey;
+      filterText = "";
+      if (externalPlaylist?.playlist) {
+        void openPlaylist(externalPlaylist.playlist);
+      } else {
+        selectedPlaylist = null;
+        playlistTracks = [];
+        playlistError = "";
+      }
+    }
+  });
   onMount(() => {
     return subscribeLikes((ids, change) => {
       likedSet = new Set(ids);
       if (change?.id && library) {
-        const currentLiked = library.liked || [];
-        const rest = currentLiked.filter((item) => item.ID !== change.id);
-        let nextLiked = rest;
         if (change.liked) {
-          const entry = {
-            ID: change.id,
-            Title: change.track?.Title || change.id,
-            Author: change.track?.Author || "",
+          void fetchLibrary();
+        } else {
+          const rest = (library.liked || []).filter((item) => item.ID !== change.id);
+          const gone = (library.liked || []).length - rest.length;
+          library = {
+            ...library,
+            liked: rest,
+            ...(typeof library.liked_total === "number" && { liked_total: Math.max(0, library.liked_total - gone) }),
           };
-          nextLiked = [entry, ...rest];
         }
-        library = { ...library, liked: nextLiked };
       }
     });
   });
@@ -102,6 +148,8 @@
       selectedPlaylist = null;
       playlistTracks = [];
       playlistError = "";
+      likedHasMore = true;
+      playlistHasMore = true;
       return;
     }
     if (key !== lastSignedKey) {
@@ -110,18 +158,31 @@
     }
   });
 
-  async function fetchLibrary(refresh = false) {
+  // Лайки могли сдвинуться между страницами, а ключ строки там — сам трек.
+  function withoutRepeats(have, more) {
+    const known = new Set(have.map((track) => track.ID));
+    return [...have, ...(more || []).filter((track) => !known.has(track.ID))];
+  }
+
+  async function fetchLibrary(refresh = false, append = false) {
     if (!signedIn) return;
+    if (append && (loading || likedPageLoading || !likedHasMore || loadError)) return;
     const seq = ++librarySeq;
-    loading = true;
+    if (append) likedPageLoading = true;
+    else loading = true;
     loadError = "";
     try {
-      const data = await youtubeLibrary(refresh);
+      const offset = append ? liked.length : 0;
+      const data = await youtubeLibrary(refresh, offset, 50);
       if (seq !== librarySeq) return;
-      library = data;
+      library = append
+        ? { ...library, ...data, liked: withoutRepeats(liked, data?.liked) }
+        : data;
+      likedHasMore = liked.length > offset && liked.length < likedCount;
       loadError = data?.error || "";
+      onlibrary?.({ source: "youtube", playlists: data?.playlists || [], likedCount: data?.liked_total ?? (data?.liked || []).length });
       if (Array.isArray(data?.liked)) {
-        syncLikedIds(data.liked.map((t) => t.ID));
+        syncLikedIds(data.liked.map((t) => t.ID), append || (data.liked_total ?? 0) > data.liked.length);
       }
       if (refresh && selectedPlaylist) {
         void openPlaylist(selectedPlaylist, true);
@@ -131,28 +192,40 @@
         loadError = error?.message || "Не удалось загрузить медиатеку";
       }
     } finally {
-      if (seq === librarySeq) loading = false;
+      if (append) likedPageLoading = false;
+      else if (seq === librarySeq) loading = false;
     }
   }
 
-  async function openPlaylist(pl, refresh = false) {
+  async function openPlaylist(pl, refresh = false, append = false) {
     if (!pl?.ID) return;
+    if (append && (playlistLoading || playlistPageLoading || !playlistHasMore || playlistError)) return;
     const seq = ++playlistSeq;
-    selectedPlaylist = pl;
-    playlistTracks = [];
-    playlistError = "";
-    playlistLoading = true;
+    if (!append) {
+      selectedPlaylist = pl;
+      playlistTracks = [];
+      playlistError = "";
+      playlistHasMore = true;
+      playlistLoading = true;
+    } else playlistPageLoading = true;
     try {
-      const data = await youtubePlaylistItems(pl.ID, refresh);
+      const data = await youtubePlaylistItems(pl.ID, refresh, append ? playlistTracks.length : 0, 50);
       if (seq !== playlistSeq) return;
-      playlistTracks = data?.tracks || [];
+      playlistTracks = append ? [...playlistTracks, ...(data?.tracks || [])] : (data?.tracks || []);
+      playlistHasMore = Boolean(data?.tracks?.length) && playlistTracks.length < (data?.total ?? playlistTracks.length);
     } catch (error) {
       if (seq === playlistSeq) {
         playlistError = error?.message || "Не удалось загрузить плейлист";
       }
     } finally {
-      if (seq === playlistSeq) playlistLoading = false;
+      if (append) playlistPageLoading = false;
+      else if (seq === playlistSeq) playlistLoading = false;
     }
+  }
+
+  async function loadMore() {
+    if (tab === "liked") await fetchLibrary(false, true);
+    else if (selectedPlaylist) await openPlaylist(selectedPlaylist, false, true);
   }
 
   async function playAction(body) {
@@ -204,24 +277,25 @@
 </script>
 
 {#if signedIn}
-  <section class={["card", styles.section]} aria-labelledby="yt-library-title">
-    <div class="card-head">
+  <section class={["card", styles.section, { [styles.embed]: embed }]} aria-labelledby="yt-library-title">
+    {#if !embed}
+    <div class="card-head library-head">
       <div>
-        <h2 id="yt-library-title">Медиатека YouTube</h2>
+        <h2 id="yt-library-title">YouTube</h2>
         <span class="meta">{accountLabel ? `${accountLabel} · ` : ""}лайки и сохранённые плейлисты</span>
       </div>
       <div class={styles.headRight}>
-        <div class="seg sm" role="tablist" aria-label="Разделы медиатеки YouTube">
+        <div class="section-pills" role="tablist" aria-label="Разделы медиатеки YouTube">
           <button
             type="button"
             role="tab"
             class={{ on: tab === "liked" }}
             aria-selected={tab === "liked"}
             onclick={() => {
-              tab = "liked";
+              pickedTab = "liked";
             }}
           >
-            Лайки{#if liked.length}<small>{liked.length}</small>{/if}
+            Мне нравится{#if likedCount}<small>{likedCount}</small>{/if}
           </button>
           <button
             type="button"
@@ -229,7 +303,7 @@
             class={{ on: tab === "playlists" }}
             aria-selected={tab === "playlists"}
             onclick={() => {
-              tab = "playlists";
+              pickedTab = "playlists";
             }}
           >
             Плейлисты{#if playlists.length}<small>{playlists.length}</small>{/if}
@@ -247,6 +321,24 @@
         </button>
       </div>
     </div>
+    {:else}
+      <div class={styles.embedHead}>
+        <div>
+          <h2 id="yt-library-title">{selectedPlaylist ? selectedPlaylist.Title : tab === "playlists" ? "Плейлисты YouTube" : "Мне нравится · YouTube Music"}</h2>
+          {#if accountLabel}<span class="meta">{accountLabel}</span>{/if}
+        </div>
+        <button
+          class={["cbtn", styles.refreshBtn]}
+          type="button"
+          disabled={loading || playlistLoading}
+          data-tip="Обновить медиатеку"
+          aria-label="Обновить медиатеку"
+          onclick={() => fetchLibrary(true)}
+        >
+          {@html icon("refresh")}
+        </button>
+      </div>
+    {/if}
 
     {#if loadError}
       <p class={styles.errorNote}>{loadError}</p>
@@ -342,11 +434,14 @@
               </li>
             {/each}
           </ul>
-        {:else}
+        {:else if !likedHasMore && !loadError}
           <p class="empty">По фильтру «{filterText}» в лайках ничего не найдено</p>
         {/if}
+        {#if likedHasMore && !loadError}
+          <div bind:this={pageSentinel} class="empty">{needle ? "Ищу по всему списку…" : likedPageLoading ? "Загружаю ещё…" : ""}</div>
+        {/if}
       {:else}
-        <p class="empty">Понравившиеся видео пока не найдены в аккаунте YouTube</p>
+        <p class="empty">В «Мне нравится» на YouTube Music пока нет треков</p>
       {/if}
     {:else if selectedPlaylist}
       <div class={styles.toolbar}>
@@ -437,10 +532,13 @@
             </li>
           {/each}
         </ul>
-      {:else if playlistTracks.length}
+      {:else if playlistTracks.length && !playlistHasMore}
         <p class="empty">По фильтру «{filterText}» в плейлисте ничего не найдено</p>
-      {:else}
+      {:else if !playlistHasMore && !playlistTracks.length}
         <p class="empty">В этом плейлисте нет доступных видео</p>
+      {/if}
+      {#if playlistHasMore && !playlistLoading && !playlistError}
+        <div bind:this={pageSentinel} class="empty">{needle ? "Ищу по всему списку…" : playlistPageLoading ? "Загружаю ещё…" : ""}</div>
       {/if}
     {:else if loading && !library}
       <p class="empty">Загружаю плейлисты…</p>
@@ -452,7 +550,7 @@
               class={qStyles.track}
               type="button"
               aria-label={`Открыть плейлист «${pl.Title}»`}
-              onclick={() => openPlaylist(pl)}
+              onclick={() => { void openPlaylist(pl); onselectplaylist?.(pl); }}
             >
               {#if pl.Thumb}
                 <img class={qStyles.image} src={pl.Thumb} alt="" loading="lazy" />
@@ -484,5 +582,6 @@
     {:else}
       <p class="empty">Сохранённых плейлистов в аккаунте YouTube пока нет</p>
     {/if}
+    {@render footer?.()}
   </section>
 {/if}

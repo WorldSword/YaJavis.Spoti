@@ -1,345 +1,386 @@
 <script module>
-  const effects = [
-    ["listening", "Дыхание"],
-    ["thinking", "Огонёк по кругу"],
-    ["speaking", "Пульс"],
-    ["alarm", "Таймер"],
-    ["error", "Ошибка"],
-    ["bluetooth", "Bluetooth"],
-  ];
   const styleOptions = [
     ["builtin", "Джарвис"],
-    ["system", "Системные (свой цвет)"],
-    ["native", "Как у Алисы"],
+    ["native", "Алиса"],
   ];
-  const presets = ["#ffffff", "#ff3b30", "#ff9500", "#ffcc00", "#34c759", "#00c7be", "#00b4ff", "#3d6bff", "#5a2dff", "#ff2d92"];
-  const previewSeconds = 30;
-  const previewInterval = 140;
-  const initialHue = 197;
-
-  function toHex(hue, saturation) {
-    function channel(offset) {
-      const position = (offset + hue / 60) % 6;
-      const intensity = 1 - saturation * Math.max(0, Math.min(position, 4 - position, 1));
-      return Math.round(intensity * 255).toString(16).padStart(2, "0");
-    }
-    return "#" + [5, 3, 1].map(channel).join("");
-  }
-
-  function fromHex(hex) {
-    const match = /^#?([0-9a-f]{6})$/i.exec(hex.trim());
-    if (!match) return null;
-    const rgb = Number.parseInt(match[1], 16);
-    const red = (rgb >> 16 & 255) / 255;
-    const green = (rgb >> 8 & 255) / 255;
-    const blue = (rgb & 255) / 255;
-    const high = Math.max(red, green, blue);
-    const difference = high - Math.min(red, green, blue);
-    let angle = 0;
-    if (difference) {
-      if (high === red) angle = (green - blue) / difference;
-      else if (high === green) angle = (blue - red) / difference + 2;
-      else angle = (red - green) / difference + 4;
-    }
-    return { hue: (angle * 60 + 360) % 360, saturation: high ? difference / high : 0 };
-  }
-
+  // На кольце остались «Капли»; цвет капель — по обложке, свой или радуга RGB по кругу.
+  const musicModes = [
+    ["cover_one", "Один цвет"],
+    ["gradient", "Градиент"],
+    ["cover_two", "2 цвета"],
+    ["cover_three", "3 цвета"],
+    ["custom", "Свой"],
+    ["rgb", "RGB"],
+    ["alice", "Как у Алисы"],
+  ];
+  // Пресеты анимации спектра из прошивки Алисы.
+  const alicePresets = [
+    ["ball", "Шар"],
+    ["disco", "Диско"],
+    ["polar", "Сияние"],
+    ["blink", "Вспышки"],
+  ];
+  const displayStyles = [
+    ["bars", "Столбики"],
+    ["eyes", "Глаза в такт музыке"],
+    ["title", "Название трека"],
+    ["elapsed", "От начала трека"],
+    ["remaining", "До конца трека"],
+    ["off", "Часы"],
+  ];
+  const orionStyles = [
+    ["orion_spectrum", "Спектр · 21 столбик"],
+    ["orion_columns", "Столбики · 11 с зазорами"],
+    ["orion_mirror", "Зеркало · бас в центре"],
+    ["orion_pulse", "Пульс · от середины"],
+    ["orion_wave", "Волна · с отражением"],
+  ];
+  const clockDisplayStyles = [
+    ["off", "Часы"],
+    ["elapsed", "От начала трека"],
+    ["remaining", "До конца трека"],
+  ];
+  const eyeStyles = [
+    ["small", "Человечек с ручками"],
+    ["big", "Большие глаза"],
+    ["wave", "Волна из тирешек"],
+  ];
+  const lamps = [["night", "Ночник"], ["lava", "Лава-лампа"], ["candle", "Свеча"]];
   const percent = (value) => value + "%";
 </script>
 
 <script>
+  import SettingSelect from "#components/SettingSelect.svelte";
+  import SettingRange from "#components/SettingRange.svelte";
   import { onMount } from "svelte";
-  import { api, jelly, toast } from "#helpers/core.js";
+  import { api, toast } from "#helpers/core.js";
   import { S, reload, speaker } from "#state/panelState.js";
+  import DisplayAnimation from "./DisplayAnimation.svelte";
   import styles from "./Lighting.module.css";
 
-  const available = S.speaker.leds;
+  let { clockFields, clockOn, brightness } = $props();
+  let available = $derived(($speaker?.speaker || S.speaker).leds);
+  let station2 = $derived(($speaker?.speaker || S.speaker).model_id === "station2");
+  let brightnessLabel = $derived(station2 ? "Яркость панели" : "Яркость кольца");
   const controller = new AbortController();
   const { signal } = controller;
-  let enabled = $state(!!S.settings.led?.enabled);
-  let saving = $state(false);
-  let style = $state(S.settings.led?.style || "builtin");
-  let savingStyle = $state(false);
-  let ledPatterns = $derived($speaker?.speaker?.led_patterns || S.speaker?.led_patterns || { available: false, names: [], clock_binscled: false });
-  let hue = $state(initialHue);
-  let saturation = $state(1);
-  let brightness = $state(70);
-  let effect = $state("listening");
-  let hex = $state(toHex(initialHue, 1).toUpperCase());
-  let invalidHex = $state(false);
-  let lit = $state(false);
-  let saturationTrack = $state();
-  let brightnessTrack = $state();
-  let saturationSlider;
-  let pointer;
-  let queued;
-  let sending = false;
-  let sendTimer;
-  let statusTimer;
-  let lastPreview = 0;
-  let color = $derived(toHex(hue, saturation));
-  let angle = $derived((hue - 90) * Math.PI / 180);
+  const led = S.settings.led || {};
+  let enabled = $state(!!led.enabled);
+  let style = $state(led.style === "native" ? "native" : "builtin");
+  let musicLighting = $state(led.music !== false);
+  let musicMode = $state(led.music_mode || "cover_two");
+  let usesCover = $derived(["cover_one", "cover_two", "cover_three", "gradient"].includes(musicMode));
+  let musicColor = $state(led.music_color || "#8d5cff");
+  let musicBrightness = $state(led.music_brightness || 100);
+  let ringBrightness = $state(led.brightness || 45);
+  let clockOptions = $derived(S.speaker.model_id === "station3"
+    ? [clockDisplayStyles[0], ...orionStyles, ...clockDisplayStyles.slice(1)] : clockDisplayStyles);
+  let musicDisplay = $state([...displayStyles, ...orionStyles].some(([id]) => id === led.music_display) ? led.music_display : "bars");
+  let clockMusicDisplay = $derived(clockOptions.some(([id]) => id === musicDisplay) ? musicDisplay : "off");
+  let alicePreset = $state(led.alice_preset || "ball");
+  let eyes = $state(led.eyes !== false);
+  let eyeStyle = $state(eyeStyles.some(([id]) => id === led.eye_style) ? led.eye_style : "small");
+  let moodsOn = $state(led.moods !== false);
+  let autoBrightness = $state(led.auto_brightness !== false);
+  let aliceAnimations = $state(led.alice_animations !== false);
+  let withAlice = $derived(!S.settings.standalone_no_alice);
+  let lamp = $state(null);
+  let ownLamps = $state([]);
+  let lampsKnown = false;
+  let lightSensor = $state(null);
+  let ambient = $state(null);
+  let lampVersion = 0;
+  let saving = $state("");
+  let supportsMusic = $derived(($speaker?.speaker || S.speaker)?.music_lighting);
+  let supportsDisplay = $derived(($speaker?.speaker || S.speaker)?.display_animation);
+  let supportsClockDisplay = $derived(($speaker?.speaker || S.speaker)?.clock_display);
+  let ledPatterns = $derived($speaker?.speaker?.led_patterns || S.speaker?.led_patterns || { available: false, names: [] });
 
   onMount(() => {
-    if (!available) return;
-    saturationSlider = jelly(saturationTrack, {
-      label: "Насыщенность", min: 0, max: 100, step: 1, value: 100, format: percent,
-      onInput: (value) => changeSaturation(value, false),
-      onChange: (value) => changeSaturation(value, true),
-    });
-    const brightnessSlider = jelly(brightnessTrack, {
-      label: "Яркость", min: 5, max: 100, step: 5, value: brightness, format: percent,
-      onInput: (value) => changeBrightness(value, false),
-      onChange: (value) => changeBrightness(value, true),
-    });
-    return () => {
-      controller.abort();
-      clearTimeout(sendTimer);
-      clearTimeout(statusTimer);
-      saturationSlider.destroy();
-      brightnessSlider.destroy();
-    };
+    let timer;
+    async function refresh() {
+      if (!document.hidden) {
+        const version = lampVersion;
+        try {
+          const state = await api("GET", "/api/leds/lamp", undefined, { signal });
+          if (version === lampVersion && saving !== "lamp") lamp = state?.lamp || null;
+          ownLamps = lamps.filter(([id]) => state?.lamps?.includes(id));
+          lampsKnown = true;
+          lightSensor = !!state?.light_sensor;
+          ambient = state?.ambient;
+        } catch {
+          lightSensor ??= false;
+          ambient = null;
+        }
+      }
+      if (!signal.aborted && (!lampsKnown || lightSensor || ownLamps.length)) timer = setTimeout(refresh, autoBrightness ? 1000 : 3000);
+    }
+    if (available) void refresh();
+    return () => { clearTimeout(timer); controller.abort(); };
   });
 
-  async function changeEnabled(event) {
-    const input = event.currentTarget;
-    const next = input.checked;
-    input.checked = enabled;
-    saving = true;
+  /** Сохранить часть настроек подсветки; apply — обновить локальное состояние после успеха. */
+  async function change(key, patch, apply, message = "") {
+    if (saving) return;
+    saving = key;
     try {
-      await api("PUT", "/api/settings", { led: { enabled: next } });
+      await api("PUT", "/api/settings", { led: patch }, { signal });
       if (signal.aborted) return;
-      enabled = next;
+      apply();
       await reload();
-      if (!signal.aborted) toast(next ? "Подсветка включена" : "Подсветка выключена");
+      if (message && !signal.aborted) toast(message);
     } catch (error) {
       if (!signal.aborted) toast(error.message, true);
     } finally {
-      saving = false;
+      saving = "";
     }
   }
 
-  async function changeStyle(next) {
-    if (savingStyle || style === next) return;
-    if ((next === "system" || next === "native") && !ledPatterns.available) return;
-    savingStyle = true;
+  function toggle(next, key, apply, onMessage = "", offMessage = "") {
+    void change(key, { [key]: next }, () => apply(next), next ? onMessage : offMessage);
+  }
+
+  async function setLamp(next) {
+    if (saving) return;
+    saving = "lamp";
     try {
-      await api("PUT", "/api/settings", { led: { style: next } });
-      if (signal.aborted) return;
-      style = next;
-      await reload();
-      if (!signal.aborted) {
-        const label = styleOptions.find(([id]) => id === next)?.[1] || next;
-        toast(`Стиль анимаций: ${label}`);
-        preview();
-      }
+      const state = await api("POST", "/api/leds/lamp", { lamp: next || "off" }, { signal });
+      lampVersion++;
+      lamp = state?.lamp || null;
     } catch (error) {
       if (!signal.aborted) toast(error.message, true);
     } finally {
-      savingStyle = false;
+      saving = "";
     }
   }
 
-  function preview(immediate = true) {
-    enqueue({ mode: effect, color, brightness, seconds: previewSeconds, style }, immediate);
-  }
-
-  function enqueue(body, immediate) {
-    queued = { body, immediate };
-    flushPreview();
-  }
-
-  function flushPreview() {
-    clearTimeout(sendTimer);
-    if (signal.aborted || sending || !queued) return;
-    const delay = previewInterval - (Date.now() - lastPreview);
-    if (!queued.immediate && delay > 0) {
-      sendTimer = setTimeout(flushPreview, delay);
-      return;
-    }
-    const { body } = queued;
-    queued = undefined;
-    void sendPreview(body);
-  }
-
-  async function sendPreview(body) {
-    sending = true;
-    lastPreview = Date.now();
+  async function preview(mode) {
+    if (saving) return;
+    saving = "preview";
     try {
-      await api("POST", "/api/leds/preview", body, { signal });
-      clearTimeout(statusTimer);
-      lit = body.mode !== "off";
-      if (lit) statusTimer = setTimeout(() => lit = false, previewSeconds * 1000);
+      await api("POST", "/api/leds/preview", { mode }, { signal });
     } catch (error) {
       if (!signal.aborted) toast(error.message, true);
     } finally {
-      sending = false;
-      flushPreview();
+      saving = "";
     }
-  }
-
-  function syncHex() {
-    hex = color.toUpperCase();
-    invalidHex = false;
-  }
-
-  function applyColor(next) {
-    hue = next.hue;
-    saturation = next.saturation;
-    clearTimeout(saturationTrack.kt);
-    saturationSlider.set(Math.round(saturation * 100), true);
-  }
-
-  function changeHex(event) {
-    hex = event.currentTarget.value;
-    const parsed = fromHex(hex);
-    const trimmed = hex.trim();
-    invalidHex = !parsed && trimmed.replace(/^#/, "").length >= 6;
-    if (!parsed) return;
-    applyColor(parsed);
-    preview(false);
-  }
-
-  function choosePreset(preset) {
-    applyColor(fromHex(preset));
-    syncHex();
-    preview();
-  }
-
-  function changeSaturation(value, immediate) {
-    if (immediate && value === Math.round(saturation * 100)) return;
-    saturation = value / 100;
-    syncHex();
-    preview(immediate);
-  }
-
-  function changeBrightness(value, immediate) {
-    if (immediate && value === brightness) return;
-    brightness = value;
-    syncHex();
-    preview(immediate);
-  }
-
-  function changeHue(value) {
-    hue = (value + 360) % 360;
-    syncHex();
-    preview(false);
-  }
-
-  function dragHue(event) {
-    if (event.pointerId !== pointer) return;
-    const bounds = event.currentTarget.getBoundingClientRect();
-    const x = event.clientX - bounds.left - bounds.width / 2;
-    const y = event.clientY - bounds.top - bounds.height / 2;
-    changeHue(Math.atan2(y, x) * 180 / Math.PI + 90);
-  }
-
-  function startHue(event) {
-    if (pointer != null || event.button !== 0) return;
-    pointer = event.pointerId;
-    event.currentTarget.setPointerCapture(pointer);
-    dragHue(event);
-  }
-
-  function endHue(event) {
-    if (event.pointerId === pointer) pointer = undefined;
-  }
-
-  function hueKey(event) {
-    const delta = { ArrowRight: 5, ArrowUp: 5, ArrowLeft: -5, ArrowDown: -5 }[event.key];
-    if (delta == null) return;
-    event.preventDefault();
-    changeHue(hue + delta);
-  }
-
-  function selectEffect(mode) {
-    effect = mode;
-    syncHex();
-    preview();
   }
 </script>
 
-{#if available}
-  <div class={styles.lighting}>
-    <label class="sw">
-      <input type="checkbox" checked={enabled} disabled={saving} onchange={changeEnabled}>
-      <span class="tr"></span>
-      Подсвечивать кольцо, когда говорит Джарвис
-    </label>
-    <div class={styles.lab}>
-      <div class={styles.wheel}>
-        <div class={styles.hue} role="slider" tabindex="0" aria-label="Оттенок"
-          aria-valuemin="0" aria-valuemax="359" aria-valuenow={Math.floor(hue)}
-          onpointerdown={startHue} onpointermove={dragHue} onpointerup={endHue} onlostpointercapture={endHue}
-          onpointercancel={endHue} onkeydown={hueKey}>
-          <span class={styles.knob} style:left={`${50 + 40 * Math.cos(angle)}%`}
-            style:top={`${50 + 40 * Math.sin(angle)}%`} style:--c={toHex(hue, 1)}></span>
-        </div>
-        <button class={styles.core} type="button" aria-label="Предпросмотр подсветки" data-effect={effect}
-          style:--c={color} style:--b={0.35 + 0.65 * brightness / 100} onclick={() => preview()}>
-          <span class={styles.glow}></span>
-          <span class={styles.dot}></span>
-        </button>
-      </div>
+{#snippet autoBrightnessField()}
+  {#if lightSensor}
+    <div class="f">
+      <label for="led-auto-brightness">Автояркость</label>
+      <SettingSelect id="led-auto-brightness" label="Автояркость" value={autoBrightness} disabled={!!saving}
+        onchange={(next) => toggle(next, "auto_brightness", (v) => autoBrightness = v)} />
+      <small>{#if autoBrightness}{ambient ? `${ambient.lux.toLocaleString("ru-RU", {maximumFractionDigits: 1})} лк · ${ambient.percent < 1 ? "минимальная яркость" : "яркость " + ambient.percent + "%"}` : "Нет показаний датчика"}{". "}{/if}{station2 ? "Подсветка подстраивается под освещение." : "Часы и подсветка подстраиваются под освещение."}</small>
+    </div>
+  {/if}
+{/snippet}
 
-      <div class={styles.controls}>
-        <div class="f">
-          <span class="lbl">Стиль анимаций</span>
-          <div class="seg" role="group" aria-label="Стиль анимаций">
-            {#each styleOptions as [id, label] (id)}
-              <button type="button" class:on={style === id} aria-pressed={style === id}
-                disabled={savingStyle || ((id === "system" || id === "native") && !ledPatterns.available)}
-                onclick={() => changeStyle(id)}>{label}</button>
-            {/each}
+{#snippet lampField()}
+  {#if ownLamps.length === 1}
+    {@const [id, title] = ownLamps[0]}
+    <div class="f">
+      <label for="led-lamp">{title}</label>
+      <SettingSelect id="led-lamp" label={title} value={lamp === id} disabled={!!saving} onchange={(on) => setLamp(on ? id : null)} />
+      <small>Светит сверху, на индикаторе Алисы, пока не выключите. Во время разговора уступает ему место. Можно и голосом: «включи лава-лампу».</small>
+    </div>
+  {:else if ownLamps.length}
+    <div class="f">
+      <label for="led-lamp">Ночник</label>
+      <SettingSelect id="led-lamp" label="Ночник и лампы" value={lamp || ""} options={[["", "Выключен"], ...ownLamps]}
+        disabled={!!saving} onchange={(id) => setLamp(id || null)} />
+    </div>
+  {/if}
+{/snippet}
+
+<div class={styles.lighting}>
+  {#if !station2}
+    <section class="sec">
+      <div class="sec-h"><h2>Часы</h2></div>
+      <div class="sec-b">
+        {@render clockFields(!autoBrightness || lightSensor === false)}
+        {@render autoBrightnessField()}
+        {#if supportsClockDisplay && !supportsDisplay}
+          {#if S.speaker.model_id === "station3"}
+            <div class="f">
+              <label for="orion-eyes">Мимика Джарвиса во время разговора</label>
+              <SettingSelect id="orion-eyes" label="Мимика Джарвиса во время разговора" value={eyes} disabled={!!saving}
+                onchange={(next) => toggle(next, "eyes", (v) => eyes = v)} />
+              <small>Глаза появляются вместо часов, когда экраном управляет Джарвис. Громкость и таймер остаются поверх мимики.</small>
+            </div>
+          {/if}
+          <div class="f">
+            <label for="led-clock-music-display">Во время воспроизведения</label>
+            <SettingSelect id="led-clock-music-display" label="Во время воспроизведения" options={clockOptions} value={clockMusicDisplay} disabled={!!saving}
+              onchange={(id) => change("music_display", { music_display: id }, () => musicDisplay = id)} />
+            {#if S.speaker.model_id === "station3"}
+              <small>Эквалайзер реагирует на звук колонки. При паузе возвращаются часы. Громкость, таймер и мимика имеют приоритет.</small>
+            {:else}
+              <small>Показывает время от начала или до конца трека вместо часов. Плагины (например, аудиокниги) могут задавать свой режим.</small>
+            {/if}
           </div>
-          {#if ledPatterns.available}
-            <small class="muted">
-              Найдены системные паттерны: {ledPatterns.names.join(", ")}.
-              {#if style === "native"}Используются оригинальные цвета и кадры прошивки.
-              {:else if style === "system"}Форма волн берётся из прошивки в ваших цветах.
-              {:else}Плавная встроенная математическая анимация Джарвиса.{/if}
+        {/if}
+      </div>
+    </section>
+  {/if}
+  {#if !available && (station2 || S.speaker.model_id === "mini3pro")}
+    <p class="note">Прошивка не предоставила доступ к подсветке. Для проверки откройте «Логи» и скачайте отчёт об оборудовании.</p>
+  {/if}
+  {#if S.speaker.model_id === "station3" && !supportsMusic && !supportsClockDisplay}
+    <p class="note">Для Станции 3 передняя матрица и фоновая подсветка зависят от драйверов прошивки. Откройте «Логи» и скачайте отчёт об оборудовании — в нём сохранится список устройств подсветки для добавления поддержки.</p>
+  {/if}
+  {#if available}
+    {#if withAlice && !station2}
+      <section class="sec">
+        <div class="sec-h"><h2>Алиса</h2></div>
+        <div class="sec-b">
+          <div class="f">
+            <label for="led-alice-animations">Стандартные анимации</label>
+            <SettingSelect id="led-alice-animations" label="Стандартные анимации" value={aliceAnimations} disabled={!!saving}
+              onchange={(next) => toggle(next, "alice_animations", (v) => aliceAnimations = v)} />
+            <small>
+              {#if aliceAnimations}Кольцо под свою музыку, громкость и смену трека показывает Алиса. Джарвис показывает разговор, таймеры, будильники, музыку из плагинов{#if supportsDisplay}, а на экране ещё часы и эквалайзер{/if}.
+              {:else}Джарвис рисует всё сам. Пока играет музыка Алисы, его подсветка может накладываться на её анимацию.{/if}
             </small>
+          </div>
+        </div>
+      </section>
+    {/if}
+    <section class="sec">
+      <div class="sec-h"><h2>{station2 ? "Световая панель" : "Кольцо"}</h2></div>
+      <div class="sec-b">
+        <div class="f">
+          <label for="led-enabled">Подсветка во время разговора</label>
+          <SettingSelect id="led-enabled" label="Подсветка во время разговора" value={enabled} disabled={!!saving}
+            onchange={(next) => toggle(next, "enabled", (v) => enabled = v, "Подсветка включена", "Подсветка выключена")} />
+        </div>
+        {#if enabled}
+          {#if station2}
+            <div class="f">
+              <label for="led-listen-preview">Проверить подсветку</label>
+              <button id="led-listen-preview" type="button" class="btn" disabled={!!saving} onclick={() => preview("listening")}>Показать</button>
+              <small>Панель покажет штатную анимацию «Слушаю» на 3 секунды. Цвет можно изменить в профиле ассистента.</small>
+            </div>
           {:else}
-            <small class="muted">
-              Файлы <code>.led</code> в <code>/system/vendor/quasar/ledpatterns</code> не найдены (свои можно положить в <code>/data/opt/jarvisd/ledpatterns</code>).
-              {#if ledPatterns.clock_binscled}Найдены сжатые <code>.binscled.zst</code> анимации циферблата — для кольца пока используется встроенный стиль.{/if}
-            </small>
+            <div class="f">
+              <label for="led-style">Стиль анимаций</label>
+              <SettingSelect id="led-style" label="Стиль анимаций" options={styleOptions.map(([key, title]) => [key, title, (key === "system" || key === "native") && !ledPatterns.available])} value={style} disabled={!!saving}
+                onchange={(id) => change("style", { style: id }, () => style = id)} />
+              <small>
+                {#if style === "native"}Оригинальные анимации и цвета Алисы из прошивки.
+                {:else}Собственная анимация Джарвиса в цвете выбранного ассистента.{/if}
+              </small>
+            </div>
+          {/if}
+          <div class="f">
+            <label for="led-ring-brightness">{brightnessLabel}</label>
+            <SettingRange id="led-ring-brightness" label={brightnessLabel} min={5} max={100} step={5} value={ringBrightness} format={percent}
+              onchange={(value) => change("brightness", { brightness: value }, () => ringBrightness = value)} />
+          </div>
+          {#if station2}
+            {@render autoBrightnessField()}
+          {:else}
+            <div class="f">
+              <label for="led-moods">{S.speaker.model_id === "station3" ? "Эмоции на экране" : "Цвет по настроению ответа"}</label>
+              <SettingSelect id="led-moods" label={S.speaker.model_id === "station3" ? "Эмоции на экране" : "Цвет по настроению ответа"} value={moodsOn} disabled={!!saving}
+                onchange={(next) => toggle(next, "moods", (v) => moodsOn = v)} />
+            </div>
+          {/if}
+        {/if}
+        {#if !supportsMusic}{@render lampField()}{/if}
+      </div>
+    </section>
+
+    {#if supportsMusic}
+      <section class="sec">
+        <div class="sec-h"><h2>Музыка</h2></div>
+        <div class="sec-b">
+          <div class="f">
+            <label for="led-music">Кольцо в такт музыке</label>
+            <SettingSelect id="led-music" label="Кольцо в такт музыке" value={musicLighting} disabled={!!saving}
+              onchange={(next) => toggle(next, "music", (v) => musicLighting = v)} />
+          </div>
+          {#if musicLighting}
+            <div class="f">
+              <label for="led-music-mode">Цвет и режим</label>
+              <SettingSelect id="led-music-mode" label="Цвет и режим" options={musicModes} value={musicMode} disabled={!!saving}
+                onchange={(id) => change("music_mode", { music_mode: id }, () => musicMode = id)} />
+              <small>
+                {#if musicMode === "alice"}Анимации спектра из прошивки Алисы: её палитра и движения.
+                {:else if musicMode === "rgb"}Бас загорается красным и оранжевым, середина — зелёным, высокие частоты — синим и фиолетовым. На ударах волна ускоряется.
+                {:else if musicMode === "custom"}Все капли одного выбранного цвета.
+                {:else if musicMode === "gradient"}Главный цвет обложки переливается близкими оттенками. На сильных ударах баса вспыхивают белые огоньки.
+                {:else}
+                  {#if musicMode === "cover_one"}Всё кольцо светится главным цветом обложки.
+                {:else if musicMode === "cover_two"}Первый цвет отвечает за бас, второй за середину и верха.
+                {:else}Три цвета обложки для баса, середины и высоких частот.{/if}
+                Если оттенков меньше, используются только те, что есть.{/if}
+                {#if usesCover} Пока обложки нет, кольцо пульсирует выбранным ниже цветом.{/if}
+              </small>
+            </div>
+            {#if musicMode === "alice"}
+              <div class="f">
+                <label for="led-alice-preset">Анимация Алисы</label>
+                <SettingSelect id="led-alice-preset" label="Анимация Алисы" options={alicePresets} value={alicePreset} disabled={!!saving}
+                  onchange={(id) => change("alice_preset", { alice_preset: id }, () => alicePreset = id)} />
+              </div>
+            {/if}
+            {#if musicMode === "custom" || usesCover}
+              <div class="f">
+                <label for="led-music-color">{usesCover ? "Цвет без обложки" : "Цвет капель"}</label>
+                <label class={styles.colorPick}>
+                  <input id="led-music-color" type="color" value={musicColor} disabled={!!saving} aria-label={usesCover ? "Цвет без обложки" : "Цвет капель"}
+                    onchange={(event) => {
+                      const next = event.currentTarget.value;
+                      if (next !== musicColor) void change("music_color", { music_color: next }, () => musicColor = next);
+                    }}>
+                  <span>{musicColor.toUpperCase()}</span>
+                </label>
+              </div>
+            {/if}
+            <div class="f">
+              <label for="led-music-brightness">Яркость</label>
+              <SettingRange id="led-music-brightness" label="Яркость капель" min={5} max={100} step={5} value={musicBrightness} format={percent}
+                onchange={(value) => change("music_brightness", { music_brightness: value }, () => musicBrightness = value)} />
+            </div>
+          {/if}
+          {#if supportsDisplay}
+            <div class="f">
+              <label for="led-music-display">Дисплей во время музыки</label>
+              <SettingSelect id="led-music-display" label="Дисплей во время музыки" options={displayStyles} value={musicDisplay} disabled={!!saving}
+                onchange={(id) => change("music_display", { music_display: id }, () => musicDisplay = id)} />
+            </div>
+          {/if}
+          {@render lampField()}
+        </div>
+      </section>
+    {/if}
+
+    {#if supportsDisplay}
+      <section class="sec">
+        <div class="sec-h"><h2>Экран</h2></div>
+        <div class="sec-b">
+          <div class="f">
+            <label for="led-eyes">Анимация во время разговора</label>
+            <SettingSelect id="led-eyes" label="Анимация во время разговора" value={eyes} disabled={!!saving}
+              onchange={(next) => toggle(next, "eyes", (v) => eyes = v)} />
+          </div>
+          {#if eyes || musicDisplay === "eyes"}
+            <div class="f">
+              <label for="led-eye-style">Вид глазок</label>
+              <span class="ctl">
+                <SettingSelect id="led-eye-style" label="Вид глазок" options={eyeStyles} value={eyeStyle} disabled={!!saving}
+                  onchange={(id) => change("eye_style", { eye_style: id }, () => eyeStyle = id)} />
+                <button type="button" class="btn" disabled={!!saving} title="Показать на колонке" aria-label="Показать на колонке" onclick={() => preview("eyes")}>Показать</button>
+              </span>
+              <small>{eyeStyle === "wave" ? "Бегущие тирешки вместо глаз, как в версии 0.10.39. " : ""}Проверка длится 3 секунды. Во время разговора свой клип для события заменяет глаза. Во время музыки выберите «Глаза в такт музыке» выше.</small>
+            </div>
           {/if}
         </div>
-        <div class="seg" role="group" aria-label="Эффект подсветки">
-          {#each effects as [mode, label] (mode)}
-            <button type="button" class:on={effect === mode} aria-pressed={effect === mode}
-              onclick={() => selectEffect(mode)}>{label}</button>
-          {/each}
-        </div>
-        <div class={styles.hexRow}>
-          <span class={styles.sample} style:--c={color}></span>
-          <input type="text" aria-label="Цвет в HEX" aria-invalid={invalidHex} maxlength="7" spellcheck="false"
-            autocomplete="off" value={hex} oninput={changeHex}>
-          <span class="meta">впишите цвет или крутите кольцо</span>
-        </div>
-        <div class="f">
-          <span class="lbl">Насыщенность <b class="val">{Math.round(saturation * 100)}%</b></span>
-          <div bind:this={saturationTrack} role="slider" aria-label="Насыщенность" aria-valuemin="0" aria-valuemax="100" aria-valuenow={Math.round(saturation * 100)}></div>
-        </div>
-        <div class="f">
-          <span class="lbl">Яркость <b class="val">{brightness}%</b></span>
-          <div bind:this={brightnessTrack} role="slider" aria-label="Яркость" aria-valuemin="5" aria-valuemax="100" aria-valuenow={brightness}></div>
-        </div>
-        <div class={styles.presets} role="group" aria-label="Готовые цвета">
-          {#each presets as preset (preset)}
-            <button type="button" class="swatch" class:on={preset === color} aria-pressed={preset === color}
-              aria-label={"Цвет " + preset} style:--c={preset} onclick={() => choosePreset(preset)}></button>
-          {/each}
-        </div>
-        <div class="row">
-          <button class="btn primary" type="button" onclick={() => preview()}>Зажечь на 30 секунд</button>
-          <button class="btn ghost" type="button" onclick={() => enqueue({ mode: "off" }, true)}>Погасить</button>
-          <span class={["meta", styles.status]} role="status">{lit ? "горит на колонке" : ""}</span>
-        </div>
-      </div>
-    </div>
-  </div>
-{:else}
-  <p class="note">У этой колонки нет подсветки, которой может управлять Джарвис.</p>
-{/if}
+      </section>
+      <DisplayAnimation />
+    {/if}
+    {/if}
+</div>

@@ -6,8 +6,8 @@
 <script>
   import { onMount } from "svelte";
   import { SvelteSet } from "svelte/reactivity";
+  import { ask } from "#helpers/ask.js";
   import { api, icon, toast } from "#helpers/core.js";
-  import sectionStyles from "../Memory.module.css";
   import styles from "./Archive.module.css";
 
   let { busy, run, onforget } = $props();
@@ -49,7 +49,8 @@
     const parameters = new URLSearchParams({ limit: "40", before: String(before), q: query });
     try {
       const result = await api("GET", "/api/memory/archive?" + parameters, undefined, { signal });
-      turns = more ? [...turns, ...result.turns] : result.turns;
+      const items = Array.isArray(result.turns) ? result.turns : [];
+      turns = more ? [...turns, ...items] : items;
       hasMore = !!result.more;
     } catch (error) {
       if (!signal.aborted) loadError = error.message;
@@ -94,20 +95,19 @@
     });
   }
 
-  function forgetSelected() {
-    if (selected.size && confirm(`Удалить выбранные реплики (${selected.size})? Джарвис их больше не вспомнит.`)) {
+  async function forgetSelected() {
+    if (selected.size && await ask(`Удалить выбранные реплики (${selected.size})? Джарвис их больше не вспомнит.`)) {
       forget([...selected]);
     }
   }
 </script>
 
-<section class={["card", sectionStyles.section]} aria-labelledby="memory-archive-title">
-  <div class={sectionStyles.heading}>
-    <div>
-      <h2 id="memory-archive-title">{@html icon("voice")}Архив разговоров</h2>
-      <p class="muted">Дословно, последние 5000 реплик. На «как я рассказывал» Джарвис ищет здесь сам</p>
-    </div>
+<section class="sec" aria-labelledby="memory-archive-title">
+  <div class="sec-h">
+    <h2 id="memory-archive-title">Архив разговоров</h2>
+    <p>Последние 5000 реплик. Джарвис ищет здесь, когда вы просите вспомнить разговор.</p>
   </div>
+  <div class="sec-b">
   <div class={styles.tools}>
     <label class="cx-search">
       {@html icon("search")}
@@ -124,7 +124,7 @@
       {#each turns as turn, index (turn.n)}
         {@const event = !turn.user && /^\[.*\]$/.test(turn.bot || "")}
         {#if turn.day && turns[index - 1]?.day !== turn.day}
-          <div class={styles.day}>{turn.day}</div>
+          <div class={styles.day} role="heading" aria-level="3">{turn.day}</div>
         {/if}
         <div class={[styles.turn, { [styles.selected]: selected.has(turn.n), [styles.event]: event }]}>
           <label class={styles.check}>
@@ -145,9 +145,10 @@
   {#if loadError}
     <p class="err" role="alert">{loadError}</p>
   {:else if !turns.length}
-    <p class={sectionStyles.empty} role="status">{loading ? "Загружаю архив…" : query ? "Ничего не нашлось." : "Архив пока пуст."}</p>
+    <p class="muted" role="status">{loading ? "Загружаю архив…" : query ? "Ничего не нашлось." : "Архив пока пуст."}</p>
   {/if}
   {#if hasMore}
     <div class="row"><button class="btn ghost" type="button" disabled={busy || loading} onclick={() => load(true)}>Показать ещё</button></div>
   {/if}
+  </div>
 </section>

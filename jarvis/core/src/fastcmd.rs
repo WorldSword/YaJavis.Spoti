@@ -19,11 +19,24 @@ re!(COLOR, format!(
 ));
 re!(LEAD_RE, LEAD);
 // Короткая команда завершения разговора. Просьба остановить музыку распознаётся отдельно.
-re!(STOP, concat!(
-    r"^(?:(?:джарвис|алиса|эй|ну|так|все|спасибо|пожалуйста)\s+)*(?:стоп|stop|хватит|замолчи|заткнись|остановись|отбой|тихо|умолкни|прекрати|достаточно|пока|",
-    r"(?:закрой|закончи|заверши|выключи)\s+(?:чат|разговор|диалог)|на этом все|можешь идти|свободен)(?:\s+(?:джарвис|алиса|уже|все|пожалуйста|спасибо))*$"
+const STOP_WAKES: &str = r"джарвис|jarvis|сервис|service|джарис|чарлис|дарвис|жарвис|алиса|алис|элис|лиса|лиза|alisa|alice|lisa|яндекс|yandex";
+const STOP_FILLERS: &str = r"эй|ну|так|да|ой|все|ладно|короче|блин|бля|блядь|блять|сука|нахуй|на хуй|ебаный|ты|уже|спасибо|пожалуйста|давай";
+const STOP_CORE: &str = concat!(
+    r"стоп|stop|замолчи|замолкни|замолчите|замолкните|заткнись|заткнитесь|остановись|остановитесь|",
+    r"прекрати|прекратите|отбой|умолкни|умолкните|выключись|выключитесь|отключись|отключитесь|",
+    r"вырубись|вырубитесь|хватит|тихо|достаточно|пока|молчи|помолчи|выключи меня|завали ебало|",
+    r"завали рот|закрой рот|перестань говорить|хватит говорить|хватит болтать|не говори|",
+    r"(?:закрой|закончи|заверши|выключи|останови|прекрати)\s+(?:чат|разговор|диалог|сессию|беседу)|",
+    r"на этом все|можешь идти|свободен|свободна|стоп говорить|стоп разговор"
+);
+re!(STOP, format!(
+    r"^(?:(?:{STOP_WAKES}|{STOP_FILLERS})\s+)*(?:{STOP_CORE})(?:\s+(?:{STOP_CORE}|{STOP_FILLERS}|{STOP_WAKES}))*$"
 ));
 re!(STOP_ALL, r"(?:^|\s)(?:стоп|stop|остановись|прекрати)(?:\s|$)");
+re!(URGENT_STOP_DIALOG, concat!(
+    r"(?:^|\s)(?:замолч|замолкн|заткн|завали ебало|завали рот|закрой рот|остановис|отбой|умолкн|",
+    r"хватит говорить|перестань говорить|закрой чат|закончи разговор|заверши разговор|выключись|отключись)"
+));
 re!(HOME_WORDS, r"(свет|ламп|люстр|лент|торшер|пылесос|пылик|робот|кондиц|кондей|кондер|розетк|увлажнит|очистит|чайник|телевизор|яркост|сценари|штор|занавес|обогрев|вентилятор|температур)");
 re!(HOME_VERBS, format!(
     r"{LEAD}(?:включи|выключи|погаси|отключи|зажги|запусти|останови|сделай|поставь|убавь|прибавь|увеличь|уменьши|открой|закрой|отправь|верни)\s"
@@ -31,12 +44,12 @@ re!(HOME_VERBS, format!(
 // «таймер на минуту», «будильник на семь» — без глагола тоже просьба к Алисе
 re!(ALICE_VERBS, r"^(?:включи|выключи|поставь|заведи|запусти|отмени|убери|удали|останови|сделай|прибавь|убавь|продолжи|напомни|разбуди|засеки|сколько осталось|какие|что (?:сейчас )?играет|громче|потише|тише|пауза|дальше|следующ|таймер|будильник)");
 re!(ALICE_THINGS, r"(таймер|будильник|напомни|напоминани|разбуди|засеки|музык|песн|трек|плейлист|радио|подкаст|сказк|звуки|громкост|громче|потише|тише|на паузу|пауза|играет|блютуз|bluetooth)");
-re!(MUSIC_PLAY, r"^(?:включи|поставь|заведи|запусти)(?:\s|$)");
+re!(MUSIC_PLAY, r"^(?:включи|поставь|заведи|запусти|проиграй)(?:\s|$)");
 re!(MUSIC_WORDS, r"(музык|песн|трек|плейлист|радио|подкаст|альбом)");
 re!(NOT_MUSIC, r"(таймер|будильник|напомни|напоминани|разбуди|засеки|громкост|громче|потише|тише|пауз|блютуз|bluetooth)");
 re!(YOUTUBE, r"(?:^|\s)(?:ютуб(?:е|а)?|ютьюб(?:е|а)?|youtube|youtu be)(?:\s|$)");
 re!(ALICE_SCHEDULE, r"^(?:(?:разбуди|напомни|засеки)(?:\s|$)|(?:(?:поставь|заведи|запусти|включи|установи|создай)\s+)?(?:будильник|таймер|напоминание)(?:\s|$))");
-re!(DURATION_WORD, r"^(?:(?:секунд|минут|час|день|дня|дней|недел|месяц|полминут|полчас)[а-я]*|сутки|суток)$");
+re!(DURATION_WORD, r"^(?:(?:секунд|минут|час|день|дня|дней|недел|месяц|полминут|полчас)[а-я]*|сутки|суток|мин|сек|ч)$");
 
 pub const ALICE_TIME_QUESTION: &str = "Повтори команду целиком и укажи, когда или через сколько.";
 pub const YOUTUBE_QUESTION: &str = "Что включить на YouTube? Назови трек или исполнителя.";
@@ -108,6 +121,10 @@ pub enum AliceSchedule {
 pub fn unfinished(text: &str) -> bool {
     let bare = strip_lead(&norm_text(text));
     let Some(last) = bare.split_whitespace().next_back() else { return false };
+    // «выключи свет через 30» — ещё не сказано, минут или секунд.
+    if matches!(bare.split_whitespace().rev().nth(1), Some("через" | "спустя")) && last.parse::<u32>().is_ok() {
+        return true;
+    }
     matches!(
         last,
         "на" | "в" | "во" | "с" | "со" | "к" | "ко" | "по" | "из" | "от" | "до" | "за" | "для" | "про" | "через"
@@ -136,6 +153,9 @@ fn classify_schedule(bare: &str) -> AliceSchedule {
         return AliceSchedule::Pending;
     }
     let timer = bare.split_whitespace().take(2).any(|word| word == "таймер");
+    if timer && bare.split_whitespace().any(|w| matches!(w, "паузу" | "паузе" | "паузы")) {
+        return AliceSchedule::Ready;
+    }
     let mut words = bare.split_whitespace();
     let relative = words.any(|word| matches!(word, "через" | "спустя") || (timer && word == "на"));
     if relative && !words.any(|word| DURATION_WORD.is_match(word)) {
@@ -151,8 +171,148 @@ pub fn norm_text(s: &str) -> String {
     cleaned.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+fn is_stop_filler_or_wake(w: &str) -> bool {
+    matches!(
+        w,
+        "джарвис" | "jarvis" | "сервис" | "service" | "джарис" | "чарлис" | "дарвис" | "жарвис"
+            | "алиса" | "алис" | "элис" | "лиса" | "лиза" | "alisa" | "alice" | "lisa"
+            | "яндекс" | "yandex"
+            | "эй" | "ну" | "так" | "да" | "ой" | "все" | "ладно" | "короче" | "блин"
+            | "бля" | "блядь" | "блять" | "сука" | "нахуй" | "ебаный" | "ты" | "уже"
+            | "спасибо" | "пожалуйста" | "давай"
+    )
+}
+
+fn is_stop_strong_word(w: &str) -> bool {
+    matches!(
+        w,
+        "стоп" | "stop" | "замолчи" | "замолкни" | "замолчите" | "замолкните"
+            | "заткнись" | "заткнитесь" | "остановись" | "остановитесь"
+            | "прекрати" | "прекратите" | "отбой"
+    )
+}
+
+fn is_stop_count_word(w: &str) -> bool {
+    is_stop_strong_word(w) || matches!(w, "хватит" | "умолкни" | "умолкните")
+}
+
+fn ends_with_repeated_stop(n: &str) -> bool {
+    let bare = strip_lead(n);
+    if bare.split_whitespace().next().is_some_and(|w| {
+        matches!(w, "включи" | "поставь" | "заведи" | "запусти" | "проиграй" | "найди")
+    }) {
+        return false;
+    }
+    let words: Vec<&str> = n.split_whitespace().collect();
+    let mut i = words.len();
+    let mut count = 0usize;
+    let mut has_strong = false;
+    let mut seen_stop = false;
+    while i > 0 {
+        i -= 1;
+        let w = words[i];
+        if is_stop_strong_word(w) {
+            count += 1;
+            has_strong = true;
+            seen_stop = true;
+            continue;
+        }
+        if w == "хватит" {
+            count += 1;
+            seen_stop = true;
+            continue;
+        }
+        if w == "хуй" && i > 0 && words[i - 1] == "на" {
+            i -= 1;
+            continue;
+        }
+        if is_stop_filler_or_wake(w) {
+            continue;
+        }
+        if seen_stop {
+            break;
+        }
+        return false;
+    }
+    count >= 2 && has_strong
+}
+
+fn has_standalone_stop_word(n: &str) -> bool {
+    let bare = strip_lead(n);
+    if bare.split_whitespace().next().is_some_and(|w| {
+        matches!(w, "включи" | "поставь" | "заведи" | "запусти" | "проиграй" | "найди")
+    }) {
+        return false;
+    }
+    let words: Vec<&str> = n.split_whitespace().collect();
+    for (i, &w) in words.iter().enumerate() {
+        if !matches!(w, "стоп" | "stop") {
+            continue;
+        }
+        if i > 0
+            && matches!(
+                words[i - 1],
+                "пит" | "pit" | "нон" | "non" | "авто" | "auto" | "полный"
+                    | "песню" | "песня" | "трек" | "слово" | "знак" | "про" | "не"
+            )
+        {
+            continue;
+        }
+        if i + 1 < words.len() {
+            let nx = words[i + 1];
+            if [
+                "кран", "сигнал", "слов", "кадр", "лист", "машин", "лини", "тайм",
+                "музык", "трек", "песн", "радио", "плеер", "таймер", "будильник",
+                "пылесос", "свет", "ламп",
+            ]
+            .iter()
+            .any(|p| nx.starts_with(p))
+            {
+                continue;
+            }
+        }
+        let mut j = i + 1;
+        let mut tail_ok = true;
+        while j < words.len() {
+            let t = words[j];
+            if t == "на" && j + 1 < words.len() && words[j + 1] == "хуй" {
+                j += 2;
+                continue;
+            }
+            if is_stop_count_word(t) || is_stop_filler_or_wake(t) {
+                j += 1;
+                continue;
+            }
+            tail_ok = false;
+            break;
+        }
+        if tail_ok {
+            return true;
+        }
+    }
+    false
+}
+
 pub fn is_stop(text: &str) -> bool {
-    STOP.is_match(&norm_text(text))
+    let trimmed = text.trim();
+    if trimmed.is_empty() || trimmed.ends_with('?') || has_stop_negation(trimmed) {
+        return false;
+    }
+    let n = norm_text(trimmed);
+    if n.is_empty() || STOP_INTENT_META.is_match(&format!(" {n} ")) {
+        return false;
+    }
+    STOP.is_match(&n) || ends_with_repeated_stop(&n)
+}
+
+/// Повторённый или однозначно диалоговый «стоп», который не нужно задерживать на ожидание тишины.
+pub fn is_urgent_stop(text: &str) -> bool {
+    if !is_stop(text) {
+        return false;
+    }
+    let n = norm_text(text);
+    let count = n.split_whitespace().filter(|w| is_stop_count_word(w)).count();
+    count >= 2 || URGENT_STOP_DIALOG.is_match(&n)
 }
 
 re!(STOP_NEGATION, concat!(
@@ -185,13 +345,14 @@ re!(STOP_INTENT_PHRASES, concat!(
     r"(?:хватит|перестань|прекрати|завязывай|кончай|хорош|будет|довольно) (?:уже |мне |нам )?(?:говорить|болтать|трепаться|пиздеть|пиздить|базарить|тарахтеть|душнить|трындеть|разговаривать|отвечать|нести бред|нести чушь|чушь нести)|",
     r"не (?:болтай|пизди|тарахти|душни|разговаривай)|",
     r"(?:больше )?не говори(?: больше| ничего| со мной| мне)?|",
-    r"молчи(?: уже| пожалуйста| блин| бля)?|будь тише|сиди тихо|тихо (?:уже|блин|бля|пожалуйста|будь|сиди)|пожалуйста тихо|",
+    r"молчи(?: уже| пожалуйста| блин| бля)?|молчать|будь тише|сиди тихо|тихо (?:уже|блин|бля|пожалуйста|будь|сиди)|пожалуйста тихо|",
     r"(?:закрой|закончи|заверши|останови|прекрати|выключи|отключи|сверни|выруби) (?:этот |наш |текущий |свой )?(?:чат|разговор|диалог|сессию|беседу|микрофон)|",
     r"(?:закончим|завершим|закроем|свернем) (?:на этом|разговор|диалог|беседу|общаться|болтать|говорить)|",
     r"все (?:спасибо|хватит|достаточно|пока|свободен|отбой|молчи|замолчи|хорош)|",
     r"спасибо (?:все|пока|до свидания|свободен|хватит|достаточно|на этом все)|",
     r"на этом все|можешь (?:быть свободен|идти|отдыхать|замолчать|замолкнуть|отключаться|выключаться)|",
     r"(?:ты )?(?:свободен|свободна)|",
+    r"остановись|остановитесь|прекрати(?: уже| пожалуйста| блин| бля| блядь)?|отбой|хватит уже|",
     r"иди (?:отдыхай|спать|нахуй|на хуй|нафиг|в жопу|отсюда|лесом)|",
     r"пошел (?:нахуй|на хуй|нафиг|в жопу|вон|отсюда)|катись|",
     r"до свидания|до встречи|до завтра|спокойной ночи|доброй ночи|(?:давай|ладно|ну) пока|я пошел|я ухожу|мне пора|",
@@ -228,18 +389,24 @@ pub fn has_user_stop_intent(text: &str) -> bool {
     if STOP_INTENT_META.is_match(&padded) {
         return false;
     }
-    STOP_INTENT_PHRASES.is_match(&padded)
+    STOP_INTENT_PHRASES.is_match(&padded) || has_standalone_stop_word(&n)
 }
 
 /// Фразы, которые могут остановить музыку, если разговор не идёт.
 pub fn is_stop_all(text: &str) -> bool {
     let n = norm_text(text);
-    STOP.is_match(&n) && STOP_ALL.is_match(&n)
+    is_stop(text) && STOP_ALL.is_match(&n)
 }
 
 /// Чистая команда умного дома («выключи свет», «сделай лампу синей»).
 pub fn home_like(n: &str) -> bool {
     FAST_CMD.is_match(n) || COLOR.is_match(n)
+}
+
+/// Похоже на просьбу к умному дому: есть действие или домашняя вещь. Остальное — просто разговор.
+pub fn home_request(text: &str) -> bool {
+    let n = norm_text(text);
+    home_like(&n) || HOME_WORDS.is_match(&n) || n.split_whitespace().any(crate::delayed::is_verb)
 }
 
 pub fn strip_lead(n: &str) -> String {
@@ -299,27 +466,6 @@ pub fn alice_skill_for_opts(text: &str, yandex_music: bool, allow_schedule: bool
     alice_skill(text).filter(|b| yandex_music || !alice_music_request(b))
 }
 
-re!(PROFILE_VERB, r"^(?:переключ(?:и|ись|ить)|смен(?:и|ить)|включ(?:и|ить)|постав(?:ь|ить)|выбер(?:и|ать)|активируй)\s+(.+)$");
-re!(PROFILE_NOUN, r"(?:^|\s)(?:профил[ьяюе]?|ассистент[ауе]?)(?:\s|$)");
-re!(PROFILE_FILLER, r"^(?:профил[ьяюе]?|ассистент[ауе]?|пожалуйста|режим[ае]?|на|в|для)$");
-
-/// Быстрая команда переключения профиля ассистента («включи детский профиль», «переключи профиль на братишку»).
-pub fn profile_switch_target(text: &str) -> Option<String> {
-    let bare = strip_lead(&norm_text(text));
-    if !PROFILE_NOUN.is_match(&bare) {
-        return None;
-    }
-    let caps = PROFILE_VERB.captures(&bare)?;
-    let target = caps
-        .get(1)?
-        .as_str()
-        .split_whitespace()
-        .filter(|w| !PROFILE_FILLER.is_match(w))
-        .collect::<Vec<_>>()
-        .join(" ");
-    (!target.is_empty()).then_some(target)
-}
-
 /// Короткая команда умного дома без обращения к каталогу устройств — её можно отдать Алисе целиком.
 pub fn home_command_local(text: &str) -> Option<String> {
     if youtube_request(text) || clarification(text).is_some() {
@@ -337,7 +483,7 @@ pub fn home_command_local(text: &str) -> Option<String> {
 // Проверочная расшифровка часто слышит «Джарвис» иначе: «Джарис», «Чарлис», «Жарови», «Дарвис».
 
 /// Куски, которые бывают только в самом имени: ищем их в любом месте фразы.
-const NAME_SURE: &[&str] = &["арвис", "арвес", "джарв", "жарв", "чарв", "дарв", "ярвис", "джерв", "jarv"];
+pub(crate) const NAME_SURE: &[&str] = &["арвис", "арвес", "джарв", "жарв", "чарв", "дарв", "ярвис", "джерв", "jarv"];
 
 pub fn edit_distance(a: &str, b: &str) -> usize {
     let (ra, rb): (Vec<char>, Vec<char>) = (a.chars().collect(), b.chars().collect());
@@ -382,6 +528,93 @@ pub fn has_name(text: &str) -> bool {
     name_pos(&n.split_whitespace().collect::<Vec<_>>()).is_some()
 }
 
+/// Есть ли имя в расшифровке, пусть и с ошибкой: «насть», «на стя», «Nastya». Спорное считаем именем:
+/// ответить телевизору не так обидно, как промолчать хозяину.
+pub fn heard_name(text: &str, phrase: &str) -> bool {
+    let (text, name) = (norm_text(text), norm_text(phrase));
+    let mut words: Vec<&str> = text.split_whitespace().collect();
+    if name == norm_text(crate::wake_profiles::DEFAULT_PHRASE) {
+        // Прогноз погоды по телевизору — частая причина срабатывания.
+        words.retain(|w| !matches!(*w, "жара" | "жары" | "жаре" | "жару" | "жарой")
+            && !["жарк", "жарит", "жарю", "жарен"].iter().any(|hot| w.starts_with(hot))
+            && (*w == "дарвин" || !w.starts_with("дарвин")));
+        let call = after_lead(&words);
+        // «Чар вис»: встроенная модель пишет имя и двумя словами.
+        let split = call.windows(2).take(2)
+            .any(|w| matches!(w[1], "вис" | "вес" | "виз" | "бис" | "vis" | "wis") && name_like(&w.concat()));
+        return split || has_name(&words.join(" ")) || has_name(&call.join(" "));
+    }
+    let parts = name.split_whitespace().count();
+    let whole = name.replace(' ', "");
+    // Ошибки считаем по самому имени, без «окей»: иначе «новый компьютер» сойдёт за «Окей, компьютер».
+    let names: Vec<&str> = name.split_whitespace().collect();
+    let bare = after_lead(&names);
+    let bare_name = if bare.is_empty() { whole.clone() } else { bare.concat() };
+    let slack = match bare_name.chars().count() {
+        0..=3 => 0,
+        4..=6 => 1,
+        7..=9 => 2,
+        _ => 3,
+    };
+    // Имя могли записать другими буквами: «Фрайдей» и «Friday». Тогда сравниваем звучание и согласные.
+    let letters = |s: &str| (s.chars().any(|c| ('а'..='я').contains(&c)), s.chars().any(|c| c.is_ascii_alphabetic()));
+    let (sounds, bones) = (latin(&whole), consonants(&latin(&whole)));
+    let like = |said: &str| {
+        if letters(said) == letters(&whole) {
+            return edit_distance(said, &whole) <= slack;
+        }
+        let said = latin(said);
+        edit_distance(&said, &sounds) <= slack + 1 || bones.len() > 1 && consonants(&said) == bones
+    };
+    // «Эй» и «окей» из имени расшифровка часто теряет. Остаток ищем только в начале: «друг» бывает и в разговоре.
+    if !bare.is_empty() && bare.len() < parts {
+        let call = after_lead(&words);
+        let slack = bare_name.chars().count().saturating_sub(4) / 3;
+        if call.get(..bare.len()).is_some_and(|said| edit_distance(&said.concat(), &bare_name) <= slack) {
+            return true;
+        }
+    }
+    (parts.saturating_sub(1).max(1)..=parts + 1).any(|size| {
+        words.windows(size).map(<[&str]>::concat).any(|said| {
+            // Разорванное имя («на стя») должно сойтись целиком, иначе именем станет «на сто».
+            if size > parts { said == whole || latin(&said) == sounds } else { like(&said) }
+        })
+    })
+}
+
+/// Слова после «эй», «слушай», «окей».
+fn after_lead<'a, 'b>(words: &'a [&'b str]) -> &'a [&'b str] {
+    let lead = |w: &&str| matches!(*w, "эй" | "ей" | "хей" | "хай" | "слушай" | "послушай" | "ну" | "так" | "а" | "и" | "ой"
+        | "привет" | "ок" | "окей" | "hey" | "hi" | "ok" | "okay");
+    &words[words.iter().take_while(|w| lead(w)).count()..]
+}
+
+fn consonants(sounds: &str) -> String {
+    sounds.chars().filter(|c| !"aeiouy".contains(*c)).collect()
+}
+
+/// Как слово звучит, латиницей.
+fn latin(word: &str) -> String {
+    const LETTERS: [&str; 32] = [
+        "a", "b", "v", "g", "d", "e", "zh", "z", "i", "y", "k", "l", "m", "n", "o", "p", "r", "s", "t", "u", "f", "h", "ts",
+        "ch", "sh", "sh", "", "y", "", "e", "yu", "ya",
+    ];
+    let word = word.replace("дж", "j").replace("ch", "ч").replace("ph", "f")
+        .replace("ce", "se").replace("ci", "si").replace("cy", "sy");
+    word.chars().fold(String::new(), |mut out, c| {
+        match (c as usize).checked_sub('а' as usize).and_then(|i| LETTERS.get(i)) {
+            Some(sound) => out.push_str(sound),
+            None => match c {
+                'c' | 'q' => out.push('k'),
+                'x' => out.push_str("ks"),
+                'w' => out.push('v'),
+                _ => out.push(c),
+            },
+        }
+        out
+    })
+}
+
 /// Та же фраза, но имя записано как «джарвис»: быстрые команды знают только правильное написание.
 pub fn canon_name(text: &str) -> String {
     let n = norm_text(text);
@@ -418,6 +651,30 @@ pub fn command_for_phrase(text: &str, phrase: &str) -> String {
     }
     text.into()
 }
+/// Команда из расшифровки встроенной модели, без имени. Имя в слитной фразе она пишет как попало
+/// («чарвис», «jarbie», «жар бес»): если за одним-двумя такими словами идёт готовая команда, берём её.
+pub fn local_command(text: &str, phrase: &str) -> String {
+    let cmd = strip_lead(&norm_text(&command_for_phrase(text, phrase)));
+    let ready = |s: &str| home_like(s) || is_stop(s);
+    if ready(&cmd) {
+        return cmd;
+    }
+    let mut rest = cmd.as_str();
+    for _ in 0..2 {
+        let Some((word, tail)) = rest.split_once(' ') else { break };
+        if word == "не" { break; }
+        if ready(tail) { return tail.to_owned(); }
+        rest = tail;
+    }
+    if cmd == "джарвис" { String::new() } else { cmd }
+}
+
+/// Перед готовой командой стоит слово, которое `local_command` выбросил: так встроенная модель пишет имя.
+pub fn misheard_name(text: &str, phrase: &str) -> bool {
+    let cmd = strip_lead(&norm_text(&command_for_phrase(text, phrase)));
+    cmd != "джарвис" && local_command(text, phrase) != cmd
+}
+
 pub fn command_after_lost_name(text: &str) -> Option<String> {
     let n = norm_text(text);
     let words: Vec<&str> = n.split_whitespace().collect();
@@ -425,7 +682,7 @@ pub fn command_after_lost_name(text: &str) -> Option<String> {
         return None;
     }
     let rest = words[1..].join(" ");
-    (home_like(&rest) || STOP.is_match(&rest)).then(|| format!("джарвис {rest}"))
+    (home_like(&rest) || is_stop(&rest)).then(|| format!("джарвис {rest}"))
 }
 
 #[cfg(test)]
@@ -433,11 +690,20 @@ mod tests {
     use super::*;
 
     #[test]
+    fn timer_pause_needs_no_duration() {
+        assert_eq!(clarification("поставь таймер на паузу"), None);
+        assert_eq!(alice_schedule("таймер на паузу"), AliceSchedule::Ready);
+    }
+
+    #[test]
     fn stops_and_alice() {
         assert!(is_stop("Джарвис, стоп!"));
+        assert!(is_stop("Сервис, стоп, стоп!"));
         assert!(is_stop_all("стоп"));
         assert!(is_stop("хватит") && !is_stop_all("хватит"));
         assert!(is_stop("закрой чат"));
+        assert!(is_stop("Выключи меня."));
+        assert!(!is_stop("Выключи меня из списка."));
         assert!(is_stop(&command_for_phrase("Jarvis, stop!", "Джарвис")));
         assert!(is_stop(&command_for_phrase("ГЛаДОС, заткнись уже", "ГЛаДОС")));
         assert!(is_stop("Джарвис, пожалуйста, замолчи"));
@@ -486,7 +752,7 @@ mod tests {
             assert!(home_command_local(text).is_none(), "{text}");
             assert!(alice_skill_for(text, true).is_none(), "{text}");
         }
-        for text in ["включи на ютубе трек Кукушка", "поставь Queen с YouTube", "включи на ютубе что-нибудь"] {
+        for text in ["включи на ютубе трек Кукушка", "поставь Queen с YouTube", "включи на ютубе что-нибудь", "проиграй частушки на ютубе"] {
             assert!(youtube_request(text), "{text}");
             assert!(clarification(text).is_none(), "{text}");
             assert!(home_command_local(text).is_none(), "{text}");
@@ -511,6 +777,35 @@ mod tests {
         assert_eq!(command_for_phrase("Чарлис, выключи свет", "Джарвис"), "джарвис выключи свет");
     }
 
+    /// Записано на Миди: так встроенная модель пишет имя в слитной фразе «Джарвис, выключи лампу».
+    #[test]
+    fn local_command_survives_a_misheard_name() {
+        for name in ["джарвис", "Джарвис,", "жарвис", "чарвис", "jarbie", "jarwis", "jarwiz", "жармикс", "вис", "алис", "без", "з", "жар бес"] {
+            assert_eq!(local_command(&format!("{name} выключи лампу"), "Джарвис"), "выключи лампу", "{name}");
+            assert_eq!(local_command(&format!("{name} включи свет"), "Джарвис"), "включи свет", "{name}");
+            let text = format!("{name} включи свет");
+            assert!(misheard_name(&text, "Джарвис") || heard_name(&text, "Джарвис"), "{name}");
+        }
+        for text in ["включи свет", "не включи свет", "какая сегодня погода", "в эфире новости", "джарвис", ""] {
+            assert!(!misheard_name(text, "Джарвис"), "{text}");
+        }
+        for (text, wake, want) in [
+            ("включи свет", "Джарвис", "включи свет"),
+            ("джарвис стоп", "Джарвис", "стоп"),
+            ("пятница выключи свет", "Пятница", "выключи свет"),
+            ("пятниц выключи свет", "Пятница", "выключи свет"),
+            ("джарвис", "Джарвис", ""),
+            // лишнее слово выбрасываем только перед готовой командой и никогда не теряем «не»
+            ("какая сегодня погода", "Джарвис", "какая сегодня погода"),
+            ("не включи свет", "Джарвис", "не включи свет"),
+            ("джарвис не включи свет", "Джарвис", "не включи свет"),
+            ("жарбез не выключи лампу", "Джарвис", "не выключи лампу"),
+            ("бес не выключи лампу", "Джарвис", "бес не выключи лампу"),
+        ] {
+            assert_eq!(local_command(text, wake), want, "{text}");
+        }
+    }
+
     #[test]
     fn names() {
         assert!(has_name("Чарлис, выключи лампу"));
@@ -521,20 +816,9 @@ mod tests {
     }
 
     #[test]
-    fn parses_profile_switch_without_catching_smart_home() {
-        assert_eq!(profile_switch_target("Джарвис, включи детский профиль").as_deref(), Some("детский"));
-        assert_eq!(profile_switch_target("переключи профиль на взрослый").as_deref(), Some("взрослый"));
-        assert_eq!(profile_switch_target("переключи ассистента на братишку, пожалуйста").as_deref(), Some("братишку"));
-        assert_eq!(profile_switch_target("смени профиль на джарвис").as_deref(), Some("джарвис"));
-        assert!(profile_switch_target("включи свет").is_none());
-        assert!(profile_switch_target("включи детский свет").is_none());
-        assert!(profile_switch_target("включи ночной режим").is_none());
-        assert!(profile_switch_target("включи музыку").is_none());
-    }
-
-    #[test]
     fn detects_user_stop_intent_and_blocks_non_stop_or_negated() {
         for phrase in [
+            "Старайся молчать.", "Джарвис, молчать!",
             "Бля, ебало завали своё.",
             "Закрой свой рот уже",
             "Джарвис, пасть захлопни",
@@ -552,6 +836,7 @@ mod tests {
         }
 
         for negated in [
+            "не надо молчать", "хватит молчать",
             "не замолкай",
             "Джарвис, не останавливайся",
             "хватит молчать, ответь",
@@ -576,4 +861,193 @@ mod tests {
             assert!(!has_user_stop_intent(non_stop), "must NOT treat as stop intent: {non_stop}");
         }
     }
+
+    #[test]
+    fn stop_handles_misheard_wake_curses_and_repeats() {
+        for phrase in [
+            "Lisa. Stop. Stop.",
+            "Лиса, стоп!",
+            "Яндекс, стоп",
+            "Блядь, стоп!",
+            "Алиса, стоп, стоп, блядь",
+            "стоп блядь стоп",
+            "да стоп ты уже",
+            "стоп хватит",
+            "хватит стоп",
+            "что, стоп, стоп",
+            "вот активировался блядь стоп стоп",
+            "остановись уже",
+            "Джарис, стоп",
+        ] {
+            assert!(is_stop(phrase), "expected is_stop=true for: {phrase}");
+            assert!(is_stop_all(phrase), "expected is_stop_all=true for: {phrase}");
+        }
+
+        for non_stop in [
+            "стоп музыку",
+            "стоп-кран это что",
+            "пит-стоп",
+            "нон-стоп",
+            "включи песню стоп стоп стоп",
+            "поставь трек стоп стоп",
+            "не замолкай",
+            "не останавливайся",
+            "не хватит",
+            "не достаточно",
+            "почему ты не остановился?",
+            "как сказать стоп",
+            "он сказал стоп стоп",
+            "останови пылесос",
+            "выключи музыку",
+            "выключи свет в зале",
+            "ну ладно давай",
+            "Выключи меня из списка.",
+        ] {
+            assert!(!is_stop(non_stop), "expected is_stop=false for: {non_stop}");
+        }
+    }
+
+    #[test]
+    fn urgent_stop_distinguishes_repeated_and_dialog_only_stops() {
+        for phrase in [
+            "стоп стоп",
+            "Lisa. Stop. Stop.",
+            "Алиса, стоп, стоп",
+            "стоп хватит",
+            "замолчи",
+            "заткнись",
+            "завали ебало",
+            "остановись",
+            "отбой",
+            "хватит говорить",
+            "закрой чат",
+        ] {
+            assert!(is_urgent_stop(phrase), "expected is_urgent_stop=true for: {phrase}");
+        }
+
+        for phrase in [
+            "стоп",
+            "Алиса, стоп",
+            "хватит",
+            "тихо",
+            "стоп музыку",
+            "не замолкай",
+        ] {
+            assert!(!is_urgent_stop(phrase), "expected is_urgent_stop=false for: {phrase}");
+        }
+    }
+
+    #[test]
+    fn user_stop_intent_accepts_stop_words_and_blocks_compounds() {
+        for phrase in [
+            "Lisa. Stop. Stop.",
+            "да стоп ты уже",
+            "случайно позвал, стоп",
+            "ой я случайно, стоп пожалуйста",
+            "Яндекс, стоп",
+            "остановись уже",
+            "прекрати уже",
+            "отбой",
+            "да хватит уже",
+            "что, стоп, стоп",
+        ] {
+            assert!(has_user_stop_intent(phrase), "expected stop intent=true for: {phrase}");
+        }
+
+        for non_stop in [
+            "стоп-кран",
+            "пит-стоп",
+            "нон-стоп",
+            "стоп-сигнал",
+            "стоп-слово",
+            "стоп-кадр",
+            "стоп музыку",
+            "поставь песню стоп",
+            "как сказать стоп",
+            "он сказал стоп",
+            "почему ты не остановился?",
+            "не останавливайся",
+            "останови пылесос",
+            "ну ладно давай",
+            "правша",
+            "ты тупой",
+        ] {
+            assert!(!has_user_stop_intent(non_stop), "expected stop intent=false for: {non_stop}");
+        }
+    }
+}
+
+/// The bundled weather plugin matches word order literally. Preserve an
+/// explicit place, date or follow-up ("а там?") for the normal parser.
+pub fn home_weather(text: &str) -> Option<&'static str> {
+    let n = strip_lead(&norm_text(text));
+    let n = n.trim_start_matches("скажи ").trim_end_matches(" пожалуйста");
+    match n {
+        "погода" | "какая погода" | "какая сейчас погода" | "какая погода сейчас" |
+        "погода сейчас" | "сейчас какая погода" | "что сейчас с погодой" |
+        "какая погода на улице" | "какая сейчас погода на улице" | "погода на улице" |
+        "какая погода у нас" | "какая у нас погода" | "какая погода в моем городе" => Some("погода сейчас"),
+        "погода сегодня" | "какая сегодня погода" | "какая погода сегодня" => Some("погода сегодня"),
+        "погода завтра" | "какая завтра погода" | "какая погода завтра" | "какая завтра будет погода" => Some("погода завтра"),
+        "погода послезавтра" | "какая послезавтра погода" | "какая погода послезавтра" => Some("погода послезавтра"),
+        _ => None,
+    }
+}
+
+pub fn no_schedule_action(text: &str) -> bool {
+    let n = norm_text(text);
+    (n.contains("таймер") || n.contains("будильник") || n.contains("напомин"))
+        && ["не ставь", "не поставь", "не устанавливай", "не заводи", "не запускай",
+            "не отменяй", "не выключай", "не удаляй", "не трогай", "не нужно ставить",
+            "не надо ставить", "не надо отменять", "не создавай", "не включай"]
+            .iter().any(|phrase| format!(" {n} ").contains(&format!(" {phrase} ")))
+}
+
+pub fn wake_confusion(text: &str) -> bool {
+    let n = norm_text(text);
+    matches!(n.split_whitespace().next(), Some("жара" | "жарюсь" | "жарится" | "жарю"))
+        && !n.split_whitespace().any(|w| matches!(w, "джарвис" | "jarvis"))
+}
+
+#[test]
+fn misspelled_name_is_still_the_name() {
+    for (text, phrase) in [
+        ("Настя, включи свет", "Настя"), ("Насть, а сколько времени?", "Настя"), ("На стя, включи свет", "Настя"),
+        ("Включи свет, Настя", "Настя"), ("Nastya, turn on the light", "Настя"), ("Alexa, привет", "Алекса"),
+        ("Joy, погода", "Джой"), ("Фрайдей, включи свет", "Friday"), ("Чарлис, включи свет", "Джарвис"),
+        ("Jarvis, turn on the light", "Джарвис"), ("Дарвис.", "Джарвис"), ("Эй, друг, привет", "Эй друг"),
+        ("Окей, компьютор, привет", "Окей компьютер"), ("Пятницу позови", "Пятница"),
+        ("OK, компьютер, включи свет", "Окей компьютер"), ("Hey, друг", "Эй друг"), ("Фридей, погода", "Friday"),
+        ("Кортана, привет", "Cortana"), ("Cortana", "Кортана"), ("Макс, свет", "Max"), ("Чаппи, привет", "Chappie"),
+        ("Вейдер, выключи", "Vader"), ("Майк, включи свет", "Mike"), ("Джо, привет", "Joe"), ("Элис, погода", "Alice"),
+        ("Жарови, включи свет", "Джарвис"), ("Джарвис, жарко сегодня?", "Джарвис"),
+        ("Чар вис, включи свет", "Джарвис"), ("Ну так, Джарис, включи свет", "Джарвис"), ("Дарвин, включи свет", "Джарвис"),
+        ("Компьютер, включи свет", "Окей компьютер"), ("Друг, включи свет", "Эй друг"), ("Ну, друг, привет", "Эй друг"),
+    ] {
+        assert!(heard_name(text, phrase), "{text} / {phrase}");
+    }
+    for (text, phrase) in [
+        ("Часть вторая, на стене висит портрет", "Настя"), ("Он пришёл домой в восемь вечера", "Настя"),
+        ("Настоящий детектив", "Настя"), ("Наступило утро", "Настя"), ("The next morning", "Настя"),
+        ("Добрый вечер, в эфире новости", "Джарвис"), ("Сервис закрыт", "Алекса"), ("Он ушёл домой", "Friday"),
+        ("Старый друг лучше новых двух", "Эй друг"), ("", "Настя"), ("...", "Настя"), ("", ""),
+        ("Это на сто процентов правда", "Настя"), ("Нас ты не обманешь", "Настя"), ("Алексей пришёл домой", "Алекса"),
+        ("Он придёт завтра", "Friday"), ("Приди домой", "Friday"), ("Фредди любит фрукты", "Friday"),
+        ("Мама мыла раму", "Max"), ("Да", "Я"), ("Жара в Москве продлится до выходных", "Джарвис"),
+        ("Сегодня жарко", "Джарвис"), ("Теория Дарвина", "Джарвис"), ("Удар в штангу", "Джарвис"),
+        ("Дар вашей семье", "Джарвис"), ("Вдруг пошёл дождь", "Эй друг"), ("Купили новый компьютер", "Окей компьютер"),
+    ] {
+        assert!(!heard_name(text, phrase), "{text} / {phrase}");
+    }
+}
+
+#[test]
+fn context_does_not_change_home_or_timer_intent() {
+    assert_eq!(home_weather("Джарвис, какая сейчас погода?"), Some("погода сейчас"));
+    assert_eq!(home_weather("какая погода в Казани?"), None);
+    assert_eq!(home_weather("какая сегодня погода"), Some("погода сегодня"));
+    assert!(no_schedule_action("Джарвис, не ставь таймер на пять минут"));
+    assert!(!no_schedule_action("Отмени таймер на пять минут"));
+    assert!(wake_confusion("Жарюсь на солнце. Жара сегодня сильная."));
+    assert!(!wake_confusion("Джарвис, жара сегодня сильная?"));
 }

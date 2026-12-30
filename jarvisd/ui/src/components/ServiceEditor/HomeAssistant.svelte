@@ -1,9 +1,13 @@
 <script>
+  import Fold from "#components/Fold.svelte";
+  import SettingSelect from "#components/SettingSelect.svelte";
   import { onMount, untrack } from "svelte";
   import { act, api, toast } from "#helpers/core.js";
+  import { trackDraft } from "#helpers/drafts.js";
 
   /** embedded — настройки внутри страницы «Умный дом»; иначе карточка в «Подключениях» ведёт на страницу. */
-  let { state: snapshot, refresh, embedded = false, initialSection = "", onsaved = () => {} } = $props();
+  let { state: snapshot, refresh, embedded = false, initialSection = "", onsaved = () => {},
+    onImportAssistVisibility = () => {}, assistVisibilityBusy = false } = $props();
   let current = $derived(snapshot.home_assistant || {});
   let address = $state(untrack(() => current.url || ""));
   let token = $state("");
@@ -69,6 +73,15 @@
   let phraseBusy = $state({});
   let savedPhrases = $state([]);
 
+  const phraseEdited = (phrase, index) => phrase.isNew
+    ? Boolean(phrase.text.trim() || phrase.name.trim())
+    : JSON.stringify(phraseValues(phrase)) !== savedPhrases[index];
+  // Внутри самих настроек (другой раздел) ничего не теряется.
+  onMount(() => trackDraft(
+    () => embedded && (connectionChanged || roomsChanged || aliasesChanged || phrases.some(phraseEdited)),
+    (url) => url.pathname === "/home-assistant" && url.searchParams.get("view") === "settings",
+  ));
+
   onMount(() => {
     if (embedded) {
       void loadPhrases();
@@ -113,6 +126,21 @@
     return [...entries.values()];
   }
 
+  // Карточки комнат и фраз свёрнуты; открытые помним, чтобы перечитывание списка их не закрывало.
+  const openPhrases = new Set();
+  const nameOf = (id) => {
+    const e = entities.find((x) => x.entity_id === id);
+    return e?.name || e?.attributes?.friendly_name || id;
+  };
+  function roomHint(room) {
+    const what = room.entity ? nameOf(room.entity) : room.room_ids ? "зоны " + room.room_ids : "";
+    return [room.vacuum ? nameOf(room.vacuum) : "пылесос не выбран", what].filter(Boolean).join(" · ");
+  }
+  function phraseHint(phrase) {
+    const text = phrase.name && phrase.text !== phrase.name ? phrase.text : "";
+    return [text, phrase.isNew ? "новая" : phrase.ready ? "записана" : "не записана"].filter(Boolean).join(" · ");
+  }
+
   function addRoom() { rooms.push({ name: "", vacuum: "", entity: "", room_ids: "", service_data_text: "" }); }
   function removeRoom(index) { rooms.splice(index, 1); }
 
@@ -131,13 +159,14 @@
     }
   }
 
-  async function loadPhrases() {
+  /** replaced — ID сохранённой или удалённой фразы: правки остальных при перечитывании не теряем. */
+  async function loadPhrases(replaced = "") {
     phrasesErr = "";
     try {
       const data = await api("GET", "/api/ha/phrases");
       defaultPhraseVol = data.default_volume || 6;
       phraseProfiles = data.profiles || [];
-      phrases = (data.phrases || []).map((p) => ({
+      const fresh = (data.phrases || []).map((p) => ({
         ...p,
         volume: p.volume || defaultPhraseVol,
         currentVolume: p.volume === 0,
@@ -145,7 +174,18 @@
         chime: Boolean(p.chime),
         respect_night: p.respect_night !== false,
       }));
-      savedPhrases = phrases.map((phrase) => JSON.stringify(phraseValues(phrase)));
+      const idOf = (p) => p.id.trim().toLowerCase();
+      const kept = phrases.filter((p, i) => idOf(p) !== replaced && phraseEdited(p, i));
+      savedPhrases = fresh.map((phrase) => JSON.stringify(phraseValues(phrase)));
+      phrases = [
+        ...fresh.map((phrase) => {
+          const mine = kept.find((p) => !p.isNew && idOf(p) === idOf(phrase));
+          if (!mine) return phrase;
+          const { ready, duration_ms, profile_name } = phrase;
+          return Object.assign(mine, { ready, duration_ms, profile_name });
+        }),
+        ...kept.filter((p) => p.isNew),
+      ];
     } catch (e) {
       phrasesErr = e.message;
     }
@@ -195,8 +235,10 @@
     try {
       const values = phraseValues(ph);
       const res = await api("POST", "/api/ha/phrases", { ...values, generate, force });
+      openPhrases.add(values.id);
       savedPhrases[index] = JSON.stringify(values);
-      await loadPhrases();
+      ph.isNew = false;
+      await loadPhrases(values.id);
       toast(
         generate
           ? res.cached
@@ -252,7 +294,7 @@
     phrasesErr = "";
     try {
       await api("DELETE", `/api/ha/phrases/${encodeURIComponent(ph.id)}`);
-      await loadPhrases();
+      await loadPhrases(ph.id.trim().toLowerCase());
       toast("Фраза удалена");
     } catch (e) {
       phrasesErr = e.message;
@@ -394,9 +436,8 @@
 <div class="row"><a class="btn primary" href="/home-assistant">{current.configured ? "Открыть «Умный дом»" : "Подключить Home Assistant"}</a></div>
 {:else}
 <div class="ha-settings">
-  <div class="seg" role="group" aria-label="Разделы настроек">{#each sections as tab}
-    <button type="button" class:on={section === tab} aria-pressed={section === tab} onclick={() => { section = tab; saveMessage = ""; }}>{tab}</button>
-  {/each}</div>
+  <SettingSelect label="Разделы настроек" value={section} options={sections.map(tab => [tab, tab])}
+    onchange={(tab) => { section = tab; saveMessage = ""; }} />
   <div class="ha-body">
   {#if saveMessage}<p role="status">{saveMessage}</p>{/if}
   {#if error}<p class="ha-error" role="alert">{error} <button class="btn" onclick={reload}>Повторить</button></p>{/if}
@@ -408,15 +449,15 @@
   </div>
 {/if}
 
-<div class="f"><label for="ha-url">Адрес сервера</label><input id="ha-url" type="url" bind:value={address} placeholder="http://192.168.1.10:8123"></div>
+<div class="f"><label for="ha-url">Адрес сервера</label><input id="ha-url" type="text" inputmode="url" bind:value={address} placeholder="http://192.168.1.10:8123"></div>
 <div class="f"><label for="ha-token">Долгосрочный токен из профиля Home Assistant</label>
   <input id="ha-token" type="password" autocomplete="off" bind:value={token} placeholder={current.configured ? "Оставьте пустым, чтобы сохранить текущий" : "Вставьте токен"}>
 </div>
 <div class="f">
-  <label class="sw">
-    <input id="ha-insecure-tls" type="checkbox" bind:checked={insecureTls}>
-    <span class="tr"></span>Принимать самоподписанный HTTPS-сертификат
-  </label>
+  <label class="f">
+          <span class="lbl">Принимать самоподписанный HTTPS-сертификат</span>
+          <SettingSelect id="ha-insecure-tls" label="Принимать самоподписанный HTTPS-сертификат" value={Boolean(insecureTls)} onchange={(next) => insecureTls = next} />
+        </label>
 </div>
 <div class="row">
   <button type="button" class="btn primary save" id="ha-save" disabled={saving || !connectionChanged} onclick={save}>Проверить и сохранить</button>
@@ -424,6 +465,14 @@
     <a href={current.url + "/config/integrations/dashboard"} target="_blank" rel="noopener">Открыть Home Assistant</a>
   {/if}
 </div>
+{#if current.configured}
+  <p class="note">Джарвис покажет только те устройства и сценарии Home Assistant, которые доступны голосовому ассистенту Assist. Если список изменится, повторите импорт.</p>
+  <div class="row">
+    <button type="button" class="btn ghost sm" disabled={assistVisibilityBusy} onclick={onImportAssistVisibility}>
+      {assistVisibilityBusy ? "Подождите…" : "Импортировать из Home Assistant"}
+    </button>
+  </div>
+{/if}
 
 {:else if section === "Уборка"}
 <div class="f"><label for="ha-default-vacuum">Какой пылесос отвечает на «выключи пылесос»</label>
@@ -433,8 +482,8 @@
 <h3>Уборка по комнатам</h3><p class="note">Выберите готовый сценарий уборки либо действие Xiaomi с номерами зон. Без соответствия Джарвис попросит настроить комнату.</p>
 <div id="ha-rooms">
   {#each rooms as room, index (room)}
-    <div class="card" data-ha-room>
-      <div class="f"><label for={"ha-name-" + index}>Название комнаты</label><input id={"ha-name-" + index} class="ha-name" bind:value={room.name} placeholder="Кухня"></div>
+    <Fold title={room.name || "Новая комната"} note={roomHint(room)} open={!room.name.trim()}>
+      <div class="f"><label for={"ha-name-" + index}>Название комнаты</label><input id={"ha-name-" + index} type="text" class="ha-name" bind:value={room.name} placeholder="Кухня"></div>
       <div class="f"><label for={"ha-vacuum-" + index}>Пылесос</label><select id={"ha-vacuum-" + index} class="ha-vacuum" bind:value={room.vacuum}>
         <option value="">Выберите…</option>
         {#each options(room.vacuum, /^vacuum\./) as entity (entity.entity_id)}
@@ -447,10 +496,10 @@
           <option value={entity.entity_id}>{entity.attributes?.friendly_name || entity.entity_id}</option>
         {/each}
       </select></div>
-      <div class="f"><label for={"ha-ids-" + index}>Номера зон на карте — только для действия Xiaomi</label><input id={"ha-ids-" + index} class="ha-ids" bind:value={room.room_ids} placeholder="Например, 3 или 3,9"></div>
-      <div class="f"><label for={"ha-data-" + index}>JSON-параметры скрипта (необязательно)</label><input id={"ha-data-" + index} class="code" bind:value={room.service_data_text} placeholder={'{"room_id": 6}'}></div>
+      <div class="f"><label for={"ha-ids-" + index}>Номера зон на карте — только для действия Xiaomi</label><input id={"ha-ids-" + index} type="text" class="ha-ids" bind:value={room.room_ids} placeholder="Например, 3 или 3,9"></div>
+      <div class="f"><label for={"ha-data-" + index}>JSON-параметры скрипта (необязательно)</label><input id={"ha-data-" + index} type="text" class="code" bind:value={room.service_data_text} placeholder={'{"room_id": 6}'}></div>
       <button type="button" class="btn ghost" data-ha-remove onclick={() => removeRoom(index)}>Убрать комнату</button>
-    </div>
+    </Fold>
   {/each}
 </div>
 <div class="row">
@@ -464,9 +513,9 @@
 <div id="ha-aliases">
   {#each aliases as alias, index (alias)}
     <div class="card" data-ha-alias>
-      <div class="f"><label for={"ha-alias-name-" + index}>Как сказать голосом</label><input id={"ha-alias-name-" + index} bind:value={alias.name} placeholder="гостевой вайфай"></div>
-      <div class="f"><label for={"ha-alias-entity-" + index}>Сущность Home Assistant</label><input id={"ha-alias-entity-" + index} class="code" bind:value={alias.entity_id} list="ha-entity-datalist" placeholder="switch.guest_wifi"></div>
-      <div class="f"><label for={"ha-alias-area-" + index}>Комната (необязательно)</label><input id={"ha-alias-area-" + index} bind:value={alias.area} placeholder="Зал"></div>
+      <div class="f"><label for={"ha-alias-name-" + index}>Как сказать голосом</label><input id={"ha-alias-name-" + index} type="text" bind:value={alias.name} placeholder="гостевой вайфай"></div>
+      <div class="f"><label for={"ha-alias-entity-" + index}>Сущность Home Assistant</label><input id={"ha-alias-entity-" + index} type="text" class="code" bind:value={alias.entity_id} list="ha-entity-datalist" placeholder="switch.guest_wifi"></div>
+      <div class="f"><label for={"ha-alias-area-" + index}>Комната (необязательно)</label><input id={"ha-alias-area-" + index} type="text" bind:value={alias.area} placeholder="Зал"></div>
       <button type="button" class="btn ghost" onclick={() => removeAlias(index)}>Убрать</button>
     </div>
   {/each}
@@ -558,7 +607,9 @@
 {#if phrasesErr}<p class="ha-phrase-err" role="alert">{phrasesErr}</p>{/if}
 <div id="ha-phrases">
   {#each phrases as phrase, index (phrase)}
-    <div class="card" data-ha-phrase>
+    <Fold title={phrase.name || phrase.text || "Новая фраза"} note={phraseHint(phrase)}
+      open={phrase.isNew || openPhrases.has(phrase.id)}
+      onchange={(open) => open ? openPhrases.add(phrase.id) : openPhrases.delete(phrase.id)}>
       <div class="row">
         <div class="f ha-grow">
           <label for={"ha-ph-text-" + index}>Текст фразы</label>
@@ -585,9 +636,9 @@
         </div>
       </div>
       <div class="f">
-        <label class="sw">
-          <input type="checkbox" bind:checked={phrase.currentVolume}><span class="tr"></span>
-          Использовать текущую громкость колонки
+        <label class="f">
+          <span class="lbl">Использовать текущую громкость колонки</span>
+          <SettingSelect label="Использовать текущую громкость колонки" value={Boolean(phrase.currentVolume)} onchange={(next) => phrase.currentVolume = next} />
         </label>
         {#if !phrase.currentVolume}
           <label for={"ha-ph-vol-" + index}>Громкость фразы · <b>{phrase.volume} / 10</b></label>
@@ -595,13 +646,13 @@
         {/if}
       </div>
       <div class="row">
-        <label class="sw">
-          <input type="checkbox" bind:checked={phrase.chime}>
-          <span class="tr"></span>Звуковой сигнал
+        <label class="f">
+          <span class="lbl">Звуковой сигнал</span>
+          <SettingSelect label="Звуковой сигнал" value={Boolean(phrase.chime)} onchange={(next) => phrase.chime = next} />
         </label>
-        <label class="sw">
-          <input type="checkbox" bind:checked={phrase.respect_night}>
-          <span class="tr"></span>Тишина ночью
+        <label class="f">
+          <span class="lbl">Тишина ночью</span>
+          <SettingSelect label="Тишина ночью" value={Boolean(phrase.respect_night)} onchange={(next) => phrase.respect_night = next} />
         </label>
       </div>
       <p class="note">
@@ -622,7 +673,7 @@
         <button type="button" class="btn ghost danger" disabled={Boolean(phraseBusy[index])} onclick={() => removePhrase(index)}>Удалить</button>
       </div>
       <p class="note">Вызов из HA: <code>{`{"phrase_id": "${phrase.id}"}`}</code></p>
-    </div>
+    </Fold>
   {/each}
 </div>
 <div class="row">
@@ -639,6 +690,7 @@
 <style>
   .ha-settings { display:grid; gap:20px; max-width:760px; }
   .ha-body { display:grid; gap:16px; align-content:start; }
+  #ha-rooms, #ha-phrases { display:grid; gap:8px; }
   .ha-error { color:var(--bad); }
   .ha-grow { flex:1; min-width:180px; }
   .ha-phrase-err { color:var(--bad); }

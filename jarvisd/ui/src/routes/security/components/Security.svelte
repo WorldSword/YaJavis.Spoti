@@ -1,5 +1,10 @@
 <script>
-  import { act, api, icon, tip } from "#helpers/core.js";
+  import SettingSelect from "#components/SettingSelect.svelte";
+  import { page } from "$app/state";
+  import { ask } from "#helpers/ask.js";
+  import { settingFor } from "#helpers/preferences.js";
+  let current = $derived(settingFor(page.url));
+  import { act, api, icon } from "#helpers/core.js";
   import { S, reload } from "#state/panelState.js";
   import { wizOpen } from "#state/wizard.js";
   import Backup from "./Backup/Backup.svelte";
@@ -11,12 +16,27 @@
   let changingPassword = $state(false);
   let lanOnly = $state(!!S.settings.lan_only);
   let changingAccess = $state(false);
+  let httpsInfo = $state.raw(S.https || null);
+  let httpsBusy = $state(false);
+  let isHttpsNow = $derived(typeof location !== "undefined" ? location.protocol === "https:" : !!httpsInfo?.active);
+  let httpsUrl = $derived(typeof location !== "undefined" ? `https://${location.host}${location.pathname}${location.hash}` : "");
   let checks = $state.raw(S.security);
   let serviceBusy = $state("");
 
+  // Предупреждаем в обе стороны: открытый вход небезопасен, а закрытый трудно вернуть.
+  function serviceWarning(check) {
+    const name = check.title || check.id.toUpperCase();
+    if (check.open) {
+      return `Закрыть ${name}?\n\nВернуть его можно будет только из этой панели. Если панель перестанет открываться (сбой, забытый пароль), без ${name} колонку будет очень трудно восстановить.`;
+    }
+    return check.id === "adb"
+      ? "Открыть ADB?\n\nЛюбое устройство в домашней сети сможет подключиться к колонке без пароля."
+      : `Открыть ${name}?\n\nК колонке смогут подключаться из домашней сети. Держите открытым, только пока он нужен.`;
+  }
+
   async function changeService(check) {
     if (serviceBusy) return;
-    if (check.id === "adb" && !check.open && !confirm("Открыть ADB? Устройства в домашней сети смогут подключиться к колонке без пароля.")) return;
+    if (!await ask(serviceWarning(check))) return;
     serviceBusy = check.id;
     try {
       await act(null, async () => {
@@ -40,11 +60,8 @@
     changingPassword = false;
   }
 
-  async function changeAccess(event) {
-    const input = event.currentTarget;
-    const allowedOnlyFromLan = input.checked;
-    if (!allowedOnlyFromLan && !confirm("Разрешить вход в настройки не только из домашней сети?")) {
-      input.checked = lanOnly;
+  async function changeAccess(allowedOnlyFromLan) {
+    if (!allowedOnlyFromLan && !await ask("Разрешить вход в настройки не только из домашней сети?")) {
       return;
     }
     changingAccess = true;
@@ -54,113 +71,169 @@
       await reload();
       checks = S.security;
     });
-    input.checked = lanOnly;
     changingAccess = false;
+  }
+
+  async function setHttpsOnly(next) {
+    if (httpsBusy) return;
+    if (next && !isHttpsNow) return;
+    if (next && !await ask("Закрыть вход в панель по HTTP?\n\nОстальные браузеры выйдут из настроек, а открывать панель нужно будет по https://. При сбросе пароля кнопками колонки режим выключится сам.")) return;
+    httpsBusy = true;
+    try {
+      await act(null, async () => {
+        const res = await api("PUT", "/api/security/https", { only: next });
+        httpsInfo = res.https;
+        await reload();
+      }, next ? "Включён режим только HTTPS" : "HTTP снова разрешён");
+    } finally {
+      httpsBusy = false;
+    }
+  }
+
+  async function rotateHttpsCert() {
+    if (httpsBusy) return;
+    if (!await ask("Перевыпустить сертификат панели?\n\nБраузеры попросят заново подтвердить новый сертификат при следующем открытии по HTTPS.")) return;
+    httpsBusy = true;
+    try {
+      await act(null, async () => {
+        const res = await api("POST", "/api/security/https/rotate");
+        httpsInfo = res.https;
+        await reload();
+      }, "Сертификат обновлён");
+    } finally {
+      httpsBusy = false;
+    }
   }
 </script>
 
-<header class="ph">
-  <h1>Безопасность</h1>
-  <p class="sub">Кто может попасть в колонку и её настройки</p>
-</header>
+<header class="ph"><h1>{current?.[1]}</h1></header>
+
+{#if current?.[2] === "/security#updates"}
+<Updates />
 
 <section class="sec">
-  <div class="sec-h">
-    <h2>Пароль настроек</h2>
-    <p>После смены все остальные браузеры выйдут из настроек</p>
-  </div>
-  <form class="sec-b" onsubmit={changePassword}>
-    <div class="grid g2">
-      <div class="f">
-        <label for="pw-old">Текущий</label>
-        <input type="password" id="pw-old" autocomplete="current-password" bind:value={currentPassword} disabled={changingPassword}>
-      </div>
-      <div class="f">
-        <label for="pw-new">Новый {@html tip("Минимум 6 символов.")}</label>
-        <input type="password" id="pw-new" autocomplete="new-password" bind:value={newPassword} disabled={changingPassword}>
-      </div>
+  <div class="sec-h"><h2>Знакомство</h2><p>Что такое Джарвис, что он умеет, кто думает и какие плагины поставить</p></div>
+  <div class="sec-b">
+    <div class="f">
+      <label for="sec-wizard">Мастер знакомства</label>
+      <button id="sec-wizard" class="btn" type="button" onclick={() => wizOpen(0)}>Показать</button>
+      <small>Повторно открывает пошаговое знакомство с настройками и плагинами.</small>
     </div>
-    <div><button class="btn" type="submit" disabled={changingPassword}>Сменить пароль</button></div>
+    <div class="f">
+      <label for="sec-github">Проект на GitHub</label>
+      <a id="sec-github" class="btn" href="https://github.com/newfpv/YaJarvis" target="_blank" rel="noopener noreferrer">
+        Поставить звезду {@html icon("ext")}
+      </a>
+      <small>Исходный код, обсуждения и новые релизы YaJarvis.</small>
+    </div>
+  </div>
+</section>
+{:else if current?.[2] === "/security#backup"}
+<section class="sec">
+  <div class="sec-b">
+    <Backup />
+    <a class="btn ghost" href="/security#reset">Сброс и подготовка к продаже</a>
+  </div>
+</section>
+
+{:else if current?.[2] === "/security#reset"}
+<section class="sec">
+  <div class="sec-h"><h2>Подготовка к продаже</h2><p>Другой аккаунт Алисы или передача колонки новому владельцу.</p></div>
+  <div class="sec-b"><SalePrep /></div>
+</section>
+
+{:else}
+<section class="sec">
+  <div class="sec-h"><h2>Доступ к настройкам</h2></div>
+  <div class="sec-b">
+    <div class="f">
+      <label for="lan-only">Только из домашней сети</label>
+      <SettingSelect id="lan-only" label="Только из домашней сети" value={lanOnly} disabled={changingAccess} onchange={changeAccess} />
+      <small>Настройки открываются только с устройств в вашей Wi‑Fi сети. После 5 неверных паролей вход временно блокируется.</small>
+    </div>
+  </div>
+</section>
+
+<section class="sec">
+  <div class="sec-h"><h2>Шифрование (HTTPS)</h2><p>Защищённое подключение к панели в домашней сети.</p></div>
+  <div class="sec-b">
+    <div class="f">
+      <label for="https-status">Текущее подключение</label>
+      <span class="ctl">
+        <span id="https-status" class={["st", isHttpsNow ? "ok" : ""]}>{isHttpsNow ? "HTTPS" : "HTTP"}</span>
+        {#if !isHttpsNow && httpsUrl}
+          <a class="btn sm" href={httpsUrl}>Открыть по HTTPS</a>
+        {/if}
+      </span>
+      <small>Используется собственный сертификат колонки — при первом открытии по HTTPS браузер попросит его подтвердить.</small>
+    </div>
+    <div class="f">
+      <label for="https-only">Только HTTPS</label>
+      <SettingSelect id="https-only" label="Только HTTPS" value={!!httpsInfo?.only}
+        disabled={httpsBusy || (!isHttpsNow && !httpsInfo?.only)} onchange={setHttpsOnly} />
+      <small>
+        {#if !isHttpsNow && !httpsInfo?.only}Сначала откройте панель по HTTPS и сверьте отпечаток сертификата, потом включите этот режим.
+        {:else}Вход и запросы по HTTP блокируются, cookie сеанса помечаются флагом Secure.{/if}
+      </small>
+    </div>
+    {#if httpsInfo?.fingerprint}
+      <div class="f">
+        <label for="https-fp">Отпечаток SHA-256</label>
+        <code id="https-fp" class="tls-fp">{httpsInfo.fingerprint}</code>
+        <small>{httpsInfo.valid_until ? `Действует до ${httpsInfo.valid_until}. ` : ""}{httpsInfo.sans?.length ? `Адреса: ${httpsInfo.sans.join(", ")}.` : ""}</small>
+      </div>
+      <div class="f">
+        <label for="https-cert">Сертификат</label>
+        <span class="ctl">
+          <a id="https-cert" class="btn" href="/api/security/https/cert" download="yajarvis-panel.crt">Скачать (.crt)</a>
+          <button class="btn ghost" type="button" disabled={httpsBusy} onclick={rotateHttpsCert}>Перевыпустить</button>
+        </span>
+      </div>
+    {/if}
+  </div>
+</section>
+
+<section class="sec">
+  <div class="sec-h"><h2>Пароль настроек</h2></div>
+  <form class="sec-b" onsubmit={changePassword}>
+    <div class="f">
+      <label for="pw-old">Текущий пароль</label>
+      <input type="password" id="pw-old" autocomplete="current-password" bind:value={currentPassword} disabled={changingPassword}>
+    </div>
+    <div class="f">
+      <label for="pw-new">Новый пароль</label>
+      <input type="password" id="pw-new" autocomplete="new-password" bind:value={newPassword} disabled={changingPassword}>
+      <small>Минимум 6 символов. Остальные браузеры выйдут из настроек.</small>
+    </div>
+    <div class="f">
+      <label for="pw-save">Сменить пароль</label>
+      <button id="pw-save" class="btn" type="submit" disabled={changingPassword || !currentPassword || newPassword.length < 6}>Сменить</button>
+    </div>
   </form>
 </section>
 
 <section class="sec">
-  <div class="sec-h">
-    <h2>Доступ к настройкам</h2>
-    <p>После 5 неверных паролей вход временно блокируется. Ключи и ссылка VLESS не уходят обратно в браузер</p>
-  </div>
+  <div class="sec-h"><h2>Сетевые службы</h2><p>Служебные входы в колонку из домашней сети.</p></div>
   <div class="sec-b">
-    <label class="sw">
-      <input type="checkbox" checked={lanOnly} disabled={changingAccess} onchange={changeAccess}>
-      <span class="tr"></span>
-      Только из домашней сети
-      {@html tip("Настройки открываются только с устройств в вашей Wi-Fi сети. Выключайте, только если точно понимаете зачем (например, доступ через свой VPN).")}
-    </label>
+    {#each checks as check (check.id)}
+      <div class="f">
+        <label for={"svc-" + check.id}>{check.title}</label>
+        {#if check.managed}
+          <SettingSelect id={"svc-" + check.id} label={check.title} value={!!check.open}
+            disabled={!!serviceBusy} onchange={() => changeService(check)} />
+        {:else}
+          <span class="ctl"><span class={["st", check.open ? "warn" : "ok"]}>{check.open ? "открыт" : "закрыт"}</span></span>
+        {/if}
+        <small>{check.hint}</small>
+      </div>
+    {:else}
+      <p class="muted">Проверять нечего.</p>
+    {/each}
   </div>
 </section>
 
-<section class="sec">
-  <div class="sec-h">
-    <h2>Что открыто на колонке</h2>
-    <p>Служебные входы, через которые в колонку можно попасть из домашней сети</p>
-  </div>
-  <div class="sec-b">
-    <div class="checks">
-      {#each checks as check}
-        <div class="check">
-          <div class="body">
-            <b>{check.title}</b>
-            <small>{check.hint}</small>
-          </div>
-          <span class={["st", check.open ? "warn" : "ok"]}>{check.open ? "открыт" : "закрыт"}</span>
-          {#if check.managed}
-            <button type="button" class="btn" disabled={!!serviceBusy} onclick={() => changeService(check)}>
-              {serviceBusy === check.id ? "Подождите…" : check.open ? "Закрыть" : "Открыть"}
-            </button>
-          {/if}
-        </div>
-      {:else}
-        <p class="note">Проверять нечего</p>
-      {/each}
-    </div>
-  </div>
-</section>
+{/if}
 
-<section class="sec">
-  <div class="sec-h">
-    <h2>Обновления</h2>
-    <p>Версия прошивки, список изменений и расписание автообновления</p>
-  </div>
-  <div class="sec-b"><Updates /></div>
-</section>
-
-<section class="sec">
-  <div class="sec-h">
-    <h2>Резервная копия</h2>
-    <p>Настройки, ключи, память и данные плагинов в одном архиве</p>
-  </div>
-  <div class="sec-b"><Backup /></div>
-</section>
-
-<section class="sec">
-  <div class="sec-h">
-    <h2>Аккаунт Алисы и подготовка к продаже</h2>
-    <p>Перепривязать колонку к другому «Дому с Алисой» или полностью стереть личные данные перед передачей, сохранив root, ADB и Джарвиса</p>
-  </div>
-  <div class="sec-b"><SalePrep /></div>
-</section>
-
-<section class="sec">
-  <div class="sec-h">
-    <h2>Знакомство</h2>
-    <p>Что такое Джарвис, что он умеет, кто думает и какие плагины поставить</p>
-  </div>
-  <div class="sec-b">
-    <div class="row">
-      <button class="btn" type="button" onclick={() => wizOpen(0)}>{@html icon("right")}Показать знакомство</button>
-      <a class="btn ghost" href="https://github.com/newfpv/YaJarvis" target="_blank" rel="noopener noreferrer">
-        {@html icon("ext")}Поставить звезду на GitHub
-      </a>
-    </div>
-  </div>
-</section>
+<style>
+  .tls-fp {font-family:var(--mono,monospace);font-size:12px;line-height:1.5;word-break:break-all;color:var(--fg)}
+</style>

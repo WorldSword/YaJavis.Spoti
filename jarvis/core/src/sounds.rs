@@ -1,12 +1,13 @@
 //! Системные звуки Алисы из прошивки колонки (Ogg Opus) с резервным синтезом.
 //! Сами `.opus`-файлы в репозиторий не входят: читаются на колонке динамически при запуске.
 
-use std::collections::HashMap;
+pub mod system;
+pub(crate) mod cues;
 use std::ffi::c_int;
 use std::io::{Cursor, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use serde_json::{Value, json};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 
 pub const NATIVE_RATE: usize = 48_000;
 
@@ -15,7 +16,6 @@ const SOUND_DIRS: &[&str] = &[
     "/system/vendor/quasar/sounds/common",
     "/system/vendor/quasar/sounds/ru-RU",
     "/system/vendor/quasar/sounds/ru",
-    "/data/opt/jarvisd/sounds",
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -24,27 +24,43 @@ pub enum Sound {
     TurnOff,
     Error,
     Volume,
+    VolumeDown,
     Timer,
     /// Звук уведомления Алисы: им начинается напоминание.
     Notification,
     /// Звук активации Алисы («тудун»): им можно откликаться на слово.
     SpotterStart,
-    #[allow(dead_code)]
+    SpotterCancel,
     BtOn,
-    #[allow(dead_code)]
     BtOff,
 }
 
 impl Sound {
+    pub fn volume_step(direction: i64) -> Self {
+        if direction < 0 { Self::VolumeDown } else { Self::Volume }
+    }
+
+    pub fn for_volume_action(action: crate::speakervol::VolumeAction) -> Self {
+        use crate::speakervol::VolumeAction::*;
+        Self::volume_step(match action {
+            Step(delta) | StationStep(delta) => delta,
+            Set(level) => level - crate::speakervol::speaker_volume().unwrap_or(level),
+            Mute(true) => -1,
+            Mute(false) => 1,
+        })
+    }
+
     fn filenames(self) -> &'static [&'static str] {
         match self {
             Sound::TurnOn => &["alice-iot-sounds-turn-on.opus", "alice_iot_sounds_turn_on.opus"],
             Sound::TurnOff => &["alice-iot-sounds-turn-off.opus", "alice_iot_sounds_turn_off.opus"],
-            Sound::Error => &[],
-            Sound::Volume => &["volume_sound.opus"],
-            Sound::Timer => &["timer.opus"],
-            Sound::Notification => &["notification_sound.opus"],
-            Sound::SpotterStart => &["spotter_start.opus"],
+            Sound::Error => &["alice-iot-sounds-on-off-unknown-state.opus", "alice_iot_sounds_on_off_unknown_state.opus"],
+            Sound::Volume => &["volume_up.opus", "volume_up.mp3", "volume_sound.opus", "volume_sound.mp3"],
+            Sound::VolumeDown => &["volume_down.opus", "volume_down.mp3", "volume_sound.opus", "volume_sound.mp3"],
+            Sound::Timer => &["timer.opus", "timer.wav"],
+            Sound::Notification => &["notification_sound.opus", "notification_sound.mp3"],
+            Sound::SpotterCancel => &["spotter_cancel.opus", "spotter_cancel.mp3"],
+            Sound::SpotterStart => &["spotter_start.opus", "spotter_start.mp3"],
             Sound::BtOn => &["bluetooth_turning_on_jingle.opus"],
             Sound::BtOff => &["bluetooth_turning_off_jingle.opus"],
         }
@@ -338,11 +354,41 @@ pub fn compose_wifi_connected_ip(
 pub struct DecodedSound {
     pub pcm: Vec<i16>,
     pub rate: usize,
-    /// `true`, если звук загружен из нативного Opus-файла колонки (мастер-уровень уже 0 dBFS).
+    /// Загруженный файл играет с собственным уровнем, без усиления речевого тракта.
     pub native: bool,
 }
 
-static CACHE: OnceLock<Mutex<HashMap<(Sound, usize), Arc<DecodedSound>>>> = OnceLock::new();
+// Only use built-in Russian recordings on devices that ship them.
+// They contain spoken confirmations, not arbitrary text-to-speech.
+const ALICE_DONE: &str = "/system/vendor/quasar/sounds/ru-RU/alice-iot-sounds-done.wav";
+const ALICE_GOOD: &str = "/system/vendor/quasar/sounds/ru-RU/alice-iot-sounds-good.wav";
+
+pub fn has_alice_confirmation() -> bool {
+    Path::new(ALICE_DONE).is_file() || Path::new(ALICE_GOOD).is_file()
+}
+
+fn read_confirmation(path: &Path) -> Option<DecodedSound> {
+    let file = std::fs::File::open(path).ok()?;
+    if file.metadata().ok()?.len() > 256 * 1024 { return None; }
+    let mut pcm = Vec::new();
+    let complete = stream_wav_reader(file, |part| {
+        if pcm.len() + part.len() > NATIVE_RATE * 2 { return Ok(false); }
+        pcm.extend_from_slice(part);
+        Ok(true)
+    }).ok()?;
+    if !complete || pcm.len() < NATIVE_RATE / 10 { return None; }
+    let peak = pcm.iter().map(|v| v.unsigned_abs()).max()?;
+    if peak < 100 { return None; }
+    if peak > 12000 {
+        for v in &mut pcm { *v = (i32::from(*v) * 12000 / i32::from(peak)) as i16; }
+    }
+    Some(DecodedSound { pcm, rate: NATIVE_RATE, native: false })
+}
+
+pub fn alice_confirmation(schedule: bool) -> Option<DecodedSound> {
+    let paths = if schedule { [ALICE_GOOD, ALICE_DONE] } else { [ALICE_DONE, ALICE_GOOD] };
+    paths.into_iter().find_map(|p| read_confirmation(Path::new(p)))
+}
 
 /// Определяет звук подтверждения умного дома по тексту команды (включение / выключение).
 pub fn iot_sound_for(cmd: &str) -> Sound {
@@ -361,26 +407,22 @@ pub fn iot_sound_for(cmd: &str) -> Sound {
 /// Загружает звук из кэша, пытаясь прочитать системный `.opus` с колонки на `target_rate`;
 /// при его отсутствии или ошибке декодирования возвращает синтезированный звук 16 кГц.
 pub fn load(kind: Sound, target_rate: usize) -> Arc<DecodedSound> {
-    let rate = normalize_opus_rate(target_rate);
-    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    if let Some(hit) = cache.lock().unwrap().get(&(kind, rate)).cloned() {
-        return hit;
-    }
-    let decoded = load_from_disk(kind, rate)
-        .map(Arc::new)
-        .unwrap_or_else(|| Arc::new(fallback(kind)));
-    let mut guard = cache.lock().unwrap();
-    guard.entry((kind, rate)).or_insert_with(|| decoded.clone()).clone()
+    system::bank().load(kind, target_rate)
 }
 
-fn load_from_disk(kind: Sound, target_rate: usize) -> Option<DecodedSound> {
+fn load_from_disk(data: &Path, kind: Sound, target_rate: usize) -> Option<DecodedSound> {
     let names = kind.filenames();
     if names.is_empty() {
         return None;
     }
-    for dir in SOUND_DIRS {
+    let local = data.join("sounds");
+    // User uploads are checked by Bank first. Prefer the actual firmware to legacy data files.
+    for dir in SOUND_DIRS.iter().map(Path::new).chain(std::iter::once(local.as_path())) {
         for name in names {
-            let path = Path::new(dir).join(name);
+            if kind == Sound::VolumeDown && dir == local && name.starts_with("volume_sound.") {
+                continue; // The old local override belonged to volume up only.
+            }
+            let path = dir.join(name);
             let Ok(bytes) = std::fs::read(&path) else {
                 continue;
             };
@@ -395,8 +437,12 @@ fn load_from_disk(kind: Sound, target_rate: usize) -> Option<DecodedSound> {
 
 fn fallback(kind: Sound) -> DecodedSound {
     let (pcm, rate) = match kind {
+        Sound::Volume | Sound::VolumeDown => {
+            let dir = if kind == Sound::VolumeDown { -1 } else { 1 };
+            (crate::engine::volume_tick(5., dir, 16_000), 16_000)
+        }
         Sound::Timer => (crate::timers::chime(), 16_000),
-        Sound::Error => (crate::fastcmd::earcon(false), 16_000),
+        Sound::Error | Sound::SpotterCancel | Sound::BtOff => (crate::fastcmd::earcon(false), 16_000),
         _ => (crate::fastcmd::earcon(true), 16_000),
     };
     DecodedSound { pcm, rate, native: false }
@@ -642,6 +688,12 @@ pub fn decode_mp3(data: &[u8], target_rate: usize) -> Result<DecodedSound, Strin
 
 /// Декодирует Ogg Opus (по заголовку `OggS`) или MP3 (часть системных `.opus`-ассетов Яндекса).
 pub fn decode_audio(data: &[u8], target_rate: usize) -> Result<DecodedSound, String> {
+    if data.starts_with(b"RIFF") {
+        let mut pcm = Vec::new();
+        stream_wav_reader(data, |chunk| { pcm.extend_from_slice(chunk); Ok(true) })?;
+        let rate = normalize_opus_rate(target_rate);
+        return Ok(DecodedSound { pcm:resample_linear(&pcm,NATIVE_RATE,rate), rate, native:true });
+    }
     if data.starts_with(b"OggS") {
         decode_ogg_opus(data, target_rate)
     } else {
@@ -1422,7 +1474,7 @@ mod tests {
         out[start + 22..start + 26].copy_from_slice(&crc.to_le_bytes());
     }
 
-    fn build_test_ogg_opus(pre_skip: u16, target_samples_48k: usize) -> Vec<u8> {
+    pub(super) fn build_test_ogg_opus(pre_skip: u16, target_samples_48k: usize) -> Vec<u8> {
         let mut err: c_int = 0;
         let enc = unsafe {
             libopus_sys::opus_encoder_create(
@@ -1649,7 +1701,7 @@ mod tests {
         }
     }
 
-    fn build_test_wav(channels: u16, sample_rate: u32, frames: usize) -> Vec<u8> {
+    pub(super) fn build_test_wav(channels: u16, sample_rate: u32, frames: usize) -> Vec<u8> {
         let bits_per_sample: u16 = 16;
         let block_align = channels * (bits_per_sample / 8);
         let byte_rate = sample_rate * u32::from(block_align);
@@ -1675,6 +1727,37 @@ mod tests {
             }
         }
         wav
+    }
+
+    #[test]
+    fn alice_confirmation_is_opt_in_and_rejects_bad_audio() {
+        let mut modes: crate::settings::StationModes =
+            serde_json::from_str(r#"{"offline_speech":true}"#).unwrap();
+        assert!(!modes.alice_confirmations);
+        modes.alice_confirmations = true;
+        let saved = serde_json::to_string(&modes).unwrap();
+        let restored: crate::settings::StationModes = serde_json::from_str(&saved).unwrap();
+        assert!(restored.alice_confirmations && restored.offline_speech);
+
+        let file = std::env::temp_dir().join(format!("jarvis-{}.wav", crate::settings::rand_hex(8)));
+        assert!(read_confirmation(&file).is_none());
+        for data in [vec![0; 128], build_test_wav(1, 48000, 256), build_test_wav(1, 48000, 110000)] {
+            std::fs::write(&file, data).unwrap();
+            assert!(read_confirmation(&file).is_none());
+        }
+        let mut wav = build_test_wav(1, 48000, 24000);
+        wav[44..46].copy_from_slice(&i16::MIN.to_le_bytes());
+        std::fs::write(&file, wav).unwrap();
+        let decoded = read_confirmation(&file).unwrap();
+        std::fs::remove_file(file).unwrap();
+        assert_eq!(decoded.rate, 48000);
+        assert_eq!(decoded.pcm.len(), 24000);
+        assert_eq!(decoded.pcm[0], -12000);
+        if let Some(root) = std::env::var_os("JARVIS_TEST_MIDI_ROOTFS") {
+            for path in [ALICE_DONE, ALICE_GOOD] {
+                assert!(read_confirmation(&Path::new(&root).join(&path[1..])).is_some());
+            }
+        }
     }
 
     #[test]

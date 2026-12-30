@@ -1,6 +1,6 @@
 use super::*;
 use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
-use serde_json::json;
+use serde_json::{Value, json};
 
 impl Engine {
     pub async fn text_turn(self: Arc<Self>, text: String, speak: bool) {
@@ -26,7 +26,10 @@ impl Engine {
             fastcmd::command_for_phrase(text, &phrase)
         };
         let command = command.as_str();
-        if fastcmd::is_stop(command) {
+        if let Some(answer) = self.stopwatch_short_command(command, None) {
+            return Ok(answer);
+        }
+        if !crate::multiroom::house::matches(command) && fastcmd::is_stop(command) {
             let e = self.clone();
             let all = fastcmd::is_stop_all(command);
             let _ = tokio::task::spawn_blocking(move || {
@@ -41,6 +44,8 @@ impl Engine {
             return Ok("Остановил.".into());
         }
         let s = self.store.get();
+        // The text chat follows the selection in the assistant picker.
+        // Saying a different wake word only overrides the spoken conversation.
         let p = s.active_profile();
         let llm_engine = p.effective_llm_engine();
         let llm_model = p.effective_llm_model();
@@ -55,12 +60,33 @@ impl Engine {
         };
         let id = self.journal.new_turn("текст", model);
         self.journal.update(id, |t| {
+            t.memory_scope = s.memory.separate.then(|| p.id.clone());
+            t.profile = p.id.clone();
             t.text = text.into();
             t.live = true;
         });
         let epoch = self.speech_epoch.load(Ordering::SeqCst);
         let iot_sound = Arc::new(std::sync::Mutex::new(None::<String>));
         let work = async {
+            if crate::hardware::has_battery() && crate::hardware::asks_battery(command) {
+                return tokio::task::spawn_blocking(crate::hardware::battery_status).await.map_err(|e| e.to_string());
+            }
+            if let Some(action) = self.timers.stopwatch.command(command) {
+                return Ok(self.timers.stopwatch.apply(action));
+            }
+            if fastcmd::no_schedule_action(command) {
+                return Ok("Ничего не менял.".into());
+            }
+            if crate::bluetooth::asks_status(command) {
+                return Ok(crate::bluetooth::status_reply().await);
+            }
+            if let Some(answer)=crate::multiroom::house::command_with_transcript(command, text).await{return Ok(answer)}
+            if let Some(answer) = crate::delayed::handle(command, &s.now()) {
+                return Ok(answer);
+            }
+            if let Some(answer) = self.tools.timers.as_ref().and_then(|tm| tm.missed_reply(command, &s.now())) {
+                return Ok(answer);
+            }
             if crate::music::is_set_current_track_as_alarm(command) {
                 return Ok(crate::music::set_current_track_as_default_alarm(
                     &self.music,
@@ -70,15 +96,25 @@ impl Engine {
                 )
                 .await);
             }
+            if (s.native_timers || s.standalone_no_alice)
+                && let Some(answer) = self.tools.timers.as_ref().and_then(|tm| {
+                    let now = s.now();
+                    let default_dismiss = if s.alarm_button_only {
+                        crate::timers::DismissMode::Button
+                    } else {
+                        crate::timers::DismissMode::Both
+                    };
+                    tm.handle_voice_with(command, &now, default_dismiss)
+                })
+            {
+                return Ok(answer);
+            }
+            if let Some(answer)=crate::led::lamp_voice(command) {
+                *iot_sound.lock().unwrap() = Some(command.to_string());
+                return Ok(answer)
+            }
             if let Some(question) = fastcmd::clarification(command) {
                 return Ok(question.into());
-            }
-            if s.profiles.len() > 1
-                && let Some(target) = fastcmd::profile_switch_target(command)
-            {
-                return Ok(match self.tools.switch_profile(&target) {
-                    Ok(answer) | Err(answer) => answer,
-                });
             }
             match self.host.command_outcome(command, skip_plugin.as_deref()).await {
                 crate::plugins::CommandOutcome::Handled(answer) => return Ok(answer),
@@ -93,7 +129,7 @@ impl Engine {
                         rules::TEXT_RULES,
                         rules::BACKEND_RULES
                     );
-                    return crate::llm::ask_with_pool(
+                    return crate::tools::ASKED.scope(text.to_string(), crate::llm::ask_with_pool(
                         &self.host,
                         &s,
                         &p,
@@ -102,7 +138,7 @@ impl Engine {
                         &self.tools,
                         defs,
                         Some(&self.gemini_pool),
-                    )
+                    ))
                     .await;
                 }
                 crate::plugins::CommandOutcome::None => {}
@@ -120,32 +156,24 @@ impl Engine {
                     crate::bluetooth::disable().unwrap_or_else(|e| format!("Bluetooth: {e}"))
                 });
             }
-            if (s.native_timers || s.standalone_no_alice)
-                && let Some(answer) = self.tools.timers.as_ref().and_then(|tm| {
-                    let now = s.now();
-                    let default_dismiss = if s.alarm_button_only {
-                        crate::timers::DismissMode::Button
-                    } else {
-                        crate::timers::DismissMode::Both
-                    };
-                    tm.handle_voice_with(command, &now, default_dismiss)
-                })
-            {
-                return Ok(answer);
-            }
             if let Some(va) = crate::speakervol::parse_volume_command(command) {
                 return Ok(match va {
                     crate::speakervol::VolumeAction::Mute(m) => {
-                        let _ = crate::speakervol::set_mute(m);
-                        self.leds.set_muted(m);
-                        if m { "Микрофон выключен.".into() } else { "Микрофон включён.".into() }
+                        if crate::speakervol::set_mute(m).is_err() {
+                            "Не удалось переключить звук.".into()
+                        } else if m { "Звук выключен.".into() } else { "Звук включён.".into() }
                     }
                     crate::speakervol::VolumeAction::Set(lvl) => {
                         let _ = crate::speakervol::set_alice_volume(lvl);
                         self.leds.flash_volume(lvl);
                         format!("Громкость {lvl}.")
                     }
-                    crate::speakervol::VolumeAction::Step(d) => {
+                    crate::speakervol::VolumeAction::Step(d) | crate::speakervol::VolumeAction::StationStep(d) => {
+                        if matches!(va, crate::speakervol::VolumeAction::Step(_))
+                            && let Some(step) = self.music.phone.volume_step(d).await {
+                            step.flash(&self.leds);
+                            return Ok(step.reply());
+                        }
                         let next = (crate::speakervol::speaker_volume().unwrap_or(5) + d).clamp(0, 10);
                         let _ = crate::speakervol::set_alice_volume(next);
                         self.leds.flash_volume(next);
@@ -165,7 +193,7 @@ impl Engine {
             if !s.standalone_no_alice
                 && let Some(command) = fastcmd::alice_skill_for_opts(
                     command,
-                    crate::music::allow_alice_music(&self.host.music_providers(), s.use_home("yandexmusic"), command),
+                    crate::music::allow_alice_music(&self.host.music_providers(), s.alice_music_enabled(), command),
                     !s.native_timers,
                 )
             {
@@ -185,7 +213,7 @@ impl Engine {
                 rules::TEXT_RULES,
                 rules::BACKEND_RULES
             );
-            crate::llm::ask_with_pool(
+            crate::tools::ASKED.scope(text.to_string(), crate::llm::ask_with_pool(
                 &self.host,
                 &s,
                 &p,
@@ -194,7 +222,7 @@ impl Engine {
                 &self.tools,
                 defs,
                 Some(&self.gemini_pool),
-            )
+            ))
             .await
         };
         let result = tokio::select! {
@@ -293,7 +321,7 @@ impl Engine {
         let has_eleven = !s.elevenlabs_key.trim().is_empty() && self.host.provider("elevenlabs").is_ok();
         let gemini_keys = crate::gemini_pool::effective_keys(&s.gemini_keys, &s.gemini_key);
         let has_gemini = !gemini_keys.is_empty() && self.host.provider("gemini").is_ok();
-        let custom_stt = (!matches!(classic_stt, "" | "openai" | "elevenlabs")
+        let custom_stt = (!matches!(classic_stt, "" | "openai" | "elevenlabs" | "gemini")
             && fmt == "wav"
             && self.host.supports_stt(classic_stt))
         .then(|| SttProvider::CustomPlugin(classic_stt.to_string()));
@@ -309,6 +337,7 @@ impl Engine {
             match classic_stt {
                 "openai" if has_openai => push_unique(SttProvider::OpenAi),
                 "elevenlabs" if has_eleven => push_unique(SttProvider::ElevenLabs),
+                "gemini" if has_gemini => push_unique(SttProvider::Gemini),
                 _ => {
                     if let Some(custom) = &custom_stt {
                         push_unique(custom.clone());
@@ -389,10 +418,17 @@ impl Engine {
                     let m = if is_primary && p.is_classic() { p.stt_model.as_str() } else { "" };
                     ("elevenlabs", stt_cloud(&self.host, "elevenlabs", &s.elevenlabs_key, clean_b64, fmt, m, lang).await)
                 }
-                SttProvider::Gemini => (
-                    "gemini",
-                    stt_gemini(&self.host, &self.gemini_pool, &s, &gemini_keys, clean_b64, mime, lang).await,
-                ),
+                SttProvider::Gemini => {
+                    let configured = if is_primary && p.is_classic() {
+                        crate::settings::batch_stt_model("gemini", &p.stt_model)
+                    } else {
+                        ""
+                    };
+                    (
+                        "gemini",
+                        stt_gemini(&self.host, &self.gemini_pool, &s, &gemini_keys, clean_b64, mime, lang, configured).await,
+                    )
+                }
                 SttProvider::CustomPlugin(id) => {
                     let r = self
                         .host
@@ -476,6 +512,55 @@ async fn stt_cloud(
     }
 }
 
+/// Чем расшифровать запись. Модель не выбрана — та же, что в своём пайплайне, а за ней текстовые: прежние
+/// 2.5 новым ключам уже не отвечают (#423).
+fn stt_gemini_models(configured: &str) -> Vec<String> {
+    use crate::{llm::{GEMINI_TEXT_FALLBACK, GEMINI_TEXT_MODEL}, settings::GEMINI_STT_DEFAULT_MODEL};
+    let mut models: Vec<String> = match configured.trim() {
+        "" => [GEMINI_STT_DEFAULT_MODEL, GEMINI_TEXT_FALLBACK, GEMINI_TEXT_MODEL].map(String::from).into(),
+        chosen => [chosen, GEMINI_STT_DEFAULT_MODEL, "gemini-transcribe-1"].map(String::from).into(),
+    };
+    let mut seen = std::collections::HashSet::new();
+    models.retain(|m| seen.insert(m.clone()));
+    models
+}
+
+#[test]
+fn voice_messages_use_models_that_still_answer() {
+    let models = stt_gemini_models("");
+    assert_eq!(models[0], crate::settings::GEMINI_STT_DEFAULT_MODEL);
+    assert!(models.len() == 3 && models.iter().all(|m| !m.contains("2.5")), "{models:?}");
+    assert_eq!(stt_gemini_models(" my-model ")[0], "my-model");
+    assert_eq!(stt_gemini_models(crate::settings::GEMINI_STT_DEFAULT_MODEL).len(), 2, "без повторов");
+    assert_eq!(stt_gemini_models("gemini-transcribe-1").len(), 2);
+}
+
+#[tokio::test]
+async fn a_silent_model_passes_the_voice_message_to_the_next_one() {
+    let path = std::env::temp_dir().join(format!("jarvis-stt-{}.json", crate::settings::rand_hex(6)));
+    let pool = crate::gemini_pool::GeminiPool::load(path.clone());
+    let s = Settings { gemini_key: "first-key-123456".into(), ..Default::default() };
+    let keys = vec![s.gemini_key.clone(), "second-key-123456".into()];
+    let models = ["new", "steady", "old"].map(String::from);
+    let says = |text: &str| Ok(json!({"candidates": [{"content": {"parts": [{"text": text}]}}]}));
+    let asked = std::sync::Mutex::new(vec![]);
+    let heard = first_transcript(&pool, &s, &keys, &models, |_, model| {
+        asked.lock().unwrap().push(model.clone());
+        std::future::ready(if model == "new" { says(" \n") } else { says("включи свет") })
+    }).await;
+    assert_eq!(heard.as_deref(), Ok("включи свет"));
+    assert_eq!(*asked.lock().unwrap(), ["new", "steady"], "ту же модель на втором ключе не спрашиваем");
+    // Все промолчали: так и говорим, а не «лимит» или «сервис недоступен».
+    asked.lock().unwrap().clear();
+    let heard = first_transcript(&pool, &s, &keys, &models, |_, model| {
+        asked.lock().unwrap().push(model.clone());
+        std::future::ready(if model == "old" { Err("503 UNAVAILABLE".into()) } else { says("") })
+    }).await;
+    assert_eq!(heard, Err("Речь не распознана".into()));
+    assert_eq!(*asked.lock().unwrap(), ["new", "steady", "old"], "каждую модель спрашиваем один раз");
+    let _ = std::fs::remove_file(path);
+}
+
 async fn stt_gemini(
     host: &crate::plugins::Host,
     pool: &crate::gemini_pool::GeminiPool,
@@ -484,12 +569,8 @@ async fn stt_gemini(
     audio_b64: &str,
     mime: &str,
     language: Option<&str>,
+    configured_model: &str,
 ) -> Result<String, String> {
-    let models = [
-        "gemini-2.5-flash".to_string(),
-        crate::llm::GEMINI_TEXT_MODEL.to_string(),
-        "gemini-2.5-flash-lite".to_string(),
-    ];
     let prompt = match language {
         Some(lang) => format!(
             "Дословно расшифруй речь из этого аудио (подсказка языка: {lang}, но сохраняй язык оригинала). Верни ТОЛЬКО расшифрованный текст без кавычек и пояснений."
@@ -505,27 +586,37 @@ async fn stt_gemini(
             ]
         }]
     });
+    let provider = host.provider("gemini")?;
+    first_transcript(pool, s, all_keys, &stt_gemini_models(configured_model), |key, model| {
+        provider.request("gemini", json!({"op": "text", "key": key, "model": model, "body": body}), Duration::from_secs(25))
+    })
+    .await
+}
+
+/// Спросить модели по очереди, пока одна не вернёт текст. Новые модели иногда отвечают пустотой там,
+/// где соседняя слышит речь (#423).
+async fn first_transcript<F: Future<Output = Result<Value, String>>>(
+    pool: &crate::gemini_pool::GeminiPool,
+    s: &Settings,
+    all_keys: &[String],
+    models: &[String],
+    ask: impl Fn(String, String) -> F,
+) -> Result<String, String> {
+    const SILENCE: &str = "Речь не распознана";
     let tz = jiff::tz::TimeZone::get(&s.timezone).unwrap_or(jiff::tz::TimeZone::UTC);
-    let cands = pool.candidates(all_keys, &s.gemini_key, &models, crate::gemini_pool::now_unix());
+    let cands = pool.candidates(all_keys, &s.gemini_key, models, crate::gemini_pool::now_unix());
     if cands.is_empty() {
-        let f = pool.all_exhausted_failure(all_keys, &models, crate::gemini_pool::now_unix(), &tz);
+        let f = pool.all_exhausted_failure(all_keys, models, crate::gemini_pool::now_unix(), &tz);
         return Err(f.detail);
     }
-    let provider = host.provider("gemini")?;
+    let mut silent = false;
     let mut overloaded_models = std::collections::HashSet::new();
     let mut last_err: Option<String> = None;
     for (i, cand) in cands.iter().enumerate() {
         if overloaded_models.contains(&cand.model) {
             continue;
         }
-        match provider
-            .request(
-                "gemini",
-                json!({"op": "text", "key": &cand.key, "model": &cand.model, "body": body}),
-                Duration::from_secs(25),
-            )
-            .await
-        {
+        match ask(cand.key.clone(), cand.model.clone()).await {
             Ok(val) => {
                 pool.record_success(&cand.key, &cand.model);
                 let mut answer = String::new();
@@ -537,13 +628,15 @@ async fn stt_gemini(
                     }
                 }
                 let clean = answer.trim();
-                return if clean.is_empty() {
-                    Err("Речь не распознана".into())
-                } else {
-                    Ok(clean.to_string())
-                };
+                if !clean.is_empty() {
+                    return Ok(clean.to_string());
+                }
+                log::info!("STT (gemini): {} речи не услышала", cand.model);
+                silent = true;
+                overloaded_models.insert(cand.model.clone()); // с другим ключом услышит то же
             }
             Err(err) => {
+                log::warn!("STT (gemini): {} — {err}", cand.model);
                 last_err = Some(err.clone());
                 let overloaded = err.contains("503")
                     || err.contains("UNAVAILABLE")
@@ -574,9 +667,12 @@ async fn stt_gemini(
                     if i + 1 < cands.len() {
                         continue;
                     }
+                    if silent {
+                        break;
+                    }
                     let final_f = pool.all_exhausted_failure(
                         all_keys,
-                        &models,
+                        models,
                         crate::gemini_pool::now_unix(),
                         &tz,
                     );
@@ -585,6 +681,9 @@ async fn stt_gemini(
                 return Err(err);
             }
         }
+    }
+    if silent {
+        return Err(SILENCE.into());
     }
     Err(last_err.unwrap_or_else(|| "Все ключи Gemini в лимите".into()))
 }

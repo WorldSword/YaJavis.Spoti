@@ -41,7 +41,12 @@ pub async fn panel(State(app): State<App>) -> Response {
         return reply(StatusCode::OK, json!({"entities": [], "areas": [], "live": false}));
     }
     match call(&app, "panel", config, Value::Null).await {
-        Ok(v) => reply(StatusCode::OK, v),
+        Ok(mut v) => {
+            if let Some(panel) = v.as_object_mut() {
+                panel.insert("categories".into(), app.store.with(|s| json!(s.ha_categories)));
+            }
+            reply(StatusCode::OK, v)
+        }
         Err(e) => bad(e),
     }
 }
@@ -83,6 +88,95 @@ pub async fn device(State(app): State<App>, Json(input): Json<Value>) -> Respons
         if s.home_assistant != before {
             return Err(std::io::Error::other("Настройки изменились; повтори"));
         }
+        s.set_home_assistant(updated);
+        Ok(())
+    }) {
+        Ok(()) => ok(),
+        Err(e) => bad(e.to_string()),
+    }
+}
+
+/// План изменения видимости, рассчитанный плагином по текущему доступу Assist.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+struct AssistVisibility {
+    show: Vec<String>,
+    hide: Vec<String>,
+    exposed: u64,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AssistVisibilityRequest {
+    plan: Option<AssistVisibility>,
+}
+
+fn valid_entity_id(id: &str) -> bool {
+    let Some((domain, name)) = id.split_once('.') else { return false };
+    let valid_part = |s: &str| !s.is_empty() && s.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'_');
+    valid_part(domain) && valid_part(name)
+}
+
+/// Меняем только список исключений. Неизвестные сущности и остальные настройки сохраняем.
+fn apply_assist_visibility(config: &Value, plan: &AssistVisibility) -> Result<Value, &'static str> {
+    use std::collections::HashSet;
+    let ordered_ids = |ids: &[String]| {
+        ids.iter().all(|id| valid_entity_id(id)) && ids.windows(2).all(|pair| pair[0] < pair[1])
+    };
+    if !ordered_ids(&plan.show) || !ordered_ids(&plan.hide) || plan.show.len() as u64 > plan.exposed {
+        return Err("Некорректный план импорта");
+    }
+    let show: HashSet<&str> = plan.show.iter().map(String::as_str).collect();
+    if plan.hide.iter().any(|id| show.contains(id.as_str())) {
+        return Err("Некорректный план импорта");
+    }
+    let mut updated = config.as_object().cloned().ok_or("Некорректные настройки подключения")?;
+    let mut excluded = match updated.get("exclude_entities") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::Array(ids)) if ids.iter().all(Value::is_string) => ids.clone(),
+        _ => return Err("Некорректный список скрытых сущностей"),
+    };
+    let current: HashSet<&str> = excluded.iter().filter_map(Value::as_str).collect();
+    if plan.show.iter().any(|id| !current.contains(id.as_str()))
+        || plan.hide.iter().any(|id| current.contains(id.as_str()))
+    {
+        return Err("Список скрытых сущностей изменился; повторите импорт");
+    }
+    excluded.retain(|id| !show.contains(id.as_str().unwrap()));
+    excluded.extend(plan.hide.iter().cloned().map(Value::String));
+    updated.insert("exclude_entities".into(), Value::Array(excluded));
+    Ok(Value::Object(updated))
+}
+
+/// Без плана возвращает предпросмотр. С планом повторно сверяет его перед сохранением.
+pub async fn assist_visibility(State(app): State<App>, Json(input): Json<AssistVisibilityRequest>) -> Response {
+    let before = app.store.with(|s| s.home_assistant.clone());
+    if !crate::settings::has_all(&before, &["url", "token"]) {
+        return bad("Сначала подключи Home Assistant");
+    }
+    let plan = match call(&app, "assist.visibility", before.clone(), Value::Null).await
+        .and_then(|v| serde_json::from_value::<AssistVisibility>(v).map_err(|_| "Некорректный ответ плагина".to_string()))
+    {
+        Ok(plan) => plan,
+        Err(_) => return bad("Не удалось прочитать список Assist. Проверьте подключение, права администратора Home Assistant и версию плагина."),
+    };
+    let updated = match apply_assist_visibility(&before, &plan) {
+        Ok(updated) => updated,
+        Err(e) => return bad(e),
+    };
+    let Some(expected) = input.plan else {
+        return reply(StatusCode::OK, json!(plan));
+    };
+    if expected != plan {
+        return bad("Доступ Assist изменился; повторите импорт");
+    }
+    if plan.show.is_empty() && plan.hide.is_empty() {
+        return ok();
+    }
+    match app.store.update(|s| -> std::io::Result<()> {
+        if s.home_assistant != before {
+            return Err(std::io::Error::other("Настройки изменились; повторите импорт"));
+        }
         s.home_assistant = updated;
         Ok(())
     }) {
@@ -123,6 +217,25 @@ pub async fn vosk_discover(State(app): State<App>) -> Response {
     reply(StatusCode::OK, json!({"vosk": vosk_state(&app, "discover").await}))
 }
 
+/// Принимает ли сервер новые сценарии и сцены. Серверы, повторяющие API Home Assistant
+/// (без config API), принимают только команды — кнопки создания там не работают.
+async fn accepts_configs(config: &Value) -> bool {
+    let (Some(url), Some(token)) = (config["url"].as_str(), config["token"].as_str()) else { return true };
+    let request = crate::net::direct()
+        .get(format!("{}/api/config", url.trim_end_matches('/')))
+        .bearer_auth(token)
+        .timeout(Duration::from_secs(5))
+        .send();
+    let Ok(response) = request.await else { return true };
+    let Ok(body) = response.json::<Value>().await else { return true };
+    has_config_api(&body)
+}
+
+fn has_config_api(config: &Value) -> bool {
+    // Нет списка компонентов — не прячем: судить не по чему.
+    config["components"].as_array().is_none_or(|list| list.iter().any(|c| c == "config"))
+}
+
 #[derive(serde::Deserialize)]
 pub struct AutomationQuery {
     local: Option<bool>,
@@ -135,8 +248,9 @@ pub async fn automations(State(app): State<App>, axum::extract::Query(query): ax
         return reply(StatusCode::OK, json!({"automations": [], "rooms": []}));
     }
     let rooms = config["rooms"].clone();
+    let editable = accepts_configs(&config).await;
     match call(&app, "automations", config, json!({"local_only": query.local.unwrap_or(false)})).await {
-        Ok(list) => reply(StatusCode::OK, json!({"automations": list, "rooms": rooms})),
+        Ok(list) => reply(StatusCode::OK, json!({"automations": list, "rooms": rooms, "editable": editable})),
         Err(e) => bad(e),
     }
 }
@@ -294,7 +408,7 @@ pub async fn put(State(app): State<App>, Json(config): Json<Value>) -> Response 
             ));
         }
         let was = s.home_connected("homeassistant");
-        s.home_assistant = validated;
+        s.set_home_assistant(validated);
         if !was {
             s.home_use.remove("homeassistant");
         }
@@ -306,7 +420,7 @@ pub async fn put(State(app): State<App>, Json(config): Json<Value>) -> Response 
 }
 pub async fn delete(State(app): State<App>) -> Response {
     match app.store.update(|s| -> Result<(), std::io::Error> {
-        s.home_assistant = json!({});
+        s.set_home_assistant(json!({}));
         Ok(())
     }) {
         Ok(()) => {
@@ -314,5 +428,69 @@ pub async fn delete(State(app): State<App>) -> Response {
             ok()
         }
         Err(e) => bad(e.to_string()),
+    }
+}
+
+#[cfg(test)]
+mod config_api_tests {
+    use super::*;
+
+    #[test]
+    fn server_without_config_component_cannot_save_scenarios() {
+        assert!(has_config_api(&json!({"components": ["config", "light"]})));
+        assert!(!has_config_api(&json!({"components": ["api", "homeassistant", "light"]})));
+        assert!(has_config_api(&json!({"message": "Unauthorized"})));
+    }
+}
+
+#[cfg(test)]
+mod assist_visibility_tests {
+    use super::*;
+
+    fn plan(show: Value, hide: Value, exposed: Value) -> AssistVisibility {
+        serde_json::from_value(json!({"show": show, "hide": hide, "exposed": exposed})).unwrap()
+    }
+
+    #[test]
+    fn changes_only_exclusions_and_preserves_unknowns() {
+        let config = json!({
+            "exclude_entities": ["light.old", "unknown.missing"],
+            "aliases": {"light.old": "Name"}, "rooms": {"light.old": "Room"}
+        });
+        let updated = apply_assist_visibility(&config, &plan(json!(["light.old"]), json!(["scene.movie"]), json!(1))).unwrap();
+        assert_eq!(updated, json!({
+            "exclude_entities": ["unknown.missing", "scene.movie"],
+            "aliases": {"light.old": "Name"}, "rooms": {"light.old": "Room"}
+        }));
+        assert_eq!(config["exclude_entities"], json!(["light.old", "unknown.missing"]));
+    }
+
+    #[test]
+    fn rejects_invalid_or_inconsistent_plans() {
+        let config = json!({"exclude_entities": ["light.old"]});
+        for invalid in [
+            plan(json!(["light.old"]), json!(["light.old"]), json!(1)),
+            plan(json!([]), json!(["light.new", "light.new"]), json!(0)),
+            plan(json!([]), json!(["bad id"]), json!(0)),
+            plan(json!(["light.missing"]), json!([]), json!(1)),
+            plan(json!([]), json!(["light.old"]), json!(0)),
+            plan(json!(["light.old"]), json!([]), json!(0)),
+        ] {
+            assert!(apply_assist_visibility(&config, &invalid).is_err());
+        }
+        for invalid in [
+            json!({"show": [], "hide": ["light.new"]}),
+            json!({"show": [], "hide": [], "exposed": -1}),
+            json!({"show": [], "hide": [], "exposed": 0, "error": true}),
+        ] {
+            assert!(serde_json::from_value::<AssistVisibility>(invalid).is_err());
+        }
+        assert!(apply_assist_visibility(&json!({"exclude_entities": [42]}), &plan(json!([]), json!(["light.new"]), json!(0))).is_err());
+    }
+
+    #[test]
+    fn empty_assist_access_can_hide_entities() {
+        let updated = apply_assist_visibility(&json!({}), &plan(json!([]), json!(["script.test"]), json!(0))).unwrap();
+        assert_eq!(updated["exclude_entities"], json!(["script.test"]));
     }
 }

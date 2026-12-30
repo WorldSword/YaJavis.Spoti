@@ -1,11 +1,16 @@
 <script>
-  import { icon, tip } from "#helpers/core.js";
+  import SettingSelect from "#components/SettingSelect.svelte";
+  import { api, icon, tip, toast } from "#helpers/core.js";
   import VpnSwitch from "./VpnSwitch.svelte";
   import ChatGptAccount from "./ChatGptAccount.svelte";
+  import YandexMusicAccount from "./YandexMusicAccount.svelte";
 
-  let { id, state: snapshot, action, keydown } = $props();
+  let { id, state: snapshot, action, keydown, refresh } = $props();
   let account = $derived(snapshot[id] || {});
   let ym = $derived(snapshot.yandex_music || {});
+  let ymAccounts = $derived(Array.isArray(ym.accounts) ? ym.accounts : []);
+  let ymActiveId = $derived(ym.default_account_id || ym.active_id || ym.active_account_id || "");
+  let voiceprints = $derived(Array.isArray(snapshot.bio?.voiceprints) ? snapshot.bio.voiceprints : []);
   const ymAuthUrl = "https://oauth.yandex.ru/authorize?response_type=token&client_id=23cabbbdc6cd418abb4b39c32c41195d";
   let login = $derived(account.login || {});
   let devices = $derived(account.devices || []);
@@ -19,6 +24,19 @@
   );
   let smartLife = $derived(id === "smartlife");
   let youtubeCookies = $state("");
+  let savingVoiceTransport = $state(false);
+
+  async function setVoiceTransport(mode) {
+    savingVoiceTransport = true;
+    try {
+      await api("PUT", "/api/settings", { chatgpt_voice_transport: mode });
+      await refresh();
+    } catch (error) {
+      toast(error.message, true);
+    } finally {
+      savingVoiceTransport = false;
+    }
+  }
 </script>
 
 {#if id === "chatgpt"}
@@ -27,7 +45,13 @@
       <ChatGptAccount {item} {index} {action} />
     {/each}
   </div>
-  <label class="sw"><input type="checkbox" id="cg-auto" checked={Boolean(account.auto_switch)} onchange={action}><span class="tr"></span>Автоматически переключать аккаунт</label>
+  <label class="f">
+    <span class="lbl">Автоматически переключать аккаунт</span>
+    <select id="cg-auto" value={String(Boolean(account.auto_switch))} onchange={action}>
+      <option value="true">Включено</option>
+      <option value="false">Выключено</option>
+    </select>
+  </label>
   <p class="note">При подтверждённом лимите или недействительном входе пробовать следующий доступный аккаунт. Сетевая ошибка не переключает аккаунты. Порядок — как в списке.</p>
   {#if login.code}
     <ol class="how cn-steps">
@@ -40,6 +64,13 @@
     <div class="row"><button type="button" class="btn primary" id="cg-in" onclick={action}>Добавить аккаунт</button></div>
   {/if}
   <p class="note">Повторный вход в тот же аккаунт обновляет его авторизацию. Переключение закрывает текущий разговор. Локальная память колонки общая; облачные сессии разделены по аккаунтам.</p>
+  <div class="f">
+    <label for="cg-voice-transport">Протокол голосовых звонков</label>
+    <SettingSelect id="cg-voice-transport" label="Протокол голосовых звонков" description="cg-voice-transport-note"
+      value={snapshot.chatgpt_voice_transport || "auto"} options={[["auto", "Авто"], ["tcp", "Только TCP"], ["udp", "Только UDP"]]}
+      disabled={savingVoiceTransport} onchange={setVoiceTransport} />
+    <small class="note" id="cg-voice-transport-note">Применяется со следующего звонка.</small>
+  </div>
   <VpnSwitch {id} state={snapshot} {action} />
 {:else if id === "youtube"}
   {#if youtube.code}
@@ -73,16 +104,43 @@
     {/if}
     {#if youtube.error}<p class="err">{youtube.error}</p>{/if}
     <div class="row"><button type="button" class="btn primary" id="ya-in" onclick={action}>Войти в YouTube</button><small class="muted">кодом, как на телевизоре — пароль колонка не видит</small></div>
-    <details class="mini">
-      <summary>Не получается кодом? Куки браузера</summary>
+    <section class="pref-group">
+      <h3 class="pref-title">Не получается кодом? Куки браузера</h3>
       <ol class="how"><li>Расширение «Get cookies.txt LOCALLY» → окно инкогнито → войдите на youtube.com.</li><li>Export (Netscape) → скопируйте весь текст сюда → закройте окно, не выходя из аккаунта.</li></ol>
       <textarea id="yt-cookies" class="code" placeholder="# Netscape HTTP Cookie File…" spellcheck="false" aria-label="Куки YouTube" bind:value={youtubeCookies}></textarea>
       <div class="row"><button type="button" class="btn sm primary save" id="yt-save" disabled={!youtubeCookies.trim()} onclick={action}>{account.set ? "Заменить" : "Сохранить и проверить"}</button></div>
-    </details>
+    </section>
+  {/if}
+  {#if !youtube.code}
     <VpnSwitch {id} state={snapshot} {action} />
   {/if}
 {:else if id === "yandex-music"}
-  {#if ym.configured}
+  {#if ymAccounts.length > 0}
+    <div class="ym-accounts">
+      {#each ymAccounts as item, index (item.id)}
+        <YandexMusicAccount {item} {index} active={item.id === ymActiveId} {voiceprints} {action} />
+      {/each}
+    </div>
+    <div class="row">
+      <button type="button" class="btn primary" id="ym-wave" onclick={action}>Моя волна основного</button>
+      <button type="button" class="btn" id="ym-check" onclick={action}>Проверить вход</button>
+    </div>
+    <p class="note">Голосом: «переключи аккаунт Яндекс Музыки на Аню» или «включи Мою волну для Димы».</p>
+    <section class="pref-group">
+      <h3 class="pref-title">Добавить аккаунт</h3>
+      {@render yandexSignIn()}
+    </section>
+    <section class="pref-group">
+      <h3 class="pref-title">Качество звука</h3>
+      <div class="f">
+        <label for="ym-quality">Качество звука</label>
+        <select id="ym-quality" value={ym.quality || "high"} onchange={action}>
+          <option value="high">Высокое (до 320 кбит/с)</option>
+          <option value="normal">Обычное (192 кбит/с)</option>
+        </select>
+      </div>
+    </section>
+  {:else if ym.configured}
     <div class="cn-ok">
       {@html icon("done")}
       <span>
@@ -94,12 +152,12 @@
       <button type="button" class="btn primary" id="ym-wave" onclick={action}>Включить Мою волну</button>
       <button type="button" class="btn" id="ym-check" onclick={action}>Проверить вход</button>
     </div>
-    <details class="mini">
-      <summary>Войти в другой аккаунт</summary>
-      {@render yandexSignIn()}
-    </details>
-    <details class="mini">
-      <summary>Качество звука</summary>
+    <section class="pref-group">
+      <h3 class="pref-title">Войти в другой аккаунт</h3>
+      {@render yandexSignIn(false)}
+    </section>
+    <section class="pref-group">
+      <h3 class="pref-title">Качество звука</h3>
       <div class="f">
         <label for="ym-quality">Качество звука</label>
         <select id="ym-quality" value={ym.quality || "high"} onchange={action}>
@@ -107,7 +165,7 @@
           <option value="normal">Обычное (192 кбит/с)</option>
         </select>
       </div>
-    </details>
+    </section>
   {:else}
     {@render yandexSignIn()}
   {/if}
@@ -169,20 +227,53 @@
   <VpnSwitch {id} state={snapshot} {action} />
 {/if}
 
-{#snippet yandexSignIn()}
-  <div class="row">
-    <a class="btn primary" href={ymAuthUrl} target="_blank" rel="noopener noreferrer">Войти в Яндекс</a>
-  </div>
-  <p class="note">Разрешите доступ на странице Яндекса. Скопируйте всю ссылку из адресной строки после входа, вернитесь сюда и вставьте её в поле.</p>
-  <div class="f">
-    <label for="ym-token">Ссылка после входа</label>
-    <div class="row">
-      <input type="password" id="ym-token" placeholder="Вставьте ссылку" autocomplete="off" spellcheck="false" onkeydown={keydown}>
-      <button type="button" class="btn" id="ym-save" onclick={action}>Подключить</button>
-    </div>
-  </div>
+{#snippet yandexSignIn(several = true)}
+  {#if ym.login?.code}
+    <ol class="how cn-steps">
+      <li>Откройте <a href={ym.login.url} target="_blank" rel="noopener noreferrer">{ym.login.url.replace("https://", "")}</a> и войдите в свой аккаунт.</li>
+      <li>Введите код: <b class="code-big">{ym.login.code}</b></li>
+    </ol>
+    <div class="row"><button type="button" class="btn" id="ym-cancel" onclick={action}>Отмена</button></div>
+  {:else}
+    {#if ym.login?.error}<p class="err">{ym.login.error}</p>{/if}
+    <!-- Плагин до 1.1.4 помнит один аккаунт: имя и голос ему задать нельзя. -->
+    {#if several}
+      <div class="f">
+        <label for="ym-label">Имя владельца (необязательно)</label>
+        <input type="text" id="ym-label" maxlength="40" placeholder="Например, Аня или Дима" autocomplete="off">
+      </div>
+      {#if voiceprints.length > 0}
+        <div class="f">
+          <label for="ym-voiceprint">Голосовой слепок (необязательно)</label>
+          <select id="ym-voiceprint">
+            <option value="">Не привязан</option>
+            {#each voiceprints as vp (vp.id)}
+              <option value={vp.id}>{vp.name}</option>
+            {/each}
+          </select>
+        </div>
+      {/if}
+    {/if}
+    <div class="row"><button type="button" class="btn primary" id="ym-login" onclick={action}>Войти по коду</button></div>
+    <details class="ym-link">
+      <summary>Войти по ссылке</summary>
+      <div class="row">
+        <a class="btn" href={ymAuthUrl} target="_blank" rel="noopener noreferrer">Открыть Яндекс</a>
+      </div>
+      <p class="note">Разрешите доступ, скопируйте всю ссылку из адресной строки и вставьте её сюда.</p>
+      <div class="f">
+        <label for="ym-token">Ссылка после входа</label>
+        <div class="row">
+          <input type="password" id="ym-token" placeholder="Вставьте ссылку" autocomplete="off" spellcheck="false" onkeydown={keydown}>
+          <button type="button" class="btn" id="ym-save" onclick={action}>Подключить</button>
+        </div>
+      </div>
+    </details>
+  {/if}
 {/snippet}
 
 <style>
-.cg-accounts {display:grid;gap:8px;margin-bottom:18px}
+.cg-accounts,.ym-accounts {display:grid;gap:8px;margin-bottom:18px}
+.ym-link {margin-top:12px}
+.ym-link summary {cursor:pointer;margin-bottom:10px}
 </style>

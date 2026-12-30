@@ -11,7 +11,7 @@
   let keyDraft = $state("");
   const date = (seconds) => new Date(seconds * 1000).toLocaleDateString("ru-RU", { day: "numeric", month: "long" });
   const isBad = (status) => status === "invalid" || status === "quota_zero";
-  const isRest = (status) => status === "minute" || status === "suspected" || status === "daily" || status === "partial";
+  const isRest = (status) => ["minute", "suspected", "daily", "partial", "access_denied"].includes(status);
 </script>
 
 {#if id === "gemini"}
@@ -104,8 +104,8 @@
   <p class="err" role="alert" data-key-err></p>
 </div>
 {#if id !== "elevenlabs"}
-  <details open={!service.on}>
-    <summary>{id === "yandex" ? "Как получить токен" : "Где его взять"}</summary>
+  <section class="pref-group">
+    <h3 class="pref-title">{id === "yandex" ? "Как получить токен" : "Где его взять"}</h3>
     <ol class="how">
       {#if id === "openai"}
         <li>Откройте platform.openai.com и войдите.</li>
@@ -127,6 +127,6 @@
         <li>Войдите в тот Яндекс ID, где добавлены устройства, и <a href="https://yandex.ru/dev/id/doc/ru/tokens/debug-token" target="_blank" rel="noopener">получите токен вручную</a>. Вставьте сюда значение <code>access_token</code>.</li>
       {/if}
     </ol>
-  </details>
+  </section>
 {/if}
 <VpnSwitch {id} state={snapshot} {action} />

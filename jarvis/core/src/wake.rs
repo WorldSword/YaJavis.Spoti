@@ -3,11 +3,13 @@
 //! параллельно поверх одного общего потока признаков `oww.bin`.
 
 use crate::{fastcmd::norm_text, settings::Store, wake_profiles::DEFAULT_PHRASE};
-use jarvis_dsp::{Wake, kws::Kws, oww::MultiOww};
+use jarvis_dsp::{NearWake, Wake, WakeTuning, kws::Kws, oww::MultiOww};
+use serde::Serialize;
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeSet, VecDeque},
     path::Path,
-    sync::atomic::{AtomicBool, AtomicU32, Ordering},
+    sync::{Mutex, atomic::{AtomicBool, AtomicU32, Ordering}},
+    time::{Duration, Instant},
 };
 
 #[derive(Clone, Debug, PartialEq)]
@@ -29,9 +31,12 @@ struct WakeSlot {
 
 pub struct Detector {
     multi_oww: Option<(MultiOww, Vec<WakeSlot>)>,
-    extra_kws: Vec<(Box<dyn Wake>, WakeSlot)>,
+    extra_kws: Vec<(Kws, WakeSlot)>,
     last_prob: f32,
     default_prob: f32,
+    // ID of the selected wake model, distinct from the assistant's profile_id.
+    training: Option<(String, String)>,
+    near_wake: Option<NearWake>,
 }
 
 impl Detector {
@@ -41,6 +46,8 @@ impl Detector {
             extra_kws: Vec::new(),
             last_prob: 0.0,
             default_prob: 0.0,
+            training: None,
+            near_wake: None,
         }
     }
 
@@ -53,6 +60,30 @@ impl Detector {
         self.last_prob
     }
 
+    pub fn training_score(&self) -> Option<(&str, &str, f32)> {
+        let (id, key) = self.training.as_ref()?;
+        if let Some((oww, slots)) = &self.multi_oww
+            && let Some(i) = slots.iter().position(|s| s.key == *key)
+        {
+            return Some((id, key, oww.head_last_prob(i)));
+        }
+        let (kws, _) = self.extra_kws.iter().find(|(_, s)| s.key == *key)?;
+        Some((id, key, kws.last_prob()))
+    }
+
+    /// Срабатывание основного слова, которое решили засчитать ниже обычного порога.
+    pub fn default_hit(&self, prob: f32) -> Option<WakeHit> {
+        let slots = self.multi_oww.iter().flat_map(|(_, slots)| slots).chain(self.extra_kws.iter().map(|(_, slot)| slot));
+        slots.into_iter().find(|slot| slot.is_default).map(|slot| WakeHit {
+            key: slot.key.clone(),
+            phrase: slot.phrase.clone(),
+            profile_id: slot.profile_id.clone(),
+            prob,
+            is_default: true,
+        })
+    }
+
+    /// Насколько уверенно в последнем куске слышно основное слово.
     pub fn default_prob(&self) -> f32 {
         self.default_prob
     }
@@ -67,12 +98,35 @@ impl Detector {
     }
 
     pub fn feed(&mut self, pcm: &[i16]) -> Option<WakeHit> {
+        self.feed_in(pcm, None)
+    }
+
+    pub fn feed_secondary(&mut self, pcm: &[i16], tuning: Option<WakeTuning>, raw_alsa: bool) -> Option<WakeHit> {
+        for (kws, slot) in &mut self.extra_kws {
+            if slot.is_default {
+                kws.set_noise_reduction(raw_alsa);
+            }
+        }
+        self.feed_in(pcm, tuning)
+    }
+
+    pub fn near_wake(&self) -> Option<NearWake> {
+        self.near_wake
+    }
+
+    pub fn feed_in(&mut self, pcm: &[i16], tuning: Option<WakeTuning>) -> Option<WakeHit> {
         let mut oww_hit: Option<WakeHit> = None;
         let mut max_p = 0.0f32;
         let mut default_p = 0.0f32;
+        self.near_wake = None;
 
         if let Some((oww, slots)) = &mut self.multi_oww {
-            if let Some((idx, prob)) = oww.feed(pcm)
+            let default_slot = slots.iter().position(|slot| slot.is_default);
+            let hit = match default_slot.zip(tuning) {
+                Some(setting) => oww.feed_with_tuning(pcm, Some(setting)),
+                None => oww.feed(pcm),
+            };
+            if let Some((idx, prob)) = hit
                 && let Some(slot) = slots.get(idx)
             {
                 oww_hit = Some(WakeHit {
@@ -84,20 +138,26 @@ impl Detector {
                 });
             }
             max_p = max_p.max(oww.last_prob());
-            for (idx, slot) in slots.iter().enumerate() {
-                if slot.is_default {
-                    default_p = default_p.max(oww.head_last_prob(idx));
-                }
+            if let Some(idx) = default_slot {
+                default_p = oww.head_last_prob(idx);
+                self.near_wake = oww.head_near_wake(idx);
             }
         }
 
         let mut kws_hit: Option<(usize, WakeHit)> = None;
         for (idx, (kws, slot)) in self.extra_kws.iter_mut().enumerate() {
-            let hit = kws.feed(pcm);
+            let hit = if slot.is_default {
+                kws.feed_with_tuning(pcm, tuning)
+            } else {
+                kws.feed(pcm)
+            };
             let lp = kws.last_prob();
             max_p = max_p.max(lp);
             if slot.is_default {
                 default_p = default_p.max(lp);
+                if let Some(score) = kws.near_wake() {
+                    self.near_wake = Some(score);
+                }
             }
             if hit {
                 let wp = kws.wake_prob();
@@ -160,6 +220,11 @@ impl Detector {
     }
 }
 
+/// Ещё один такой же детектор — для шумоочищенного канала (BNR), который слушает и Алиса.
+pub fn load_detector(data: &Path, store: &Store, training: bool) -> Detector {
+    load(data, store, training).det
+}
+
 pub struct Loaded {
     pub det: Detector,
     pub ready: bool,
@@ -168,19 +233,13 @@ pub struct Loaded {
     pub custom: bool,
 }
 
-fn load_builtin_jarvis(data: &Path, training: bool) -> Option<(Vec<u8>, bool)> {
+fn load_builtin_jarvis(data: &Path, training: bool) -> (Vec<u8>, bool) {
     if training
         && let Ok(bin) = std::fs::read(data.join(crate::wake_profiles::TUNED_MODEL))
     {
-        return Some((bin, true));
+        return (bin, true);
     }
-    if !data.join("disable-oww").exists()
-        && data.join("oww.bin").is_file()
-        && let Ok(head) = std::fs::read(data.join("wake_oww.bin"))
-    {
-        return Some((head, false));
-    }
-    std::fs::read(data.join("wake.bin")).ok().map(|b| (b, false))
+    (crate::wake_profiles::BUILTIN_JARVIS.to_vec(), false)
 }
 
 fn is_oww_head(bytes: &[u8]) -> bool {
@@ -207,6 +266,7 @@ fn load(data: &Path, store: &Store, training: bool) -> Loaded {
     let mut primary_phrase = DEFAULT_PHRASE.to_string();
     let mut any_custom = false;
     let mut builtin_jarvis_loaded = false;
+    let mut training_key = s.wake_profile.is_empty().then(|| "jarvis".to_string());
 
     if training && !s.wake_profile.is_empty() {
         match wake_profiles::get(data, &s.wake_profile) {
@@ -224,21 +284,11 @@ fn load(data: &Path, store: &Store, training: bool) -> Loaded {
                         ));
                         any_custom = true;
                         builtin_jarvis_loaded = true;
+                        training_key = Some("jarvis".into());
                     }
-                } else {
-                    primary_phrase = phrase.clone();
-                    if !bound_ids.contains(s.wake_profile.as_str()) {
-                        entries.push((
-                            WakeSlot {
-                                key: format!("profile:{}", s.wake_profile),
-                                phrase,
-                                profile_id: None,
-                                is_default: false,
-                            },
-                            bytes,
-                        ));
-                        any_custom = true;
-                    }
+                } else if bound_ids.contains(s.wake_profile.as_str()) {
+                    primary_phrase = phrase;
+                    training_key = Some(format!("profile:{}", s.wake_profile));
                 }
             }
             Err(error) => log::warn!("Слово активации: {error}. Загружаю штатную модель"),
@@ -246,23 +296,17 @@ fn load(data: &Path, store: &Store, training: bool) -> Loaded {
     }
 
     if !builtin_jarvis_loaded && jarvis_owner.is_some() {
-        if let Some((bytes, custom_tuned)) = load_builtin_jarvis(data, training) {
-            any_custom |= custom_tuned;
-            entries.push((
-                WakeSlot {
-                    key: "jarvis".into(),
-                    phrase: DEFAULT_PHRASE.into(),
-                    profile_id: jarvis_owner,
-                    is_default: true,
-                },
-                bytes,
-            ));
-        } else {
-            log::info!(
-                "слово активации: модели {} нет — только кнопка в настройках",
-                data.join("wake.bin").display()
-            );
-        }
+        let (bytes, custom_tuned) = load_builtin_jarvis(data, training);
+        any_custom |= custom_tuned;
+        entries.push((
+            WakeSlot {
+                key: "jarvis".into(),
+                phrase: DEFAULT_PHRASE.into(),
+                profile_id: jarvis_owner,
+                is_default: true,
+            },
+            bytes,
+        ));
     }
 
     if training {
@@ -294,7 +338,7 @@ fn load(data: &Path, store: &Store, training: bool) -> Loaded {
 
     let mut oww_slots: Vec<WakeSlot> = Vec::new();
     let mut oww_heads: Vec<Vec<u8>> = Vec::new();
-    let mut extra_kws: Vec<(Box<dyn Wake>, WakeSlot)> = Vec::new();
+    let mut extra_kws: Vec<(Kws, WakeSlot)> = Vec::new();
 
     for (slot, bytes) in entries {
         if is_oww_head(&bytes) {
@@ -302,9 +346,15 @@ fn load(data: &Path, store: &Store, training: bool) -> Loaded {
             oww_heads.push(bytes);
         } else {
             match Kws::load(&bytes, sens(store)) {
-                Ok(det) => extra_kws.push((Box::new(det), slot)),
+                Ok(det) => extra_kws.push((det, slot)),
                 Err(error) => {
                     log::warn!("слово активации «{}»: {error}", slot.phrase);
+                    if slot.is_default
+                        && let Ok(det) = Kws::load(wake_profiles::BUILTIN_JARVIS, sens(store))
+                    {
+                        if training_key.as_ref() == Some(&slot.key) { training_key = None; }
+                        extra_kws.push((det, slot));
+                    }
                 }
             }
         }
@@ -332,13 +382,11 @@ fn load(data: &Path, store: &Store, training: bool) -> Loaded {
                     }
                     Err(error) => {
                         log::warn!("слово активации: openWakeWord: {error} — пробую wake.bin");
-                        // Если сломалась штатная OWW при отсутствии запасной, пробуем wake.bin хотя бы для «Джарвис».
-                        if oww_slots.iter().any(|slot| slot.is_default)
-                            && let Ok(bin) = std::fs::read(data.join("wake.bin"))
-                            && let Ok(det) = Kws::load(&bin, sens(store))
-                            && let Some(def) = oww_slots.into_iter().find(|s| s.is_default)
+                        if let Some(def) = oww_slots.into_iter().find(|s| s.is_default)
+                            && let Ok(det) = Kws::load(wake_profiles::BUILTIN_JARVIS, sens(store))
                         {
-                            extra_kws.push((Box::new(det), def));
+                            if training_key.as_ref() == Some(&def.key) { training_key = None; }
+                            extra_kws.push((det, def));
                         }
                         None
                     }
@@ -346,12 +394,11 @@ fn load(data: &Path, store: &Store, training: bool) -> Loaded {
             }
             Err(error) => {
                 log::warn!("слово активации: нет oww.bin ({error}) — пробую wake.bin");
-                if oww_slots.iter().any(|slot| slot.is_default)
-                    && let Ok(bin) = std::fs::read(data.join("wake.bin"))
-                    && let Ok(det) = Kws::load(&bin, sens(store))
-                    && let Some(def) = oww_slots.into_iter().find(|s| s.is_default)
+                if let Some(def) = oww_slots.into_iter().find(|s| s.is_default)
+                    && let Ok(det) = Kws::load(wake_profiles::BUILTIN_JARVIS, sens(store))
                 {
-                    extra_kws.push((Box::new(det), def));
+                    if training_key.as_ref() == Some(&def.key) { training_key = None; }
+                    extra_kws.push((det, def));
                 }
                 None
             }
@@ -360,6 +407,11 @@ fn load(data: &Path, store: &Store, training: bool) -> Loaded {
         None
     };
 
+    if !extra_kws.is_empty() {
+        let labels: Vec<String> = extra_kws.iter().map(|(_, slot)| format!("«{}»", slot.phrase)).collect();
+        let tuned = training && data.join(wake_profiles::TUNED_MODEL).is_file();
+        log::info!("слово активации: модель KWS загружена{}: {}", if tuned { " (дообученная)" } else { "" }, labels.join(", "));
+    }
     let mut phrases: Vec<String> = Vec::new();
     if let Some((_, slots)) = &multi_oww {
         for slot in slots {
@@ -370,7 +422,11 @@ fn load(data: &Path, store: &Store, training: bool) -> Loaded {
     }
     for (_, slot) in &extra_kws {
         if !phrases.contains(&slot.phrase) {
-            phrases.push(slot.phrase.clone());
+            if slot.is_default {
+                phrases.insert(0, slot.phrase.clone());
+            } else {
+                phrases.push(slot.phrase.clone());
+            }
         }
     }
 
@@ -379,6 +435,8 @@ fn load(data: &Path, store: &Store, training: bool) -> Loaded {
         extra_kws,
         last_prob: 0.0,
         default_prob: 0.0,
+        training: training_key.map(|key| (s.wake_profile.clone(), key)),
+        near_wake: None,
     };
     let ready = det.has_slots();
     Loaded {
@@ -427,42 +485,130 @@ pub fn check_file(data: &Path, wav: &Path, store: &Store) -> Result<(), String> 
     Ok(())
 }
 
+#[derive(Clone, Copy, Debug, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WakeCondition {
+    Quiet,
+    Music,
+    Reply,
+}
+
+impl WakeCondition {
+    pub fn sensitivity(self, store: &Store) -> Option<i64> {
+        let value = match self {
+            Self::Quiet => 0,
+            Self::Music => store.wake_sensitivity_music(),
+            Self::Reply => store.wake_sensitivity_reply(),
+        };
+        (value != 0).then(|| value.clamp(1, 10))
+    }
+}
+
+#[derive(Clone, Copy, Debug, Serialize)]
+pub struct WakePeak {
+    pub at_ms: i64,
+    pub prob: f32,
+    pub threshold: f32,
+    pub condition: WakeCondition,
+    pub bnr: bool,
+}
+
+#[derive(Default)]
+pub struct WakeTrace {
+    pending: Option<(Instant, WakePeak)>,
+    ignore_until: Option<Instant>,
+}
+
+impl WakeTrace {
+    pub fn observe(
+        &mut self,
+        now: Instant,
+        condition: WakeCondition,
+        hit: bool,
+        main: Option<NearWake>,
+        bnr: Option<NearWake>,
+    ) -> Option<WakePeak> {
+        if hit {
+            self.pending = None;
+            self.ignore_until = Some(now + Duration::from_millis(650));
+            return None;
+        }
+        if self.ignore_until.is_some_and(|until| now < until) {
+            return None;
+        }
+        let best = main.into_iter().map(|score| (score, false))
+            .chain(bnr.map(|score| (score, true)))
+            .max_by(|a, b| a.0.prob.total_cmp(&b.0.prob));
+        if let Some((score, bnr)) = best
+            && self.pending.is_none_or(|(_, peak)| score.prob > peak.prob)
+        {
+            let peak = WakePeak {
+                at_ms: jiff::Timestamp::now().as_millisecond(),
+                prob: score.prob,
+                threshold: score.threshold,
+                condition,
+                bnr,
+            };
+            let started = self.pending.map_or(now, |(started, _)| started);
+            self.pending = Some((started, peak));
+        }
+        // Даём слову закончиться и второму каналу сработать.
+        if self.pending.is_some_and(|(started, _)| now.duration_since(started) >= Duration::from_millis(400)) {
+            self.ignore_until = Some(now + Duration::from_secs(2));
+            return self.pending.take().map(|(_, peak)| peak);
+        }
+        None
+    }
+}
+
 /// Состояние слова для панели; сам детектор крутится в цикле движка разговора.
 pub struct Listener {
     pub ready: AtomicBool,
     pub last_prob: AtomicU32,
+    pub secondary_prob: AtomicU32,
     reload: AtomicBool,
     training: AtomicBool,
     loaded_custom: AtomicBool,
-    default_phrase: AtomicBool,
     phrase: std::sync::RwLock<String>,
     phrases: std::sync::RwLock<Vec<String>>,
+    peaks: Mutex<VecDeque<WakePeak>>,
 }
 
 impl Listener {
     pub fn new(data: &Path, store: &Store, training: bool) -> (std::sync::Arc<Listener>, Detector) {
         let w = load(data, store, training);
-        let default_phrase = w.phrase == DEFAULT_PHRASE;
         let me = std::sync::Arc::new(Listener {
             ready: w.ready.into(),
             last_prob: 0.into(),
+            secondary_prob: 0.into(),
             reload: false.into(),
             training: training.into(),
             loaded_custom: w.custom.into(),
-            default_phrase: default_phrase.into(),
             phrase: w.phrase.into(),
             phrases: w.phrases.into(),
+            peaks: Mutex::new(VecDeque::new()),
         });
         (me, w.det)
-    }
-    pub fn is_default_phrase(&self) -> bool {
-        self.default_phrase.load(Ordering::Acquire)
     }
     pub fn phrase(&self) -> String {
         self.phrase.read().unwrap().clone()
     }
     pub fn phrases(&self) -> Vec<String> {
         self.phrases.read().unwrap().clone()
+    }
+    pub fn record_peak(&self, peak: WakePeak) {
+        log::info!(
+            "Джарвис: пик ниже порога ({:.3}/{:.3}, {:?}, {})",
+            peak.prob, peak.threshold, peak.condition, if peak.bnr { "BNR" } else { "основной" },
+        );
+        let mut peaks = self.peaks.lock().unwrap();
+        if peaks.len() == 32 {
+            peaks.pop_back();
+        }
+        peaks.push_front(peak);
+    }
+    pub fn peaks(&self) -> Vec<WakePeak> {
+        self.peaks.lock().unwrap().iter().copied().collect()
     }
     pub fn request_reload(&self) {
         self.reload.store(true, Ordering::Release);
@@ -487,11 +633,9 @@ impl Listener {
             }
         }
         let loaded = load(data, store, training);
-        let default_phrase = loaded.phrase == DEFAULT_PHRASE;
         *self.phrase.write().unwrap() = loaded.phrase;
         *self.phrases.write().unwrap() = loaded.phrases;
         self.loaded_custom.store(loaded.custom, Ordering::Release);
-        self.default_phrase.store(default_phrase, Ordering::Release);
         self.ready.store(loaded.ready, Ordering::Release);
         self.last_prob.store(0, Ordering::Relaxed);
         Some(loaded.det)
@@ -501,6 +645,28 @@ impl Listener {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn near_wake_waits_for_both_channels_and_reports_one_peak() {
+        let mut trace = WakeTrace::default();
+        let now = Instant::now();
+        let mode = WakeCondition::Music;
+        let main = Some(NearWake { prob: 0.73, threshold: 0.80 });
+        let bnr = Some(NearWake { prob: 0.77, threshold: 0.80 });
+        let at = |ms| now + Duration::from_millis(ms);
+
+        assert!(trace.observe(at(0), mode, false, main, None).is_none());
+        assert!(trace.observe(at(80), mode, true, None, bnr).is_none());
+        assert!(trace.observe(at(500), mode, false, None, None).is_none());
+
+        assert!(trace.observe(at(1000), mode, false, main, None).is_none());
+        assert!(trace.observe(at(1080), mode, false, main, bnr).is_none());
+        let peak = trace.observe(at(1400), mode, false, None, None).unwrap();
+        assert!(peak.bnr);
+        assert_eq!((peak.prob, peak.threshold), (0.77, 0.80));
+        assert!(trace.observe(at(1450), mode, false, main, None).is_none());
+        assert!(trace.observe(at(2000), mode, false, None, None).is_none());
+    }
 
     #[test]
     fn training_toggle_without_custom_model_does_not_reload_default_detector() {
@@ -513,6 +679,30 @@ mod tests {
         listener.request_reload();
         assert!(listener.take_reload(&dir, &store, true).is_some());
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn core_update_uses_embedded_jarvis_and_preserves_user_files() {
+        use crate::wake_profiles::{BUILTIN_JARVIS, TUNED_MODEL, sync_builtin};
+        use std::fs;
+        let dir = std::env::temp_dir().join(format!("jarvis-wake-core-{}", crate::settings::rand_hex(6)));
+        fs::create_dir_all(&dir).unwrap();
+        let store = Store::open(dir.join("settings.json")).unwrap();
+        sync_builtin(&dir).unwrap();
+        assert_eq!(fs::read(dir.join("wake.bin")).unwrap(), BUILTIN_JARVIS);
+        fs::write(dir.join("wake.bin"), b"local copy").unwrap();
+        sync_builtin(&dir).unwrap();
+        assert_eq!(fs::read(dir.join("wake.bin")).unwrap(), b"local copy");
+        let tuned = dir.join(TUNED_MODEL);
+        fs::create_dir_all(tuned.parent().unwrap()).unwrap();
+        fs::write(&tuned, b"broken").unwrap();
+        assert_eq!(load_builtin_jarvis(&dir, false), (BUILTIN_JARVIS.to_vec(), false));
+        assert_eq!(load(&dir, &store, true).det.extra_kws.len(), 1);
+        let mut custom = BUILTIN_JARVIS.to_vec();
+        *custom.last_mut().unwrap() ^= 1;
+        fs::write(&tuned, &custom).unwrap();
+        assert_eq!(load_builtin_jarvis(&dir, true), (custom, true));
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -541,6 +731,27 @@ mod tests {
             })
             .unwrap();
 
+        // An older bundle still has both OWW files. Its stock head must not take over.
+        let (listener, mixed) = Listener::new(&dir, &store, true);
+        assert_eq!(mixed.extra_kws.len(), 1);
+        assert_eq!(mixed.extra_kws[0].1.profile_id.as_deref(), Some("p1"));
+        let (_, slots) = mixed.multi_oww.unwrap();
+        assert_eq!(slots.len(), 1);
+        assert_eq!(slots[0].profile_id.as_deref(), Some("p2"));
+        assert_eq!(listener.phrases(), vec![DEFAULT_PHRASE.to_string(), "Орион".to_string()]);
+        // A bound word and Jarvis are both listening, but only one supplies training audio.
+        crate::wake_profiles::select(&dir, &saved.id, &store).unwrap();
+        let (_, mut selected) = Listener::new(&dir, &store, true);
+        for _ in 0..30 {
+            selected.feed(&[0; 1280]);
+        }
+        let (id, key, score) = selected.training_score().unwrap();
+        assert_eq!(id, saved.id);
+        assert_eq!(key, format!("profile:{}", saved.id));
+        assert_eq!(score, selected.multi_oww.as_ref().unwrap().0.head_last_prob(0));
+        // Explicitly selected OWW heads still work together.
+        let chosen = crate::wake_profiles::save(&dir, DEFAULT_PHRASE, &head, &store).unwrap();
+        crate::wake_profiles::select(&dir, &chosen.id, &store).unwrap();
         let (listener, mut det) = Listener::new(&dir, &store, true);
         assert!(listener.ready.load(Ordering::Relaxed));
         assert_eq!(listener.phrase(), DEFAULT_PHRASE);
@@ -549,12 +760,16 @@ mod tests {
         assert_eq!(slots.len(), 2);
         assert_eq!(slots[0].profile_id.as_deref(), Some("p1"));
         assert!(slots[0].is_default);
+        assert_eq!(det.training_score().unwrap().0, chosen.id);
+        assert_eq!(det.training_score().unwrap().1, "jarvis");
         assert_eq!(slots[1].profile_id.as_deref(), Some("p2"));
         assert!(!slots[1].is_default);
         assert!(det.feed(&vec![0i16; 1280]).is_none());
 
         // When training plugin turns off, custom profile head unloads and default remains
-        let _ = listener.take_reload(&dir, &store, false).unwrap();
+        let stock = listener.take_reload(&dir, &store, false).unwrap();
+        assert_eq!(stock.extra_kws.len(), 1);
+        assert!(stock.multi_oww.is_none());
         assert_eq!(listener.phrases(), vec![DEFAULT_PHRASE.to_string()]);
 
         std::fs::remove_dir_all(dir).unwrap();

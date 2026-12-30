@@ -1,8 +1,10 @@
 <script>
+  import SettingSelect from "#components/SettingSelect.svelte";
+  import { ask } from "#helpers/ask.js";
   import { api, icon, toast } from "#helpers/core.js";
   import styles from "./VpnSubscriptions.module.css";
 
-  let { state: snapshot, refresh } = $props();
+  let { state: snapshot, refresh, flat = false } = $props();
 
   let subs = $derived(snapshot.vpn_subscriptions || []);
   let hasActiveVpn = $derived(Boolean(snapshot.vless?.set));
@@ -20,15 +22,12 @@
   let sortLatency = $state({});
   let savingAutoSwitch = $state(false);
 
-  async function setAutoSwitch(event) {
-    const input = event.currentTarget;
-    const enabled = input.checked;
+  async function setAutoSwitch(enabled) {
     savingAutoSwitch = true;
     try {
       await api("PUT", "/api/settings", { vpn_auto_switch: enabled });
       await refresh();
     } catch (error) {
-      input.checked = Boolean(snapshot.vpn_auto_switch);
       toast(error.message, true);
     } finally {
       savingAutoSwitch = false;
@@ -191,7 +190,7 @@
   }
 
   async function removeSub(sub) {
-    if (busySub[sub.id] || !confirm(`Удалить «${sub.name}»?`)) return;
+    if (busySub[sub.id] || !await ask(`Удалить «${sub.name}»?`)) return;
     busySub = { ...busySub, [sub.id]: "delete" };
     try {
       await api("DELETE", `/api/vpn/subscriptions/${encodeURIComponent(sub.id)}`);
@@ -224,19 +223,27 @@
   }
 </script>
 
-<div class={styles.wrap}>
-  <div class={styles.head}>
-    <h3>Серверы VPN</h3>
-    {#if subs.length > 0}
-      <small class="muted">Подписок: {subs.length}</small>
-    {/if}
-  </div>
+<div class={[styles.wrap, flat && styles.flat]}>
+  {#if !flat}
+    <div class={styles.head}>
+      <h3>Серверы VPN</h3>
+      {#if subs.length > 0}
+        <small class="muted">Подписок: {subs.length}</small>
+      {/if}
+    </div>
+  {/if}
 
   <form class={styles.addForm} onsubmit={addSubscription}>
-    <label class={styles.hwidRow}>
-      <input type="checkbox" bind:checked={manual} disabled={adding} />
-      <span>Добавить свои ссылки VLESS</span>
-    </label>
+    <div class={styles.opt}><span>Добавить</span>
+      <div class="seg" role="tablist" aria-label="Способ добавления серверов">
+        <button type="button" role="tab" aria-selected={!manual} class:on={!manual} disabled={adding} onclick={() => (manual = false)}>
+          Подписка
+        </button>
+        <button type="button" role="tab" aria-selected={manual} class:on={manual} disabled={adding} onclick={() => (manual = true)}>
+          Ссылки VLESS
+        </button>
+      </div>
+    </div>
     <div class={styles.addRow}>
       {#if manual}
         <textarea bind:value={linkList} rows="3" maxlength="16384" placeholder="По одной ссылке VLESS на строку"
@@ -265,20 +272,16 @@
       </button>
     </div>
     {#if !manual}
-      <label class={styles.hwidRow}>
-        <input type="checkbox" bind:checked={sendHwid} disabled={adding} />
-        <span>Отправлять HWID устройства (для подписок с лимитом устройств)</span>
-      </label>
+      <div class={styles.opt}><span>Отправлять HWID устройства</span>
+        <SettingSelect label="Отправлять HWID устройства" value={sendHwid} disabled={adding} onchange={(next) => sendHwid = next} />
+      </div>
     {/if}
   </form>
 
   {#if subs.length > 0}
-    <div>
-      <label class={styles.hwidRow}>
-        <input type="checkbox" checked={Boolean(snapshot.vpn_auto_switch)} disabled={savingAutoSwitch} onchange={setAutoSwitch} />
-        <span>Переключаться на резервный сервер</span>
-      </label>
-      <p class="note">Выберите сервер из списка или подписки. При обрыве Джарвис проверит другие серверы из той же группы.</p>
+    <div class={styles.opt}>
+      <span>Переключаться на резервный сервер<small>При обрыве Джарвис проверит другие серверы из той же группы.</small></span>
+      <SettingSelect label="Переключаться на резервный сервер" value={Boolean(snapshot.vpn_auto_switch)} disabled={savingAutoSwitch} onchange={setAutoSwitch} />
     </div>
     {#if !hasActiveVpn}
       <div class={styles.pickAlert} role="alert">
@@ -326,15 +329,9 @@
             <button type="button" class={["btn sm ghost", styles.toggleBtn]} onclick={() => toggleExpand(sub)}>
               {open ? `Скрыть узлы (${nodes.length})` : `Показать узлы (${nodes.length})`}
             </button>
-            {#if !sub.manual}<label class={styles.hwidToggle}>
-              <input
-                type="checkbox"
-                checked={Boolean(sub.send_hwid)}
-                disabled={Boolean(busy)}
-                onchange={() => refreshSub(sub, !sub.send_hwid)}
-              />
-              <span>Отправлять HWID</span>
-            </label>{/if}
+            {#if !sub.manual}<span class={styles.hwidToggle}>Отправлять HWID
+              <SettingSelect label="Отправлять HWID" value={Boolean(sub.send_hwid)} disabled={Boolean(busy)} onchange={(next) => refreshSub(sub, next)} />
+            </span>{/if}
             <label class={styles.hwidToggle}>
               <span>Профиль TLS</span>
               <select value={sub.fingerprint || "original"} disabled={Boolean(busy)}

@@ -10,6 +10,7 @@
   let languageNames;
   try { languageNames = new Intl.DisplayNames(["ru"], { type: "language" }); } catch { /* старый браузер */ }
   function languageName(code) {
+    if (code === "mul") return "Многоязычные";
     if (!code) return "Другие";
     try { return languageNames?.of(code) || code; } catch { return code; }
   }
@@ -20,23 +21,56 @@
   function voiceGroups(state, engine) {
     return state[groupKeys[engine] || "voice_groups"] || [];
   }
+
+  // Встроенные голоса остаются доступны и без ответа Gemini. Для старых
+  // моделей сохраняем регистр ID из локального списка (например, Charon).
+  function geminiCatalog(groups, remote) {
+    const voices = new Map();
+    for (const { items } of groups) {
+      for (const { id, name, note } of items) {
+        voices.set(id.toLowerCase(), { id, name, description: note, lang: isCatalogVoice(id) ? "ru-RU" : "mul" });
+      }
+    }
+    for (const item of remote) {
+      const key = item.id.toLowerCase();
+      const local = voices.get(key);
+      voices.set(key, {
+        ...item, id: local?.id || item.id, name: item.name || local?.name || item.id,
+        lang: item.lang || local?.lang || "mul", description: item.description || local?.description,
+      });
+    }
+    return [...voices.values()];
+  }
 </script>
 
 <script>
+  import SettingSelect from "#components/SettingSelect.svelte";
   import { onMount, untrack } from "svelte";
   import { SvelteMap } from "svelte/reactivity";
+  import { ask } from "#helpers/ask.js";
   import { api, icon, tip, toast, toastProgress } from "#helpers/core.js";
   import { reload, S } from "#state/panelState.js";
   import styles from "./ProfileVoice.module.css";
-  import { ageRanges, paces, searchVoices, voiceAge } from "./voiceSearch.js";
+  import { ageRanges, searchVoices, voiceAge } from "./voiceSearch.js";
 
-  let { initial, onedit, previewModels, profileId = "" } = $props();
+  let { initial, profile, onedit, previewModels, dirty = false, profileId = "" } = $props();
   const controller = new AbortController();
   const { signal } = controller;
   const initialProfile = untrack(() => initial);
   let draft = $state({ ...initialProfile });
   const ttsSelections = new Map([[initialProfile.ttsProvider, initialProfile.ttsVoice || ""]]);
   const pluginVoices = new SvelteMap();
+  const geminiTtsDefaultVoice = "Kore";
+  const geminiTtsVoices = [
+    ["Zephyr", "светлый"], ["Puck", "энергичный"], ["Charon", "низкий"], ["Kore", "спокойный"],
+    ["Fenrir", "напористый"], ["Leda", "юный"], ["Orus", "уверенный"], ["Aoede", "лёгкий"],
+    ["Callirrhoe", "ровный"], ["Autonoe", "светлый"], ["Enceladus", "хрипловатый"], ["Iapetus", "чистый"],
+    ["Umbriel", "беззаботный"], ["Algieba", "мягкий"], ["Despina", "мягкий"], ["Erinome", "чистый"],
+    ["Algenib", "хриплый"], ["Rasalgethi", "мужественный"], ["Laomedeia", "бодрый"], ["Achernar", "мягкий"],
+    ["Alnilam", "уверенный"], ["Schedar", "ровный"], ["Gacrux", "зрелый"], ["Pulcherrima", "выразительный"],
+    ["Achird", "дружелюбный"], ["Zubenelgenubi", "неформальный"], ["Vindemiatrix", "нежный"], ["Sadachbia", "живой"],
+    ["Sadaltager", "знающий"], ["Sulafat", "тёплый"],
+  ].map(([id, note]) => ({ id, name: id, note }));
   let engine = $state("");
   let ttsProvider = $state("");
   let ready = $state(false);
@@ -63,20 +97,18 @@
   let catalogLoading = $state(false);
   let catalogError = $state("");
   let catalogQuery = $state("");
-  let catalogLang = $state("ru-RU");
+  let catalogLang = $state("");
   let catalogGender = $state("");
   let catalogPitch = $state("");
-  let catalogPace = $state("");
   let likes = $state.raw(S.settings?.gemini_voice_likes || []);
   let likeBusy = $state(false);
   let catalogAge = $state("");
-  let catalogLangTouched = false;
-  let filtersOpen = $state(false);
   let catalogLimit = $state(60);
   let catalogRequest;
   let wake = $state.raw(null);
   let wakeBusy = $state(false);
   let wakeTimer;
+  let replyRequest = 0;
   let name = $state("");
   let prompt = $state("");
   let savingVoice = $state(false);
@@ -84,13 +116,21 @@
   let classic = $derived(engine === "classic");
   let eleven = $derived(ttsProvider === "elevenlabs");
   let noneTts = $derived(classic && ttsProvider === "none");
-  let pluginTts = $derived(classic && !eleven && !noneTts && ttsProvider !== "openai");
+  let geminiTts = $derived(classic && ttsProvider === "gemini");
+  let pluginTts = $derived(classic && !eleven && !noneTts && ttsProvider !== "openai" && !geminiTts);
   let pluginVoicesState = $derived(pluginVoices.get(ttsProvider));
-  let selected = $derived(classic || eleven ? draft.ttsVoice : draft.voice);
+  let configuredModel;
+  let provider = $derived(S.realtime_plugins?.find(item => item.id === engine));
+  let model = $derived(provider?.catalogue?.models.find(item => item.id === profile.live_model));
+  let availableVoices = $derived(provider?.catalogue?.voices[model?.voices]?.items || []);
+  let selected = $derived(provider ? profile.voice : classic || eleven ? draft.ttsVoice : draft.voice);
   let groups = $derived(voiceGroups(S, classic ? ttsProvider : engine).map((group) => ({
     name: group.name,
     items: group.voices.map((item) => ({ id: item.ID, name: item.name || item.ID, note: item.Note })),
   })));
+  let subscriptionVoices = $derived(engine === "chatgpt" ? groups.flatMap(group => group.items).map(item => ({
+    ...item, name: item.id === "rindo" ? "Rindō" : item.name.charAt(0).toUpperCase() + item.name.slice(1),
+  })) : []);
   let gemini = $derived(engine === "gemini");
   let fallbackVoices = $derived(gemini
     ? voiceGroups(S, "gemini").flatMap((group) => group.voices).filter((item) => !isCatalogVoice(item.ID))
@@ -105,23 +145,23 @@
       .sort((a, b) => (b.code === "ru-RU") - (a.code === "ru-RU") || a.name.localeCompare(b.name, "ru"));
   });
   let catalogSearch = $derived(searchVoices(catalog || [], catalogQuery,
-    { lang: catalogLang, gender: catalogGender, pitch: catalogPitch, age: catalogAge, pace: catalogPace }));
+    { lang: catalogLang, gender: catalogGender, pitch: catalogPitch, age: catalogAge }));
   let catalogShown = $derived(catalogSearch.items);
-  let activeFilters = $derived([catalogLang, catalogGender, catalogAge, catalogPitch, catalogPace].filter(Boolean).length);
+  let activeFilters = $derived([catalogLang, catalogGender, catalogAge, catalogPitch].filter(Boolean).length);
   let likedIds = $derived(new Set(likes.map((item) => item.id)));
   let likedItems = $derived(likes.map((item) => ({ id: item.id, name: item.name || item.id, note: item.note, liked: true })));
-  // Голос, выбранный в каталоге, показываем в общей сетке, даже если его нет в коротком списке.
+  // Текущий голос показываем один раз — в избранном или рядом с каталогом.
   let catalogPick = $derived.by(() => {
-    if (!gemini || !isCatalogVoice(draft.voice)) return null;
-    if (voiceGroups(S, "gemini").some((group) => group.voices.some((item) => item.ID === draft.voice))) return null;
-    if (likedIds.has(draft.voice)) return null;
+    if (!gemini || !draft.voice || likedIds.has(draft.voice)) return null;
+    const local = groups.flatMap(group => group.items).find(item => item.id === draft.voice);
+    if (local) return local;
     const meta = catalog?.find((item) => item.id === draft.voice);
-    return { id: draft.voice, name: meta?.name || draft.voice, note: meta ? catalogNote(meta) : "из каталога Gemini 4" };
+    return { id: draft.voice, name: meta?.name || draft.voice };
   });
   let customItems = $derived(customVoices.map((item) => ({ id: item.id, name: item.name, note: item.prompt, custom: true })));
 
   onMount(() => {
-    if (profileId) void loadWake();
+    if (profileId) void refreshReplies();
     return () => {
     clearTimeout(wakeTimer);
     catalogRequest?.abort();
@@ -134,8 +174,9 @@
     };
   });
 
-  export function configure(nextEngine, provider, available, optionsExist) {
-    if (engine !== nextEngine || ttsProvider !== provider || !available) {
+  export function configure(nextEngine, provider, available, optionsExist, modelId) {
+    if (engine !== nextEngine || ttsProvider !== provider || !available || configuredModel !== modelId) {
+      configuredModel = modelId;
       previewRequest?.abort();
       if (previewRequest) void api("POST", "/api/preview/cancel", {}).catch(() => {});
       clearInterval(previewTimer);
@@ -148,7 +189,7 @@
     ttsProvider = provider;
     ready = available;
     hasOptions = optionsExist;
-    if (!available) return;
+    if (!available || S.realtime_plugins?.some(p => p.id === nextEngine)) return;
     if (nextEngine === "classic" || nextEngine === "eleven_realtime") {
       choose(ttsSelections.get(provider) || "", false);
     }
@@ -159,10 +200,15 @@
     if (nextEngine === "classic" && provider === "none") {
       return;
     }
+    if (nextEngine === "classic" && provider === "gemini") {
+      if (!draft.ttsVoice) choose(geminiTtsDefaultVoice, false);
+      return;
+    }
     if (nextEngine === "classic" && provider !== "openai") {
       void loadPluginVoices(provider);
       return;
     }
+    draft.voice = profile.voice;
     selectDefaultVoice(false);
   }
 
@@ -210,6 +256,10 @@
   }
 
   function choose(id, dirty = true) {
+    if (provider) {
+      onedit({ voice: id }, dirty);
+      return;
+    }
     if (engine === "classic" || engine === "eleven_realtime") {
       ttsSelections.set(ttsProvider, id);
       if (draft.ttsVoice === id) return;
@@ -255,7 +305,10 @@
       previewTimer = setInterval(poll, 450);
       const response = await api("POST", "/api/preview", { voice: id, engine, ...previewModels(engine), ...override }, { signal: request.signal });
       if (previewRequest === request && !response.interrupted) {
-        notice.finish(response.cached ? "Образец из кеша прозвучал на колонке" : "Голос записан в кеш и прозвучал на колонке");
+        notice.finish(response.unavailable ? "У голоса нет бесплатного демо и сохранённой пробы"
+          : response.cached ? "Сохранённая проба прозвучала на колонке"
+          : override.sample === "free" ? "Демо прозвучало на колонке"
+          : "Голос записан в кеш и прозвучал на колонке");
       }
     } catch (error) {
       if (!request.signal.aborted && previewRequest === request) notice.finish(error.message, true);
@@ -301,7 +354,7 @@
   }
 
   async function deleteVoice(id) {
-    if (savingVoice || !confirm("Удалить этот голос из списка?")) return;
+    if (savingVoice || !await ask("Удалить этот голос из списка?")) return;
     savingVoice = true;
     try {
       await api("DELETE", "/api/voices?id=" + encodeURIComponent(id), undefined, { signal });
@@ -329,24 +382,28 @@
     catalogError = "";
     try {
       const { voices } = await api("GET", "/api/gemini/voices", undefined, { signal: request.signal });
-      // Голоса без дефиса — те же классические, они уже есть в общем списке.
-      catalog = (voices || []).filter((item) => isCatalogVoice(item.id));
-      if (catalogLang && !catalog.some((item) => item.lang === catalogLang)) catalogLang = "";
-      catalogLimit = 60;
+      if (request.signal.aborted) return;
+      catalog = geminiCatalog(groups, voices || []);
     } catch (error) {
-      if (!request.signal.aborted) catalogError = error.message;
+      if (request.signal.aborted) return;
+      catalogError = error.message;
+      catalog = geminiCatalog(groups, []);
+      catalogQuery = "";
+      resetFilters();
     } finally {
-      if (catalogRequest === request) catalogLoading = false;
+      if (catalogRequest === request) {
+        if (catalogLang && !catalog?.some((item) => item.lang === catalogLang)) catalogLang = "";
+        catalogLimit = 60;
+        catalogLoading = false;
+      }
     }
   }
 
   function resetFilters() {
     catalogLang = "";
-    catalogLangTouched = true;
     catalogGender = "";
     catalogAge = "";
     catalogPitch = "";
-    catalogPace = "";
     catalogLimit = 60;
   }
 
@@ -378,38 +435,46 @@
     return "?profile=" + encodeURIComponent(profileId);
   }
 
-  async function loadWake() {
+  export async function refreshReplies() {
+    if (!profileId || signal.aborted) return;
+    const seq = ++replyRequest;
     clearTimeout(wakeTimer);
+    const path = "/api/wake-replies" + wakeQuery();
     try {
-      wake = await api("GET", "/api/wake-replies" + wakeQuery(), undefined, { signal });
-      if (wake?.running) wakeTimer = setTimeout(() => void loadWake(), 1200);
+      const a = await api("GET", path, undefined, { signal });
+      if (seq !== replyRequest || signal.aborted) return;
+      wake = a;
+      if (wake.running || wake.busy) wakeTimer = setTimeout(refreshReplies, 1200);
     } catch {
-      if (!signal.aborted) wakeTimer = setTimeout(() => void loadWake(), 3000);
+      if (!signal.aborted && seq === replyRequest) wakeTimer = setTimeout(refreshReplies, 3000);
     }
   }
 
   async function wakeAction(method, path, message) {
     if (wakeBusy) return;
     wakeBusy = true;
+    ++replyRequest;
+    clearTimeout(wakeTimer);
     try {
-      wake = await api(method, path + wakeQuery(), undefined, { signal });
-      if (message) toast(typeof message === "function" ? message(wake) : message);
-      if (wake?.running) wakeTimer = setTimeout(() => void loadWake(), 1000);
+      const status = await api(method, path + wakeQuery(), undefined, { signal });
+      wake = status;
+      if (message) toast(typeof message === "function" ? message(status) : message);
     } catch (error) {
       if (!signal.aborted) toast(error.message, true);
     } finally {
       wakeBusy = false;
+      void refreshReplies();
     }
   }
 
-  function generateWake() {
+  async function generateWake() {
     const missing = Math.max(0, (wake?.total || 12) - (wake?.ready || 0));
-    if (!confirm(`Сгенерировать ${missing} коротких фраз голосом «${wake?.voice}» через ${wake?.engine_name}? Это потратит запросы и может задеть лимит. На лимите генерация остановится, готовые фразы сохранятся.`)) return;
+    if (!await ask(`Сгенерировать ${missing} коротких фраз голосом «${wake?.voice}» через ${wake?.engine_name}? Это потратит запросы и может задеть лимит. На лимите генерация остановится, готовые фразы сохранятся.`)) return;
     void wakeAction("POST", "/api/wake-replies/generate", (next) => next?.running ? "Генерация откликов запущена" : "Все отклики уже готовы");
   }
 
-  function clearWake() {
-    if (!confirm("Очистить быстрые отклики этого ассистента?")) return;
+  async function clearWake() {
+    if (!await ask("Очистить быстрые отклики этого ассистента?")) return;
     void wakeAction("DELETE", "/api/wake-replies", "Отклики очищены");
   }
 
@@ -428,17 +493,24 @@
 </script>
 
 {#snippet options(items, more = false)}
-  <div class="voices">
-    {#each items as item (item.id)}
-      <div class="voice {styles.voice}" class:on={selected === item.id} data-v={item.id}>
-        <button class="vn {styles.choice}" type="button" aria-label={"Выбрать голос " + item.name}
-          aria-pressed={selected === item.id} onclick={() => choose(item.id)}>
-          <b>{item.name}</b><small>{item.note || ""}</small>
-        </button>
+  <div class={["voices", (gemini || engine === "chatgpt") && styles.controls]}>
+    {#if items.length && !more}
+    <select aria-label="Голос" value={items.some(item => item.id === selected) ? selected : ""}
+      onchange={ev => choose(ev.currentTarget.value)}>
+      {#if !items.some(item => item.id === selected)}<option value="" disabled>Выберите голос</option>{/if}
+      {#each items as item (item.id)}
+        <option value={item.id}>{item.name}{item.note ? " · " + item.note : ""}</option>
+      {/each}
+    </select>
+    {/if}
+    {#each items.filter(item => item.id === selected) as item (item.id)}
+      <div class="row">
+        {#if more}<span class={styles.currentVoice}>{item.name}</span>{/if}
+        {#if !provider || model?.sample}
         <button class="ib {styles.action}" type="button" data-play={item.id}
           title={previewVoice === item.id ? (previewPhase === "playing" ? "Говорит на колонке" : "Готовлю образец на колонке…") : "Послушать на колонке"}
           aria-label={previewVoice === item.id ? (previewPhase === "playing" ? "Воспроизводится голос " : "Готовится голос ") + item.name : "Послушать голос " + item.name} aria-busy={previewVoice === item.id}
-          disabled={previewVoice === item.id} onclick={() => preview(item.id, item.id, item.name)}>
+          disabled={provider ? previewVoice !== null : previewVoice === item.id} onclick={() => preview(item.id, item.id, item.name, provider ? { sample: "free" } : {})}>
           {#if previewVoice === item.id && previewPhase === "playing"}
             <span class={styles.equalizer} aria-hidden="true"><i></i><i></i><i></i></span>
           {:else if previewVoice === item.id}
@@ -447,6 +519,7 @@
             {@html icon("play", "solid")}
           {/if}
         </button>
+        {/if}
         {#if item.liked}
           <button class="ib liked {styles.action}" type="button" title="Убрать из понравившихся"
             aria-label={"Убрать из понравившихся " + item.name} disabled={likeBusy} onclick={() => toggleLike(item.id)}>
@@ -463,7 +536,7 @@
     {/each}
     {#if more}
       <button class="voice {styles.more}" type="button" onclick={openCatalog}>
-        <span class="vn"><b>Другие голоса</b><small>весь каталог Gemini 4, с пробой</small></span>
+        <span class="vn"><b>Другие голоса</b><small>Найти и послушать</small></span>
         {@html icon("right")}
       </button>
     {/if}
@@ -473,12 +546,48 @@
 <section class="sec" id="profile-voice">
   <div class="sec-h">
     <h2>Голос</h2>
-    <p>Кнопка рядом с голосом — колонка скажет им пробную фразу. Первый раз это около цента, дальше фраза играет с самой колонки бесплатно</p>
+    {#if provider}
+      {#if provider.running && model?.sample}
+        <p>▶ Бесплатно воспроизводит сохранённую пробу или доступное демо. Создание новой пробы оплачивается отдельно.</p>
+      {/if}
+    {:else if engine === "chatgpt"}
+      <p>Первую пробу колонка запрашивает у GPT-Live в рамках лимитов подписки. Повторно она воспроизводит сохранённый образец.</p>
+    {:else if gemini}
+      <p>Послушайте голос на колонке. Пробу выбранного голоса колонка сохраняет для повторного воспроизведения.</p>
+    {:else}
+      <p>Кнопка рядом с голосом — колонка скажет им пробную фразу. Первый раз это около цента, дальше фраза играет с самой колонки бесплатно</p>
+    {/if}
   </div>
   <div class="sec-b">
     <div id="voices" class="vgroups">
       {#if !ready}
         <p class="note">{hasOptions ? "Выберите движок в разделе «Мозг»." : "Голос появится после настройки плагина."}</p>
+      {:else if provider}
+        {#if !provider.running}
+          <p class="note">Провайдер выключен.</p>
+        {:else if !provider.catalogue}
+          <p class="note">Голос настраивается в подключении плагина.</p>
+        {:else if !model}
+          <p class="note">Выберите доступную модель.</p>
+        {:else if !availableVoices.length}
+          <p class="note">У этой модели нет выбора голоса.</p>
+        {:else}
+          <div class="vgroup">
+            {#if !availableVoices.some(item => item.id === selected)}
+              <p class="note">Прежний голос недоступен. Выберите совместимый голос.</p>
+            {/if}
+            {@render options(availableVoices)}
+            {#if provider.catalogue.voices[model.voices].hint}
+              <small class="meta">{provider.catalogue.voices[model.voices].hint}</small>
+            {/if}
+            {#if model.sample && availableVoices.some(item => item.id === selected)}
+              <button class="btn" type="button" disabled={previewVoice !== null || provider.catalogue.missing.includes(model.id)}
+                onclick={() => preview(selected, selected, selected, { sample: "generate" })}>
+                Создать пробу платно · повтор из кеша бесплатно
+              </button>
+            {/if}
+          </div>
+        {/if}
       {:else if eleven}
         {#if elevenLoading}
           <p class="note" role="status">Загружаю голоса вашего аккаунта ElevenLabs…</p>
@@ -489,8 +598,12 @@
         {:else}
           <p class="note">В аккаунте нет доступных голосов.</p>
         {/if}
+      {:else if engine === "chatgpt"}
+        {@render options(subscriptionVoices)}
       {:else if noneTts}
         <p class="note">Озвучка отключена: команды подтверждаются короткими звуковыми сигналами.</p>
+      {:else if geminiTts}
+        {@render options(geminiTtsVoices)}
       {:else if pluginTts}
         {#if !pluginVoicesState || pluginVoicesState.loading}
           <p class="note" role="status">Загружаю голоса плагина…</p>
@@ -505,37 +618,43 @@
         {#if engine === "openai" && customItems.length}
           <div class="vgroup"><div class="gh">Мои голоса</div>{@render options(customItems)}</div>
         {/if}
-        {#each groups as group, index}
-          {@const catalogGroup = gemini && group.items.some((item) => isCatalogVoice(item.id))}
-          <div class="vgroup"><div class="gh">{group.name}</div>
-            {@render options(catalogGroup && catalogPick ? [...group.items, catalogPick] : group.items, catalogGroup)}</div>
-          {#if catalogGroup && likedItems.length}
-            <div class="vgroup"><div class="gh">Понравившиеся · только Gemini 4 Live</div>{@render options(likedItems)}</div>
-          {/if}
-        {/each}
+        {#if gemini && likedItems.length}
+          <div class="vgroup"><div class="gh">Понравившиеся · Gemini 4 Live</div>{@render options(likedItems)}</div>
+        {/if}
+        {#if gemini}
+          <div class="vgroup"><div class="gh">Каталог Gemini 4 Live</div>
+            {@render options(catalogPick ? [catalogPick] : [], true)}
+          </div>
+        {:else}
+          {#each groups as group}
+            {#if group.items.length}
+              <div class="vgroup"><div class="gh">{group.name}</div>{@render options(group.items)}</div>
+            {/if}
+          {/each}
+        {/if}
       {/if}
     </div>
     {#if ready && gemini}
-      <div class="row">
-        <div class="f half">
-          <label for="p-voice-fallback">Голос на Gemini 3.x и 2.5 {@html tip("Когда у Gemini 4 Live кончится лимит, Джарвис перейдёт на следующую отмеченную модель и будет говорить этим голосом. Русские голоса там не работают.")}</label>
+      <div class="f">
+        <label for="p-voice-fallback">Голос на Gemini 3.x и 2.5 {@html tip("Когда у Gemini 4 Live кончится лимит, Джарвис перейдёт на следующую отмеченную модель и будет говорить этим голосом. Русские голоса там не работают.")}</label>
+        <span class="ctl">
           <select id="p-voice-fallback" value={draft.voiceFallback || ""} onchange={(event) => chooseFallback(event.currentTarget.value)}>
             <option value="">{isCatalogVoice(draft.voice) ? `Похожий на основной (${fallbackVoice})` : "Тот же, что основной"}</option>
             {#each fallbackVoices as item (item.ID)}
               <option value={item.ID}>{item.name || item.ID}{item.Note ? " — " + item.Note : ""}</option>
             {/each}
           </select>
-        </div>
-        <button class="btn" type="button" aria-busy={previewVoice === fallbackPreview}
-          disabled={previewVoice === fallbackPreview}
-          onclick={() => preview(fallbackVoice, fallbackPreview, fallbackVoice, { live_model: "gemini-3.8-live" })}>
-          {#if previewVoice === fallbackPreview && previewPhase === "playing"}
-            <span class={styles.equalizer} aria-hidden="true"><i></i><i></i><i></i></span>
-          {:else if previewVoice === fallbackPreview}
-            <span class={styles.spinner} aria-hidden="true"></span>
-          {/if}
-          Послушать
-        </button>
+          <button class="btn" type="button" aria-busy={previewVoice === fallbackPreview}
+            disabled={previewVoice === fallbackPreview}
+            onclick={() => preview(fallbackVoice, fallbackPreview, fallbackVoice, { live_model: "gemini-3.8-live" })}>
+            {#if previewVoice === fallbackPreview && previewPhase === "playing"}
+              <span class={styles.equalizer} aria-hidden="true"><i></i><i></i><i></i></span>
+            {:else if previewVoice === fallbackPreview}
+              <span class={styles.spinner} aria-hidden="true"></span>
+            {/if}
+            Послушать
+          </button>
+        </span>
       </div>
     {/if}
     {#if profileId && ready && !noneTts && wake}
@@ -556,47 +675,44 @@
               onclick={() => void wakeAction("POST", "/api/wake-replies/cancel", "Останавливаю генерацию")}>Остановить</button>
           {:else if wake.can_generate}
             {#if missingWake > 0}
-              <button class="btn sm" type="button" disabled={wakeBusy} onclick={generateWake}>
+              <button class="btn sm" type="button" disabled={wakeBusy || dirty || wake.busy} onclick={generateWake}>
                 {wake.ready > 0 ? `Догенерировать (${missingWake})` : `Сгенерировать (${missingWake})`}
               </button>
             {/if}
             {#if wake.ready > 0}
-              <button class="btn sm ghost" type="button" disabled={wakeBusy} onclick={clearWake}>Очистить</button>
+              <button class="btn sm ghost" type="button" disabled={wakeBusy || wake.busy || dirty} onclick={clearWake}>Очистить</button>
             {/if}
           {/if}
         </div>
         {#if wake.error}<p class="err" role="alert">{wake.error}</p>{/if}
         {#if !wake.can_generate && wake.missing}<p class="note">{wake.missing}</p>{/if}
-        {#if (classic || eleven ? draft.ttsVoice : draft.voice) !== (classic || eleven ? initialProfile.ttsVoice : initialProfile.voice)}
-          <p class="note">Отклики делаются сохранённым голосом: сначала сохраните профиль.</p>
-        {/if}
         {#if S.settings?.wake_reply_enabled === false}
           <p class="note">Быстрый отклик выключен на странице «Колонка».</p>
         {/if}
       </div>
     {/if}
     {#if ready && pluginTts}
-      <div id="p-tts-voice-box" class="row">
-        <div class="f half">
-          <label for="p-tts-voice-custom">ID голоса (или оставьте пустым по умолчанию)</label>
+      <div id="p-tts-voice-box" class="f">
+        <label for="p-tts-voice-custom">ID голоса (или оставьте пустым по умолчанию)</label>
+        <span class="ctl">
           <input id="p-tts-voice-custom" type="text" maxlength="128" value={draft.ttsVoice}
             placeholder="Например, голос из плагина" autocomplete="off"
             oninput={(event) => choose(event.currentTarget.value.trim())}>
-        </div>
-        <button class="btn" id="p-tts-voice-test" type="button" aria-busy={previewVoice === manualPreview}
-          disabled={previewVoice === manualPreview}
-          onclick={() => preview(draft.ttsVoice, manualPreview, draft.ttsVoice)}>
-          {#if previewVoice === manualPreview && previewPhase === "playing"}
-            <span class={styles.equalizer} aria-hidden="true"><i></i><i></i><i></i></span>
-          {:else if previewVoice === manualPreview}
-            <span class={styles.spinner} aria-hidden="true"></span>
-          {/if}
-          Послушать
-        </button>
+          <button class="btn" id="p-tts-voice-test" type="button" aria-busy={previewVoice === manualPreview}
+            disabled={previewVoice === manualPreview}
+            onclick={() => preview(draft.ttsVoice, manualPreview, draft.ttsVoice)}>
+            {#if previewVoice === manualPreview && previewPhase === "playing"}
+              <span class={styles.equalizer} aria-hidden="true"><i></i><i></i><i></i></span>
+            {:else if previewVoice === manualPreview}
+              <span class={styles.spinner} aria-hidden="true"></span>
+            {/if}
+            Послушать
+          </button>
+        </span>
       </div>
     {/if}
-    <details id="v-custom" class:hidden={!ready || engine !== "openai"}>
-      <summary>Создать свой голос по описанию</summary>
+    <section id="v-custom" class:hidden={!ready || engine !== "openai"}>
+      <h3 class="pref-title">Создать свой голос по описанию</h3>
       <form class="inner" onsubmit={createVoice}>
         <div class="f">
           <label for="v-name">Название</label>
@@ -608,36 +724,34 @@
         </div>
         <div><button class="btn" id="v-create" type="submit" disabled={savingVoice}>Создать голос</button></div>
       </form>
-    </details>
+    </section>
     <div class="f">
-      <label for="p-vol">Громкость голоса {@html tip("Насколько голос Джарвиса громче или тише остального звука колонки. Общая громкость колонки — на главной: голос меняется вместе с ней мягче. Голосом: «Джарвис, громче/тише».")}<b id="p-vol-v" class="val">{draft.volume}%</b></label>
-      <input type="range" id="p-vol" min="10" max="100" step="5" value={draft.volume} oninput={changeVolume}>
-      {#if initial.elevenOutput}
-        <label class="sw">
-          <input type="checkbox" checked={Boolean(draft.elevenVolumeBoost ?? initial.elevenVolumeBoost)}
-            onchange={(event) => {
-              draft.elevenVolumeBoost = event.currentTarget.checked;
-              onedit({ eleven_volume_boost: draft.elevenVolumeBoost });
-            }}>
-          <span class="tr"></span>Усиление ElevenLabs ×2
-        </label>
+      <label for="p-vol">Громкость голоса {@html tip("Насколько голос Джарвиса громче или тише остального звука колонки. Общая громкость колонки — на главной: голос меняется вместе с ней мягче. Голосом: «Джарвис, громче/тише».")}</label>
+      <span class="ctl">
+        <input type="range" id="p-vol" min="10" max="100" step="5" value={draft.volume} oninput={changeVolume}>
+        <b id="p-vol-v" class="val">{draft.volume}%</b>
+      </span>
+    </div>
+    {#if initial.elevenOutput}
+      <div class="f">
+        <label for="p-eleven-boost">Усиление ElevenLabs ×2</label>
+        <SettingSelect id="p-eleven-boost" label="Усиление ElevenLabs ×2" value={Boolean(draft.elevenVolumeBoost ?? initial.elevenVolumeBoost)}
+          onchange={(next) => {
+            draft.elevenVolumeBoost = next;
+            onedit({ eleven_volume_boost: draft.elevenVolumeBoost });
+          }} />
         {#if draft.elevenVolumeBoost ?? initial.elevenVolumeBoost}
           <small>Громкость с усилением: {draft.volume * 2}% до ночного ограничения.</small>
         {/if}
-      {/if}
-    </div>
+      </div>
+    {/if}
   </div>
 </section>
 
 {#snippet filterChips(title, items, value, set)}
   <div class={styles.filterGroup} role="group" aria-label={title}>
     <span class="lbl">{title}</span>
-    <div class={styles.chips}>
-      {#each items as [id, label] (id)}
-        <button type="button" class={[styles.opt, value === id && styles.optOn]} aria-pressed={value === id}
-          onclick={() => { set(id); catalogLimit = 60; }}>{label}</button>
-      {/each}
-    </div>
+    <SettingSelect label={title} {value} options={items} onchange={(id) => { set(id); catalogLimit = 60; }} />
   </div>
 {/snippet}
 
@@ -648,22 +762,17 @@
       <h2 id="gemini-catalog-title">Голоса Gemini 4</h2>
       <button class="ib" type="button" onclick={() => catalogDialog.close()} aria-label="Закрыть" title="Закрыть">{@html icon("x")}</button>
     </div>
-    <p class="note">Список приходит прямо из Gemini при каждом открытии. По-русски без акцента говорят только русские голоса, остальные с акцентом своего языка. Проба отсюда не кешируется: каждая — запрос к Gemini 4 Live.</p>
+    <p class="note">Здесь собраны встроенные голоса и каталог Gemini. Каждое прослушивание в каталоге отправляет новый запрос в Gemini 4 Live.</p>
     {#if catalog}
     <div class={styles.search}>
       <input type="text" placeholder="Опишите голос: жизнерадостный мужской…" bind:value={catalogQuery}
         aria-label="Поиск голоса по описанию"
-        oninput={() => { catalogLimit = 60; if (!catalogLangTouched && catalogLang === "ru-RU") catalogLang = ""; }} autocomplete="off">
-      <button class="btn" type="button" aria-expanded={filtersOpen} aria-controls="gemini-catalog-filters"
-        onclick={() => { filtersOpen = !filtersOpen; }}>
-        {@html icon("tune")}Фильтры{#if activeFilters}<span class={styles.badge}>{activeFilters}</span>{/if}
-      </button>
+        oninput={() => { catalogLimit = 60; }} autocomplete="off">
     </div>
-    {#if filtersOpen}
       <div class={styles.filterPanel} id="gemini-catalog-filters">
         <div class={styles.filterGroup}>
           <label class="lbl" for="gemini-catalog-lang">Язык</label>
-          <select id="gemini-catalog-lang" bind:value={catalogLang} onchange={() => { catalogLimit = 60; catalogLangTouched = true; }}>
+          <select id="gemini-catalog-lang" bind:value={catalogLang} onchange={() => { catalogLimit = 60; }}>
             <option value="">Все языки ({catalog.length})</option>
             {#each catalogLangs as lang (lang.code)}
               <option value={lang.code}>{lang.name} ({lang.count})</option>
@@ -673,19 +782,18 @@
         {@render filterChips("Пол", [["", "Любой"], ["male", "Мужской"], ["female", "Женский"]], catalogGender, (value) => { catalogGender = value; })}
         {@render filterChips("Возраст", [["", "Любой"], ...ageRanges.map((range) => [range.id, range.label])], catalogAge, (value) => { catalogAge = value; })}
         {@render filterChips("Тон", [["", "Любой"], ["low", "Низкий"], ["medium", "Средний"], ["high", "Высокий"]], catalogPitch, (value) => { catalogPitch = value; })}
-        {@render filterChips("Темп речи", [["", "Любой"], ...paces.map((pace) => [pace.id, pace.label])], catalogPace, (value) => { catalogPace = value; })}
         {#if activeFilters}
           <div><button class="btn sm ghost" type="button" onclick={resetFilters}>Сбросить фильтры</button></div>
         {/if}
       </div>
     {/if}
-    {/if}
     {#if catalogLoading}
       <p class="note" role="status">Спрашиваю у Gemini список голосов…</p>
     {:else if catalogError}
-      <p class="err" role="alert">{catalogError}</p>
+      <p class="err" role="alert">{catalogError} Доступны встроенные голоса.</p>
       <div><button class="btn sm" type="button" onclick={loadCatalog}>Повторить</button></div>
-    {:else if catalog}
+    {/if}
+    {#if catalog && !catalogLoading}
       <p class="meta">{`Найдено: ${catalogShown.length}`}{catalogSearch.understood.length
         ? ` · понял: ${catalogSearch.understood.join(", ")} · сверху самые похожие` : ""}</p>
       <div class={styles.list}>

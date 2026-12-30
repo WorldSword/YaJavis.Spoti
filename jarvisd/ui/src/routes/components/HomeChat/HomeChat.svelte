@@ -1,32 +1,50 @@
 <script>
-  import { onMount } from "svelte";
+  import { getContext } from "svelte";
+  const choose=getContext("openAssistantPicker");
+  import { onMount, tick } from "svelte";
   import { api, icon, ring, toast } from "#helpers/core.js";
-  import { avatar, journal, S, speakerState } from "#state/panelState.js";
+  import { avatar, journal, journalHasMore, S, speaker, speakerState } from "#state/panelState.js";
   import { profilePath } from "#helpers/paths.js";
   import { chatMessages } from "./messages.js";
   import Message from "./Message/Message.svelte";
 
-  let { poll } = $props();
+  import HomeOverview from "../HomeOverview/HomeOverview.svelte";
+
+  let { poll, overview } = $props();
   const controller = new AbortController();
   const { signal } = controller;
   let snapshot = $state.raw(readChat());
+  // Идентификатор уже разрешён детектором, в том числе для общих слов активации.
+  let speakingId = $derived($speaker?.last_profile || "");
+  let profile = $derived($speaker?.profiles.find(p => p.id === (speakingId || $speaker.active)) || $speaker?.profiles.find(p => p.id === $speaker?.active) || $speaker?.profiles[0]);
+  const answeredBy = (turn) => {
+    const list = $speaker?.profiles || [];
+    if (list.length < 2 || !turn.profile || turn.profile === $speaker?.active) return "";
+    return list.find(p => p.id === turn.profile)?.name || "";
+  };
   let draft = $state("");
   let speak = $state(readVoicePreference());
   let sending = $state(false);
   const speakerActions = $state({ talk: false, stop: false });
   let feed = $state();
   let animate = $state(false);
+  let receivedHistory = journal.length > 0;
   let stickToBottom = true;
+  let loadingOlder = false;
+  let hasMore = journalHasMore;
   let pollTimer;
 
-  let rows = $derived(chatMessages(snapshot.turns, snapshot.phase));
+  let rows = $derived(chatMessages(snapshot.turns, snapshot.phase, answeredBy));
   let status = $derived(snapshot.talking ? "говорит и слушает…"
     : snapshot.state.title.replace(/^Жду/, "ждёт").replace(/^Микрофон/, "микрофон"));
   let typing = $derived(draft.trim() !== "");
 
   onMount(() => {
-    animate = true;
+    // Виджет сжали или растянули: последнее сообщение остаётся на виду.
+    const size = new ResizeObserver(() => { if (stickToBottom) followFeed(); });
+    size.observe(feed);
     return () => {
+      size.disconnect();
       controller.abort();
       clearTimeout(pollTimer);
     };
@@ -39,7 +57,6 @@
 
   function readChat() {
     return {
-      profile: S.profiles.find((profile) => profile.id === S.active) || S.profiles[0],
       state: speakerState(),
       wakeWord: S.settings.wake_word || "Джарвис",
       talking: S.speaker.talking,
@@ -49,7 +66,19 @@
   }
 
   export function refresh() {
-    snapshot = readChat();
+    // Do not play the word animation for the entire history on the initial poll.
+    animate = receivedHistory;
+    const next = readChat();
+    const tail = journal.at(-1);
+    // Keep previously fetched pages across live polls, but drop them on a restart.
+    const index = tail ? snapshot.turns.findIndex(t => t.id === tail.id && t.ts === tail.ts) : -1;
+    if (journalHasMore && index >= 0 && index < snapshot.turns.length - 1) {
+      next.turns = journal.concat(snapshot.turns.slice(index + 1)).slice(0, 200);
+    } else {
+      hasMore = journalHasMore;
+    }
+    snapshot = next;
+    receivedHistory = true;
   }
 
   function readVoicePreference() {
@@ -65,7 +94,30 @@
 
   function onScroll(event) {
     const node = event.currentTarget;
-    stickToBottom = node.scrollHeight - node.scrollTop - node.clientHeight < 80;
+    stickToBottom = node.scrollHeight - node.scrollTop - node.clientHeight < 32;
+    if (!stickToBottom && node.scrollTop < 120) void loadOlder();
+  }
+
+  async function loadOlder() {
+    const tail = snapshot.turns.at(-1);
+    if (loadingOlder || !hasMore || !tail?.id || snapshot.turns.length >= 200) return;
+    loadingOlder = true;
+    try {
+      const data = await api("GET", "/api/journal?before=" + tail.id, undefined, { signal });
+      if (signal.aborted || snapshot.turns.at(-1)?.id !== tail.id) return;
+      const older = (data.items || []).filter(t => t.id < tail.id);
+      hasMore = !!data.has_more && older.length > 0;
+      if (!older.length) return;
+      const height = feed.scrollHeight;
+      animate = false;
+      snapshot = { ...snapshot, turns: snapshot.turns.concat(older).slice(0, 200) };
+      await tick();
+      if (!stickToBottom && feed?.isConnected) feed.scrollTop += feed.scrollHeight - height;
+    } catch (error) {
+      if (!signal.aborted) toast(error.message, true);
+    } finally {
+      loadingOlder = false;
+    }
   }
 
   function followFeed() {
@@ -108,18 +160,20 @@
 </script>
 
 <header class="tg-h">
+  <button class="chat-profile" type="button" aria-label="Выбрать ассистента" aria-haspopup="dialog" onclick={choose}>
   <span class="tg-av">
     <span id="now-ring" class="ringbox">{@html ring(snapshot.state.ring, "av")}</span>
-    {#if snapshot.profile}{@html avatar(snapshot.profile)}{/if}
+    {#if profile}{@html avatar(profile)}{/if}
   </span>
-  <div class="tg-who">
-    <b>{snapshot.profile?.name || "Джарвис"}</b>
+  <span class="tg-who">
+    <b>{profile?.name || "Джарвис"}</b>
     <span id="tg-status" class="tg-st" class:live={snapshot.talking} class:warn={!snapshot.talking && snapshot.state.ring === "off"}>
       {status}
     </span>
-  </div>
-  {#if snapshot.profile}
-    <a class="ib lg" href={profilePath(snapshot.profile.id)} aria-label="Настроить ассистента">{@html icon("tune")}</a>
+  </span>
+  </button>
+  {#if profile}
+    <a class="ib lg" href={profilePath(profile.id)} aria-label="Настроить ассистента">{@html icon("tune")}</a>
   {/if}
 </header>
 
@@ -128,8 +182,10 @@
     <Message {row} {animate} follow={followFeed} />
   {:else}
     <div class="tg-empty">
-      <b>Здесь будет переписка</b>
-      <span>Скажите «{snapshot.wakeWord}, какая погода?» — вопрос и ответ появятся тут</span>
+      <span class="voice-mark" aria-hidden="true">{#each [11,23,37,22,44,28,16,24,10] as h}<i style:height={h+"px"}></i>{/each}</span>
+      <b>Задайте вопрос</b>
+      <span>Скажите «{snapshot.wakeWord}, какая погода?» или напишите сообщение</span>
+      <HomeOverview {overview} />
     </div>
   {/each}
 </div>

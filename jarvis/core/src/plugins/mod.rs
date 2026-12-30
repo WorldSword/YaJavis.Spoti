@@ -1,25 +1,37 @@
 //! Плагины. Лежат в <data>/plugins/<id>/, включённость и настройки — в <data>/plugins.json (0600).
 //! Модули Rust включаются при сборке, Lua исполняется в песочнице внутри ядра.
 
+pub mod access;
 pub mod catalog;
+mod notes;
 pub mod card;
+pub mod realtime;
+pub mod types;
+pub mod widget;
 pub mod wake_access;
+pub mod page;
+pub mod dialog_access;
 pub mod coresvc;
 pub mod install;
 mod builtin;
+pub mod bridge;
 mod process;
+mod ring;
 mod official;
 pub(crate) mod modules;
 #[cfg(feature = "native-plugins")]
 mod native_addon;
 #[cfg(feature = "lua")]
 mod lua;
+#[cfg(all(test, feature = "lua", unix))]
+mod cleanup_tests;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use std::{
     collections::BTreeMap,
     future::Future,
+    net::IpAddr,
     path::{Path, PathBuf},
     pin::Pin,
     sync::{
@@ -29,7 +41,11 @@ use std::{
     time::Duration,
 };
 
-pub const PLUGIN_API: i64 = 1;
+/// Один замок на хранилища Lua-плагинов (`plugins-data/<id>.json`): их пишет плагин и стирает удаление.
+static STORE_LOCK: Mutex<()> = Mutex::new(());
+
+/// Новейший протокол Rust-плагинов: 1 — запрос-ответ, 2 — двусторонний RPC (0.11.2+).
+pub const PLUGIN_API: i64 = 2;
 
 pub fn compiled_modules() -> Vec<String> { modules::manifests().into_iter().map(|m|m.id).collect() }
 
@@ -74,12 +90,21 @@ pub fn categories_json() -> Value {
 /// Инструменты ядра: плагин не может их подменить.
 pub const CORE_TOOLS: &[&str] = &[
     "smart_home", "play_music", "music_control", "alice_command", "recall_conversation", "edit_memory",
-    "switch_profile", "review_current_wake",
+    // Старое имя остаётся зарезервированным для запросов из уже открытых сессий.
+    "switch_profile", "review_current_wake", "not_for_me",
     "home_assistant", "xiaomi_home", "smart_life",
 ];
 
 pub fn valid_tool_name(n: &str) -> bool {
     (1..=64).contains(&n.len()) && n.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-') && !CORE_TOOLS.contains(&n)
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SettingColumn {
+    pub key: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub label: String,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -91,12 +116,318 @@ pub struct Setting {
     pub kind: String,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub hint: String,
+    /// Optional per-model descriptions for a shared Realtime profile field.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub model_hints: BTreeMap<String, String>,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub section: String,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub options: Vec<String>,
+    /// Подписи вариантов select: значение из `options` остаётся прежним.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub option_labels: BTreeMap<String, String>,
+    /// Откуда панель берёт варианты для `text`: `wake_profiles`, `assistant_profiles` или `time`.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub options_source: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub option_ids: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub columns: Vec<SettingColumn>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub fields: Vec<Setting>,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub add_label: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub item_label: String,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub reorder: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_items: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub default: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub min: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub step: Option<f64>,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub unit: String,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub required: bool,
+    #[serde(skip_serializing_if="Vec::is_empty", deserialize_with = "conditions")]
+    pub visible_if: Vec<Condition>,
+    #[serde(skip_serializing_if="Vec::is_empty")]
+    pub required_if: Vec<Condition>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Condition {
+    pub key: String,
+    pub one_of: Vec<String>,
+}
+
+/// `visible_if` — список условий или короткая запись `"ключ"`: показать при включённом переключателе.
+fn conditions<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<Condition>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Rules { Switch(String), List(Vec<Condition>) }
+    Ok(match Rules::deserialize(d)? {
+        Rules::Switch(key) => vec![Condition { key, one_of: vec!["true".into()] }],
+        Rules::List(rules) => rules,
+    })
+}
+
+fn matches_all(rules: &[Condition], values: &Map<String, Value>) -> bool {
+    rules.iter().all(|rule| {
+        let is = |s: &str| rule.one_of.iter().any(|v| v == s);
+        match values.get(&rule.key) {
+            Some(Value::String(s)) => is(s),
+            Some(Value::Bool(on)) => is(if *on { "true" } else { "false" }),
+            None | Some(Value::Null) => is("false"), // переключатель ещё не трогали
+            _ => false,
+        }
+    })
+}
+
+fn validate_candidate(fields: &[Setting], values: &Map<String, Value>) -> Result<(), String> {
+    for s in fields {
+        // Keep legacy required fields as readiness hints, including explicit key removal.
+        let required = (s.required && !s.visible_if.is_empty())
+            || (!s.required_if.is_empty() && matches_all(&s.required_if, values));
+        if required && matches_all(&s.visible_if, values)
+            && values.get(&s.key).is_none_or(|v| match v {
+                Value::Null => true,
+                Value::String(text) => text.trim().is_empty(),
+                Value::Array(rows) => rows.is_empty(),
+                _ => false,
+            }) {
+            return Err(format!("Заполните поле «{}»", setting_title(s)));
+        }
+    }
+    Ok(())
+}
+
+const MAX_SETTING_DEPTH: usize = 3;
+const MAX_COLLECTION_ITEMS: usize = 200;
+const MAX_COLLECTION_BYTES: usize = 256 * 1024;
+const MAX_TEXT_SETTING_BYTES: usize = 64 * 1024;
+
+fn valid_setting_key(key: &str) -> bool {
+    (1..=64).contains(&key.len())
+        && key
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-' | b'.'))
+}
+
+fn is_collection_kind(kind: &str) -> bool {
+    matches!(kind, "table" | "repeater" | "sequence")
+}
+
+fn validate_settings(fields: &[Setting], depth: usize) -> Result<(), String> {
+    if depth > MAX_SETTING_DEPTH {
+        return Err(format!(
+            "settings: глубина вложенности полей не должна превышать {MAX_SETTING_DEPTH}"
+        ));
+    }
+    let mut seen = std::collections::HashSet::new();
+    for (index, s) in fields.iter().enumerate() {
+        if !valid_setting_key(&s.key) {
+            return Err(format!("settings: некорректный ключ поля «{}»", s.key));
+        }
+        if depth != 0 && !s.model_hints.is_empty() {
+            return Err("model_hints доступен только для полей профиля Realtime".into());
+        }
+        for rules in [&s.visible_if, &s.required_if] {
+            if rules.len()>3 { return Err("Слишком много условий".into()); }
+            for (i,rule) in rules.iter().enumerate() {
+                let controller = fields[..index].iter().find(|f| f.key == rule.key);
+                if depth!=0 || rules[..i].iter().any(|r| r.key==rule.key)
+                    || !(1..=16).contains(&rule.one_of.len())
+                    || !controller.is_some_and(|f| match f.kind.as_str() {
+                        "bool" => rule.one_of.iter().all(|v| v == "true" || v == "false"),
+                        "select" => f.default.as_ref().and_then(Value::as_str).is_some_and(|d| f.options.iter().any(|o| o == d))
+                            && rule.one_of.iter().all(|v| f.options.contains(v)),
+                        _ => false,
+                    }) {
+                    return Err("Условие должно ссылаться на предыдущий переключатель или на варианты предыдущего поля select с default".into());
+                }
+            }
+        }
+        if !seen.insert(s.key.as_str()) {
+            return Err(format!("settings: повторяющийся ключ «{}»", s.key));
+        }
+        match s.kind.as_str() {
+            "" | "text" | "bool" | "number" | "textarea" => {}
+            "password" => {
+                if depth > 0 {
+                    return Err(format!(
+                        "settings: «{}»: поле password внутри списка не поддерживается",
+                        s.key
+                    ));
+                }
+            }
+            "select" => {}
+            "range" => {
+                if let Some(lo) = s.min
+                    && !lo.is_finite()
+                {
+                    return Err(format!("settings: «{}»: некорректный min", s.key));
+                }
+                if let Some(hi) = s.max
+                    && !hi.is_finite()
+                {
+                    return Err(format!("settings: «{}»: некорректный max", s.key));
+                }
+                if let (Some(lo), Some(hi)) = (s.min, s.max)
+                    && hi <= lo
+                {
+                    return Err(format!("settings: «{}»: max должен быть больше min", s.key));
+                }
+                if let Some(st) = s.step
+                    && (!st.is_finite() || st <= 0.0)
+                {
+                    return Err(format!("settings: «{}»: step должен быть > 0", s.key));
+                }
+            }
+            kind if is_collection_kind(kind) => {
+                if depth >= MAX_SETTING_DEPTH {
+                    return Err(format!(
+                        "settings: «{}»: глубина вложенности полей не должна превышать {MAX_SETTING_DEPTH}",
+                        s.key
+                    ));
+                }
+                if s.fields.is_empty() {
+                    return Err(format!("settings: «{}» должен объявлять fields", s.key));
+                }
+                if s.max_items == Some(0) {
+                    return Err(format!("settings: «{}»: max_items должен быть > 0", s.key));
+                }
+                for col in &s.columns {
+                    if !s.fields.iter().any(|f| f.key == col.key) {
+                        return Err(format!(
+                            "settings: «{}»: колонка «{}» не найдена в fields",
+                            s.key, col.key
+                        ));
+                    }
+                }
+                validate_settings(&s.fields, depth + 1)?;
+            }
+            other => {
+                return Err(format!("settings: «{}»: неизвестный тип «{other}»", s.key));
+            }
+        }
+        if let Some(default) = &s.default
+            && is_collection_kind(&s.kind)
+        {
+            validate_setting_value(s, default, depth)?;
+        }
+    }
+    Ok(())
+}
+
+fn setting_title(s: &Setting) -> &str {
+    if s.label.trim().is_empty() { &s.key } else { &s.label }
+}
+
+fn validate_setting_value(s: &Setting, v: &Value, depth: usize) -> Result<Value, String> {
+    if depth > MAX_SETTING_DEPTH {
+        return Err(format!(
+            "«{}»: превышена глубина вложенности",
+            setting_title(s)
+        ));
+    }
+    match s.kind.as_str() {
+        "select" => {
+            if !s.options.is_empty()
+                && !s.options.iter().any(|o| Some(o.as_str()) == v.as_str())
+            {
+                return Err(format!("«{}»: нет такого варианта", setting_title(s)));
+            }
+            Ok(v.clone())
+        }
+        "bool" => v
+            .as_bool()
+            .map(Value::Bool)
+            .ok_or_else(|| format!("«{}»: ожидается логическое значение", setting_title(s))),
+        "number" => {
+            if v.is_null() || v.as_f64().is_some_and(f64::is_finite) {
+                Ok(v.clone())
+            } else {
+                Err(format!("«{}»: ожидается число", setting_title(s)))
+            }
+        }
+        "range" => {
+            let num = v
+                .as_f64()
+                .filter(|n| n.is_finite())
+                .ok_or_else(|| format!("«{}»: ожидается число", setting_title(s)))?;
+            let mut clamped = num;
+            if let Some(lo) = s.min {
+                clamped = clamped.max(lo);
+            }
+            if let Some(hi) = s.max {
+                clamped = clamped.min(hi);
+            }
+            if clamped.fract() == 0.0 {
+                Ok(json!(clamped as i64))
+            } else {
+                Ok(json!(clamped))
+            }
+        }
+        kind if is_collection_kind(kind) => {
+            let Some(arr) = v.as_array() else {
+                return Err(format!("«{}»: ожидается массив записей", setting_title(s)));
+            };
+            let cap = s.max_items.unwrap_or(MAX_COLLECTION_ITEMS).min(MAX_COLLECTION_ITEMS);
+            if arr.len() > cap {
+                return Err(format!(
+                    "«{}»: слишком много записей (максимум {cap})",
+                    setting_title(s)
+                ));
+            }
+            let mut rows = Vec::with_capacity(arr.len());
+            for row in arr {
+                let Some(map) = row.as_object() else {
+                    return Err(format!(
+                        "«{}»: каждая запись должна быть объектом",
+                        setting_title(s)
+                    ));
+                };
+                let mut out = map.clone();
+                for sub in &s.fields {
+                    if let Some(sub_val) = map.get(&sub.key) {
+                        out.insert(sub.key.clone(), validate_setting_value(sub, sub_val, depth + 1)?);
+                    }
+                }
+                rows.push(Value::Object(out));
+            }
+            let normalized = Value::Array(rows);
+            if serde_json::to_vec(&normalized)
+                .map_or(true, |b| b.len() > MAX_COLLECTION_BYTES)
+            {
+                return Err(format!(
+                    "«{}»: превышен предельный размер списка настроек",
+                    setting_title(s)
+                ));
+            }
+            Ok(normalized)
+        }
+        "" | "text" | "textarea" => {
+            if v.is_null() {
+                return Ok(Value::String(String::new()));
+            }
+            let Some(text) = v.as_str() else {
+                return Err(format!("«{}»: ожидается строка", setting_title(s)));
+            };
+            if text.len() > MAX_TEXT_SETTING_BYTES {
+                return Err(format!("«{}»: слишком длинный текст", setting_title(s)));
+            }
+            Ok(Value::String(text.to_owned()))
+        }
+        _ => Ok(v.clone()),
+    }
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -137,16 +468,26 @@ pub struct Manifest {
     pub category: String,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub provides: Vec<String>,
+    /// Что добавляет плагин (`types.rs`): по этому полю фильтрует каталог.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub types: Vec<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub settings: Vec<Setting>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub realtime: Option<realtime::Catalogue>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub actions: Vec<card::CardAction>,
+    #[serde(skip_serializing_if = "Vec::is_empty", deserialize_with = "crate::settings::by_tree")]
+    pub widgets: Vec<widget::WidgetSpec>,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub min_core: String,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub reboot_on_update: bool,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub pages: Vec<Page>,
+    /// Плагин сам дополняет страницу своих настроек: варианты, подсказки, значения.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub live_page: bool,
     /// Права Lua-плагина (что ему можно): network, say, tools, commands…
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub permissions: Vec<String>,
@@ -159,6 +500,78 @@ pub struct Manifest {
     pub tls_roots: Vec<String>,
 }
 
+/// Сколько удаление ждёт, пока плагин приберёт за собой: зависший плагин всё равно удалится.
+const UNINSTALL_WAIT: Duration = Duration::from_secs(6);
+/// Сколько сетевые плагины ждут сеть после включения. Дальше запускаются как есть.
+const NETWORK_WAIT: Duration = Duration::from_secs(60);
+
+/// Lua не отличает пустой список от пустого объекта: `required = {}` приходит как `{}`. Gemini из-за
+/// одного такого инструмента отклоняет весь разговор («value at top-level must be a list»), поэтому
+/// схемы плагинов приводим в порядок до отправки.
+fn tidy_schema(schema: &mut Value) {
+    let Some(map) = schema.as_object_mut() else { return };
+    map.retain(|key, value| match key.as_str() {
+        "required" => value.is_array(),
+        "enum" | "anyOf" | "oneOf" | "allOf" | "prefixItems" => value.as_array().is_some_and(|list| !list.is_empty()),
+        _ => true,
+    });
+    for (key, value) in map.iter_mut() {
+        match key.as_str() {
+            "properties" | "$defs" | "definitions" | "patternProperties" => {
+                if !value.is_object() {
+                    *value = json!({});
+                }
+                value.as_object_mut().into_iter().flat_map(|m| m.values_mut()).for_each(tidy_schema);
+            }
+            "anyOf" | "oneOf" | "allOf" | "prefixItems" => {
+                value.as_array_mut().into_iter().flatten().for_each(tidy_schema);
+            }
+            "items" | "additionalProperties" | "not" => tidy_schema(value),
+            _ => {}
+        }
+    }
+}
+
+/// Своя иконка плагина (#146) не больше этого.
+pub const ICON_MAX: usize = 16 * 1024;
+
+/// `icon` указывает на свой SVG в корне пакета: `имя.svg` (латиница, цифры, `-`, `_`).
+pub fn icon_file(icon: &str) -> bool {
+    icon.strip_suffix(".svg").is_some_and(|stem| {
+        (1..=32).contains(&stem.len()) && stem.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
+    })
+}
+
+/// SVG без активного содержимого: без скриптов, обработчиков событий, вложенного HTML и внешних ссылок.
+pub fn safe_svg(bytes: &[u8]) -> bool {
+    let Ok(text) = std::str::from_utf8(bytes) else { return false };
+    let low = text.to_ascii_lowercase();
+    let head = low.trim_start_matches('\u{feff}').trim_start();
+    if !(head.starts_with("<svg") || head.starts_with("<?xml")) || !low.contains("<svg") {
+        return false;
+    }
+    const BANNED: &[&str] = &[
+        "<script", "javascript:", "<foreignobject", "<iframe", "<object", "<embed", "<!entity", "<!doctype",
+        "href=\"http", "href='http", "href=\"//", "href='//", "url(http", "url(//", "url(\"http", "url('http", "@import",
+    ];
+    if BANNED.iter().any(|b| low.contains(b)) {
+        return false;
+    }
+    // Обработчики событий: on<буквы>= после пробела.
+    let b = low.as_bytes();
+    for i in 1..b.len().saturating_sub(2) {
+        if b[i - 1].is_ascii_whitespace() && b[i] == b'o' && b[i + 1] == b'n' {
+            let rest = &b[i + 2..];
+            let letters = rest.iter().take_while(|c| c.is_ascii_lowercase()).count();
+            let after = rest[letters..].iter().find(|c| !c.is_ascii_whitespace());
+            if letters > 0 && after == Some(&b'=') {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 /// Корни, которые плагин может запросить в tls_roots.
 pub const TLS_ROOTS: &[&str] = &["russian_trusted"];
 
@@ -166,7 +579,98 @@ fn is_zero(v: &i64) -> bool {
     *v == 0
 }
 
+/// Разбирает CIDR-правило `addr/prefix` (IPv4 или IPv6). None — не CIDR или синтаксис неверен.
+fn parse_cidr(rule: &str) -> Option<(IpAddr, u8)> {
+    let (addr, prefix) = rule.split_once('/')?;
+    if addr.is_empty() || prefix.is_empty() || !prefix.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let addr: IpAddr = addr.parse().ok()?;
+    let prefix: u8 = prefix.parse().ok()?;
+    let bits = match addr {
+        IpAddr::V4(_) => 32,
+        IpAddr::V6(_) => 128,
+    };
+    (prefix <= bits).then_some((addr, prefix))
+}
+
+/// ip попадает в network/prefix; ручная маска, без зависимостей. Семейства не смешиваются.
+fn ip_in_cidr(ip: IpAddr, network: IpAddr, prefix: u8) -> bool {
+    match (ip, network) {
+        (IpAddr::V4(ip), IpAddr::V4(net)) => {
+            let mask = if prefix == 0 { 0 } else { u32::MAX << (32 - prefix) };
+            (u32::from(ip) & mask) == (u32::from(net) & mask)
+        }
+        (IpAddr::V6(ip), IpAddr::V6(net)) => {
+            let mask = if prefix == 0 { 0 } else { u128::MAX << (128 - prefix) };
+            (u128::from(ip) & mask) == (u128::from(net) & mask)
+        }
+        _ => false,
+    }
+}
+
+enum NetworkRule {
+    Host(String),
+    Origin(String),
+    Suffix(String),
+    Cidr(IpAddr, u8),
+}
+
+// Parse rules in exactly the same way when loading a manifest and checking a request.
+fn network_rule(raw: &str) -> Option<NetworkRule> {
+    let rule = raw.trim().to_ascii_lowercase();
+    if rule.is_empty() || rule.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return None;
+    }
+    if let Some((addr, prefix)) = parse_cidr(&rule) {
+        return Some(NetworkRule::Cidr(addr, prefix));
+    }
+    if let Some((scheme, authority)) = rule.split_once("://") {
+        if !matches!(scheme, "http" | "https") || authority.is_empty()
+            || authority.contains(['/', '\\', '@', '#', '?', '*', '%']) || authority.ends_with(':')
+        {
+            return None;
+        }
+        let url = reqwest::Url::parse(&rule).ok()?;
+        return Some(NetworkRule::Origin(url.origin().ascii_serialization()));
+    }
+    let suffix = rule.strip_prefix("*.");
+    let host = suffix.unwrap_or(&rule);
+    if host.is_empty() || host.contains(['/', '\\', '@', '#', '?', '*', '%']) {
+        return None;
+    }
+    if host.contains(':') && !(host.starts_with('[') && host.ends_with(']')) {
+        return None;
+    }
+    let url = reqwest::Url::parse(&format!("https://{host}")).ok()?;
+    let canonical = url.host_str()?;
+    if canonical.split('.').any(|label| label.is_empty()) {
+        return None;
+    }
+    if suffix.is_some() {
+        canonical.parse::<IpAddr>().is_err().then(|| NetworkRule::Suffix(format!(".{canonical}")))
+    } else {
+        Some(NetworkRule::Host(canonical.into()))
+    }
+}
+
+pub(crate) fn permitted_host(host: &str, origin: &str, allowed: &[String]) -> bool {
+    let host = host.to_ascii_lowercase();
+    let ip = host.trim_matches(['[', ']']).parse::<IpAddr>().ok();
+    allowed.iter().filter_map(|raw| network_rule(raw)).any(|rule| match rule {
+        NetworkRule::Host(name) => name == host,
+        NetworkRule::Origin(name) => name.eq_ignore_ascii_case(origin),
+        NetworkRule::Suffix(suffix) => ip.is_none() && host.ends_with(&suffix),
+        NetworkRule::Cidr(network, prefix) => ip.is_some_and(|x| ip_in_cidr(x, network, prefix)),
+    })
+}
+
 impl Manifest {
+    fn supports_streaming_stt(&self) -> bool {
+        self.kind == "rust" && self.api == 2 && self.provides("stt")
+            && self.provides(jarvis_plugin_sdk::streaming_stt::CAPABILITY)
+    }
+
     pub fn provides(&self, cap: &str) -> bool {
         self.provides.iter().any(|c| c == cap)
     }
@@ -177,6 +681,9 @@ impl Manifest {
             return Err("id плагина: латиница в нижнем регистре, цифры и дефис, 2–32 символа".into());
         }
         card::validate(&self.actions)?;
+        widget::validate(&self.widgets)?;
+        validate_settings(&self.settings, 0)?;
+        self.validate_realtime()?;
         if self.name.trim().is_empty() {
             return Err("у плагина нет name".into());
         }
@@ -204,6 +711,7 @@ impl Manifest {
             let ids: Vec<_> = CATEGORIES.iter().map(|c| c.0).collect();
             return Err(format!("category плагина — одна из: {}", ids.join(", ")));
         }
+        self.validate_types()?;
         let official_rust_ok = self.kind == "rust"
             && (modules::official_rust(&self.id) || modules::official_lua_service(&self.id))
             && self.provides == [self.id.clone()];
@@ -216,21 +724,37 @@ impl Manifest {
         {
             return Err("Для этого подключения требуется официальный плагин".into());
         }
+        if self.icon.ends_with(".svg") && !icon_file(&self.icon) {
+            return Err("icon: имя встроенной иконки или свой файл вида icon.svg в корне пакета".into());
+        }
         if self.main.is_empty() || self.main.contains("..") || self.main.starts_with('/') || self.main.contains('\\') {
             return Err("main плагина — имя файла внутри архива".into());
         }
         if self.kind == "rust" && (!cfg!(target_os = "linux") || self.arch != arch()
-            || self.api != PLUGIN_API || self.main.contains('/')
+            || !(1..=PLUGIN_API).contains(&self.api) || self.main.contains('/')
             || matches!(self.main.as_str(), "data" | "data.json" | "plugin.json" | ".")
             || !self.main.bytes().all(|c| c.is_ascii_alphanumeric() || b"-_.".contains(&c)))
         {
-            return Err("Для Rust-пакета нужны подходящая архитектура, api: 1 и имя бинарника в корне ZIP".into());
+            return Err("Для Rust-пакета нужны подходящая архитектура, api: 1 или 2 и имя бинарника в корне ZIP".into());
+        }
+        if self.provides(jarvis_plugin_sdk::streaming_stt::CAPABILITY)
+            && !self.supports_streaming_stt()
+        {
+            return Err("Для stt_stream нужен Rust-плагин с API 2 и поддержкой stt".into());
+        }
+        if self.provides("realtime")
+            && (self.kind != "rust" || self.api != 2 || crate::plugin_voice::RESERVED.contains(&self.id.as_str()))
+        {
+            return Err("Realtime-провайдер — Rust-плагин с api: 2 и собственным id".into());
         }
         if self.kind == "module" && (self.id != self.main || self.provides != [self.main.clone()]) {
             return Err("Манифест встроенного модуля должен указывать его собственные id, main и provides".into());
         }
         if let Some(root) = self.tls_roots.iter().find(|r| !TLS_ROOTS.contains(&r.as_str())) {
             return Err(format!("tls_roots: неизвестный корень «{root}», доступен только russian_trusted"));
+        }
+        if let Some(rule) = self.network_allow.iter().find(|r| network_rule(r.as_str()).is_none()) {
+            return Err(format!("network_allow: некорректное правило «{rule}» — нужен хост, origin, *.домен или CIDR"));
         }
         if self.api > PLUGIN_API {
             return Err(format!("плагин написан под API {}, а этот Джарвис знает {PLUGIN_API} — обновите Джарвиса", self.api));
@@ -262,6 +786,10 @@ pub fn newer(a: &str, b: &str) -> bool {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PluginState {
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub dialog_prompt_allowed: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub dialog_start_allowed: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub wake_access: Option<wake_access::Grant>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -272,13 +800,22 @@ pub struct PluginState {
     pub source: String,
     pub official: bool,
     pub installed_at: String,
+    /// Ночью ставить новые версии этого плагина сообщества. Официальные обновляет общая настройка.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub auto_update: bool,
+    /// Что решить владельцу: новая версия просит больше доступа.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub access_note: String,
+    /// Статус проверки целостности установленного пакета: "official", "sha256sums", "github_digest", "none".
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub verified: String,
     #[serde(skip_serializing_if = "Map::is_empty")]
     pub settings: Map<String, Value>,
 }
 
 impl Default for PluginState {
     fn default() -> Self {
-        PluginState { approved_prefixes: Vec::new(), wake_access: None, removed: false, enabled: true, source: "file".into(), official: false, installed_at: now_rfc3339(), settings: Map::new() }
+        PluginState { dialog_prompt_allowed: false, dialog_start_allowed: false, approved_prefixes: Vec::new(), wake_access: None, removed: false, enabled: true, source: "file".into(), official: false, installed_at: now_rfc3339(), auto_update: false, access_note: String::new(), verified: String::new(), settings: Map::new() }
     }
 }
 
@@ -315,14 +852,33 @@ fn parse_command_value(value: Value) -> CommandOutcome {
     }
 }
 
+#[cfg(feature = "lua")]
+type StationDiagnostics = dyn Fn(&str, Option<&str>, Option<u32>) -> Result<Value, &'static str> + Send + Sync;
+
 /// Что ядро даёт плагинам.
 pub struct Hooks {
-    pub network: Box<dyn Fn() -> Value + Send + Sync>,
+    #[cfg(feature = "lua")]
+    pub station_diagnostics: Box<StationDiagnostics>,
+    pub network: Box<dyn Fn(&str) -> Value + Send + Sync>,
     /// Сервисы ядра для плагина: (id, method, params) → ответ.
     pub request: Box<dyn Fn(String, String, Value) -> BoxFut<Result<Value, String>> + Send + Sync>,
     /// Событие плагина; "exit" — процесс завершился.
     pub event: Box<dyn Fn(&Manifest, &str, Value) + Send + Sync>,
     pub say: Box<dyn Fn(String) + Send + Sync>,
+    /// `dialog.announce` и `dialog.cancel_announcement`.
+    pub announce: Box<dyn Fn(Value) -> BoxFut<Result<Value, String>> + Send + Sync>,
+    /// Послушать ответ на объявление плагина (id). `false`: сейчас нельзя.
+    pub listen: Box<dyn Fn(&str) -> Result<bool, String> + Send + Sync>,
+    /// Один запрос к модели активного ассистента: инструкция, текст.
+    pub rephrase: crate::memory::Summarizer,
+    /// Закончить текущий разговор с ассистентом (`true`: сразу). false, если разговора нет.
+    pub dialog_close: Box<dyn Fn(&str, bool) -> bool + Send + Sync>,
+    /// Сыграть звук из плагина. Ошибка — почему сейчас нельзя.
+    pub sound: Box<dyn Fn(&str, Vec<u8>) -> Result<(), &'static str> + Send + Sync>,
+    /// Идёт ли сейчас разговор с ассистентом.
+    pub dialog_active: Box<dyn Fn() -> bool + Send + Sync>,
+    /// Начать разговор с первой реплики плагина (id, текст, необязательные инструкции). При отказе вернуть причину.
+    pub dialog_start: Box<dyn Fn(&str, &str, Option<&str>) -> Result<(), &'static str> + Send + Sync>,
     pub alice: Box<dyn Fn(String, bool) -> BoxFut<bool> + Send + Sync>,
     pub info: Box<dyn Fn() -> Value + Send + Sync>,
     pub ask: Box<dyn Fn(String, String, bool) -> BoxFut<Result<String, String>> + Send + Sync>,
@@ -332,10 +888,19 @@ pub struct Hooks {
 impl Default for Hooks {
     fn default() -> Self {
         Hooks {
-            network: Box::new(|| json!({})),
+            #[cfg(feature = "lua")]
+            station_diagnostics: Box::new(|_, _, _| Err("Диагностика станции недоступна")),
+            network: Box::new(|_| json!({})),
             request: Box::new(|_, _, _| Box::pin(async { Err("метод ядра недоступен".to_string()) })),
             event: Box::new(|_, _, _| {}),
             say: Box::new(|_| {}),
+            announce: Box::new(|_| Box::pin(async { Err("Озвучка недоступна".into()) })),
+            listen: Box::new(|_| Ok(false)),
+            rephrase: Arc::new(|_, _| Box::pin(async { Err("Модель недоступна".into()) })),
+            dialog_close: Box::new(|_, _| false),
+            sound: Box::new(|_, _| Err("busy")),
+            dialog_active: Box::new(|| false),
+            dialog_start: Box::new(|_, _, _| Err("unavailable")),
             alice: Box::new(|_, _| Box::pin(async { false })),
             info: Box::new(|| json!({})),
             ask: Box::new(|_, _, _| Box::pin(async { Err("Запросы к ассистенту недоступны".to_string()) })),
@@ -366,15 +931,38 @@ impl Runtime {
             Runtime::Lua(n) => n.tools(),
         }
     }
-    pub async fn call_tool(&self, name: &str, args: &str) -> Option<String> {
+    pub async fn call_tool(&self, name: &str, args: &str, speaker: Option<&crate::bio::SpeakerMatch>, turn: Option<&crate::session::UserTurnSnapshot>) -> Option<String> {
         match self {
             Runtime::Builtin(_) | Runtime::Official(_) => None,
-            Runtime::Process(n) => n.call_tool(name, args).await,
+            Runtime::Process(n) => n.call_tool(name, args, speaker, turn).await,
             #[cfg(feature = "native-plugins")]
             Runtime::Native(n) => n.call_tool(name, args).await,
             #[cfg(feature = "lua")]
-            Runtime::Lua(n) => n.call_tool(name, args).await,
+            Runtime::Lua(n) => n.call_tool(name, args, speaker).await,
         }
+    }
+    /// Инструмент со структурным ответом для другого плагина. `ctx`: `{caller, request_id}`.
+    /// None — у этого исполнителя такого инструмента нет.
+    pub async fn call_tool_value(
+        &self,
+        name: &str,
+        args: Value,
+        ctx: Value,
+        timeout: Duration,
+    ) -> Option<Result<Value, bridge::CallError>> {
+        if !self.tools().iter().any(|t| t["name"] == name) {
+            return None;
+        }
+        let params = json!({"name": name, "arguments": args.clone(), "caller": ctx["caller"], "request_id": ctx["request_id"]});
+        let out = match self {
+            Runtime::Builtin(_) | Runtime::Official(_) => return None,
+            Runtime::Process(n) => n.request("tool", params, timeout).await,
+            #[cfg(feature = "native-plugins")]
+            Runtime::Native(n) => n.request("tool", params, timeout).await,
+            #[cfg(feature = "lua")]
+            Runtime::Lua(n) => n.call_tool_ctx(name, args, ctx, timeout).await,
+        };
+        Some(out.map_err(bridge::CallError::from_runtime))
     }
     pub async fn command_outcome(&self, text: &str) -> CommandOutcome {
         match self {
@@ -399,10 +987,19 @@ impl Runtime {
     }
     /// Как command_outcome, плюс `state` из ответа: музыкальный плагин сообщает, что включил сам (#58).
     pub async fn command_outcome_state(&self, text: &str) -> (CommandOutcome, Option<Value>) {
+        self.command_outcome_state_with_speaker(text, None).await
+    }
+    pub async fn command_outcome_state_with_speaker(
+        &self,
+        text: &str,
+        speaker: Option<&crate::bio::SpeakerMatch>,
+    ) -> (CommandOutcome, Option<Value>) {
         let raw = match self {
             Runtime::Process(n) => n.request("command", command_text(text).into(), Duration::from_secs(2)).await.ok(),
             #[cfg(feature = "native-plugins")]
             Runtime::Native(n) => n.request("command", command_text(text).into(), Duration::from_secs(2)).await.ok(),
+            #[cfg(feature = "lua")]
+            Runtime::Lua(n) => return (n.command_outcome_with_speaker(text, speaker).await, None),
             _ => return (self.command_outcome(text).await, None),
         };
         match raw {
@@ -415,7 +1012,8 @@ impl Runtime {
     }
     pub fn configure(&self, settings: Map<String, Value>) {
         match self {
-            Runtime::Builtin(_) | Runtime::Official(_) => {},
+            Runtime::Builtin(_) => {},
+            Runtime::Official(n) => n.configure(settings),
             Runtime::Process(n) => n.configure(settings),
             #[cfg(feature = "native-plugins")]
             Runtime::Native(n) => n.configure(settings),
@@ -455,6 +1053,15 @@ impl Runtime {
             Runtime::Lua(n) => n.stop().await,
         }
     }
+    /// Сказать плагину, что его сейчас удалят. Старые Rust-плагины (`api: 1`) этого вызова не знают.
+    pub async fn uninstall(&self, api: i64) -> Result<(), String> {
+        match self {
+            Self::Process(n) if api >= 2 => n.request("uninstall", Value::Null, UNINSTALL_WAIT).await.map(|_| ()),
+            #[cfg(feature = "lua")]
+            Self::Lua(n) => n.uninstall().await.map(|_| ()),
+            _ => Ok(()),
+        }
+    }
     pub async fn request(&self, method:&str, params:Value, timeout:Duration)->Result<Value,String> {
         match self {
             Self::Builtin(b)=>b.request(method,params,timeout).await,
@@ -474,6 +1081,37 @@ impl Runtime {
             }
             #[cfg(feature="lua")]
             Self::Lua(_)=>Err("Lua-плагин не является провайдером подключения".into()),
+        }
+    }
+    /// Речь Gemini по мере готовности. Умеет только встроенный провайдер.
+    pub async fn speak(&self, params: Value, timeout: Duration, sound: impl FnMut(Vec<u8>) + Send) -> Result<(), String> {
+        match self {
+            Self::Builtin(b) => b.speak(params, timeout, sound).await,
+            _ => Err("Провайдер не отдаёт речь потоком".into()),
+        }
+    }
+    /// Потоковый запрос к встроенному LLM-провайдеру; для внешних процессов/Lua работает как обычный `request`.
+    pub async fn request_stream(
+        &self,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+        on_delta: tokio::sync::mpsc::UnboundedSender<String>,
+    ) -> Result<Value, String> {
+        match self {
+            Self::Builtin(b) => b.request_stream(method, params, timeout, on_delta).await,
+            _ => self.request(method, params, timeout).await,
+        }
+    }
+    /// Потоковый TTS-ответ (PCM 24 кГц) для встроенных провайдеров (`openai`, `elevenlabs`).
+    pub async fn tts_stream(
+        &self,
+        params: Value,
+        timeout: Duration,
+    ) -> Result<Option<(reqwest::Response, usize)>, String> {
+        match self {
+            Self::Builtin(b) => b.tts_stream(params, timeout).await,
+            _ => Ok(None),
         }
     }
     pub async fn notify(&self, method:&str, params:Value)->Result<(),String> {
@@ -562,6 +1200,8 @@ pub struct MusicProvider {
     pub name: String,
     pub runtime: Runtime,
     pub pushes_state: bool,
+    /// Обязательные настройки (вход, токен) заполнены.
+    pub ready: bool,
 }
 
 pub struct Plugin {
@@ -582,11 +1222,50 @@ pub struct Host {
     pub hooks: Hooks,
     pub inner: Mutex<Inner>,
     install_lock: tokio::sync::Mutex<()>,
+    /// Архив, который ждёт согласия владельца: его SHA-256, чей он и статус проверки целостности.
+    waiting: Mutex<Option<(String, (String, String), Option<access::Integrity>)>>,
     pub catalog: catalog::Cache,
     wake_training_cached: AtomicBool,
     pub(crate) wake_access_active: AtomicBool,
     self_weak: std::sync::OnceLock<std::sync::Weak<Host>>,
     builtins: Mutex<BTreeMap<String, Arc<builtin::Builtin>>>,
+    tts_clients: Mutex<BTreeMap<String, (Value, reqwest::Client)>>,
+    tts_stream_plugins: Mutex<std::collections::BTreeSet<String>>,
+    yandex_accounts: Mutex<Option<Value>>,
+    /// Плагин VPN запустился или остановился: адрес туннеля уже другой.
+    pub(crate) vpn_changed: tokio::sync::Notify,
+}
+
+/// Открытый потоковый HTTP-ответ TTS-плагина (PCM или WAV).
+pub struct PluginTtsStream {
+    pub response: reqwest::Response,
+    pub rate: usize,
+    pub format: crate::tts_stream::PcmFormat,
+}
+
+/// Ошибка открытия потокового TTS-запроса от плагина.
+pub enum PluginTtsOpenError {
+    /// Сервер ответил HTTP-ошибкой до начала звука (плагин может переключить ключ/модель через fallback).
+    HttpStatus { status: u16, message: String },
+    /// Сетевая, политическая (`network_allow`) или форматная ошибка.
+    Other(String),
+}
+
+impl PluginTtsOpenError {
+    pub fn into_message(self) -> String {
+        match self {
+            Self::HttpStatus { message, .. } | Self::Other(message) => message,
+        }
+    }
+}
+
+/// Аккаунты Яндекс Музыки, как их видит плагин.
+pub enum YandexAccounts {
+    Known(Value),
+    /// Плагин занят (например, грузит трек), а список ещё ни разу не приходил.
+    Busy,
+    /// Плагина нет или его версия хранит один вход в настройках.
+    Single,
 }
 
 pub fn arch() -> &'static str {
@@ -626,14 +1305,43 @@ impl Host {
             hooks,
             inner: Mutex::default(),
             install_lock: tokio::sync::Mutex::new(()),
+            waiting: Mutex::default(),
             catalog: catalog::Cache::default(),
             wake_training_cached: AtomicBool::new(false),
             wake_access_active: AtomicBool::new(false),
             self_weak: std::sync::OnceLock::new(),
             builtins: Mutex::default(),
+            tts_clients: Mutex::default(),
+            tts_stream_plugins: Mutex::default(),
+            yandex_accounts: Mutex::default(),
+            vpn_changed: tokio::sync::Notify::new(),
         });
         let _ = host.self_weak.set(Arc::downgrade(&host));
         host
+    }
+
+    /// Lua-плагин выполняет запросы по одному. Пока он занят, отдаём прошлый список —
+    /// панель и начало разговора не ждут загрузку трека.
+    pub async fn yandex_accounts(&self, wait: Duration) -> YandexAccounts {
+        let Some(plugin) = self.music_provider("yandex-music") else { return YandexAccounts::Single };
+        let request = plugin.runtime.request("music", json!({"op": "accounts_list", "args": {}}), Duration::from_secs(10));
+        match tokio::time::timeout(wait, request).await {
+            Ok(Ok(reply)) if reply["value"]["accounts"].is_array() => {
+                let list = reply["value"].clone();
+                *self.yandex_accounts.lock().unwrap() = Some(list.clone());
+                YandexAccounts::Known(list)
+            }
+            Ok(Err(error)) if error.contains("занят") => self.last_yandex_accounts(),
+            Err(_) => self.last_yandex_accounts(),
+            Ok(_) => {
+                *self.yandex_accounts.lock().unwrap() = None;
+                YandexAccounts::Single
+            }
+        }
+    }
+
+    pub(super) fn last_yandex_accounts(&self) -> YandexAccounts {
+        self.yandex_accounts.lock().unwrap().clone().map_or(YandexAccounts::Busy, YandexAccounts::Known)
     }
 
     fn builtin_provider(&self, id: &str) -> Result<Runtime, String> {
@@ -669,9 +1377,17 @@ impl Host {
         self.data_dir.join("plugins.json")
     }
 
+    /// Записать состояние плагинов ещё раз: ключи на диске станут открытыми или зашифрованными, смотря что сейчас нужно.
+    pub fn resave(&self) {
+        self.save(&self.inner.lock().unwrap());
+    }
+
     pub fn save(&self, inner: &Inner) {
-        if let Ok(b) = serde_json::to_vec_pretty(&inner.state) {
-            let _ = crate::settings::write_atomic(&self.state_path(), &b, 0o600);
+        let result = serde_json::to_value(&inner.state)
+            .map_err(std::io::Error::other)
+            .and_then(|value| crate::secrets::write_encrypted(&self.data_dir, &self.state_path(), &value, false));
+        if let Err(error) = result {
+            log::warn!("плагины: не удалось сохранить {}: {error}", self.state_path().display());
         }
     }
 
@@ -681,8 +1397,134 @@ impl Host {
 
     /// Прочитать установленные плагины и запустить включённые.
     pub async fn load(self: &Arc<Self>) {
+        for id in self.scan_clean().await {
+            self.start(&id).await;
+        }
+    }
+
+    /// То же при включении колонки. Wi-Fi и часы появляются позже ядра, и плагины, которые сразу идут в
+    /// интернет, падали с ошибкой или просили войти заново (#211). Такие запускаем, когда появится сеть.
+    pub async fn load_at_boot(self: &Arc<Self>) {
+        let mut waiting = vec![];
+        for id in self.scan_clean().await {
+            if !crate::net::ready() && self.needs_network(&id) {
+                if let Some(p) = self.inner.lock().unwrap().plugins.get_mut(&id) {
+                    p.err = "запустится, когда появится сеть".into();
+                }
+                waiting.push(id);
+            } else {
+                self.start(&id).await;
+            }
+        }
+        if waiting.is_empty() {
+            return;
+        }
+        log::info!("плагины: ждут сеть: {}", waiting.join(", "));
+        let host = self.clone();
+        tokio::spawn(async move {
+            let started = std::time::Instant::now();
+            while !crate::net::ready() && started.elapsed() < NETWORK_WAIT {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+            let _operation = host.install_lock.lock().await;
+            for id in waiting {
+                // Пока ждали, плагин могли выключить, удалить или включить руками.
+                if host.fallen().contains(&id) {
+                    host.start(&id).await;
+                }
+            }
+        });
+    }
+
+    async fn scan_clean(self: &Arc<Self>) -> Vec<String> {
+        let _operation = self.install_lock.lock().await; // установка пользуется теми же временными папками
+        self.sweep_packages();
+        self.scan()
+    }
+
+    fn needs_network(&self, id: &str) -> bool {
+        self.inner.lock().unwrap().plugins.get(id).is_some_and(|p| p.manifest.permissions.iter().any(|x| x == "network"))
+    }
+
+    /// Стереть всё, что плагин хранит вне своей папки.
+    fn forget_data(&self, id: &str) -> std::io::Result<()> {
+        let _lock = STORE_LOCK.lock().unwrap();
+        let data = self.data_dir.join("plugins-data");
+        for name in [format!("{id}.json"), format!("{id}.json.tmp")] {
+            match std::fs::remove_file(data.join(name)) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    /// Убрать следы оборванной установки: недокачанные архивы и временные папки. Обновление, прерванное
+    /// между переименованиями, сначала довести обратно: пакет остался в `.old`, его данные могли уехать в `.tmp`.
+    fn sweep_packages(&self) {
+        let dir = self.dir();
+        let entries: Vec<_> = std::fs::read_dir(&dir).map(|r| r.flatten().collect()).unwrap_or_default();
+        for entry in &entries {
+            let name = entry.file_name().to_string_lossy().to_string();
+            let Some(id) = name.strip_suffix(".old").filter(|id| valid_id(id)) else { continue };
+            let (old, dst) = (entry.path(), dir.join(id));
+            if dst.exists() || read_manifest(&old).is_err() {
+                continue;
+            }
+            for data in ["data.json", "data"] {
+                let staged = dir.join(format!("{id}.tmp")).join(data);
+                if staged.exists() && !old.join(data).exists() {
+                    let _ = std::fs::rename(staged, old.join(data));
+                }
+            }
+            match std::fs::rename(&old, &dst) {
+                Ok(()) => log::info!("плагины: {id}: обновление было прервано, вернул прежнюю версию"),
+                Err(e) => log::warn!("плагины: {id}: не вернул прежнюю версию: {e}"),
+            }
+        }
+        for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            let path = entry.path();
+            if name.ends_with(".dl.zip") {
+                let _ = std::fs::remove_file(path);
+            } else if let Some(id) = name.strip_suffix(".tmp") {
+                // не вернувшейся прежней версии её данные ещё нужны
+                if dir.join(id).exists() || !dir.join(format!("{id}.old")).exists() {
+                    let _ = std::fs::remove_dir_all(path);
+                }
+            } else if let Some(id) = name.strip_suffix(".old") {
+                // без рабочей папки это единственная копия: не трогаем
+                if dir.join(id).exists() {
+                    let _ = std::fs::remove_dir_all(path);
+                }
+            }
+        }
+    }
+
+    /// Хранилища плагинов, которых больше нет: прежние версии не стирали их при удалении.
+    fn sweep_data(&self, keep: impl Fn(&str) -> bool) {
+        let _lock = STORE_LOCK.lock().unwrap();
+        for entry in std::fs::read_dir(self.data_dir.join("plugins-data")).into_iter().flatten().flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            let Some(id) = name.strip_suffix(".json").or_else(|| name.strip_suffix(".json.tmp")) else { continue };
+            if valid_id(id) && !keep(id) {
+                log::info!("плагины: {id}: удаляю данные удалённого плагина");
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+    }
+
+    /// Прочитать установленные плагины; вернуть те, что пора запустить.
+    fn scan(self: &Arc<Self>) -> Vec<String> {
         let state: BTreeMap<String, Option<PluginState>> =
-            std::fs::read(self.state_path()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+            crate::secrets::read_decrypted_migrating(&self.data_dir, &self.state_path())
+                .and_then(|value| serde_json::from_value(value).ok())
+                .unwrap_or_default();
+        for entry in std::fs::read_dir(self.data_dir.join("plugins-data")).into_iter().flatten().flatten() {
+            if entry.path().extension().is_some_and(|ext| ext == "json") {
+                crate::secrets::migrate_file_if_plaintext(&self.data_dir, &entry.path());
+            }
+        }
         let builtins = modules::manifests();
         let mut to_start = vec![];
         {
@@ -691,19 +1533,22 @@ impl Host {
                 if let Some(mut st) = st {
                     if st.official
                         && st.source != "core"
-                        && !st.source.eq_ignore_ascii_case(crate::DEFAULT_REPO)
+                        && !st.source.eq_ignore_ascii_case(crate::PLUGINS_REPO)
                     {
                         log::info!(
                             "плагины: {id}: обновляю официальный источник {} -> {}",
                             st.source,
-                            crate::DEFAULT_REPO
+                            crate::PLUGINS_REPO
                         );
-                        st.source = crate::DEFAULT_REPO.into();
+                        st.source = crate::PLUGINS_REPO.into();
                     }
                     g.state.insert(id, st);
                 }
             }
-            let mut dirs: Vec<_> = std::fs::read_dir(self.dir()).map(|r| r.flatten().collect()).unwrap_or_default();
+            let listed = std::fs::read_dir(self.dir());
+            // без списка папок нельзя судить, какие плагины удалены
+            let readable = listed.as_ref().map_or_else(|e| e.kind() == std::io::ErrorKind::NotFound, |_| true);
+            let mut dirs: Vec<_> = listed.map(|r| r.flatten().collect()).unwrap_or_default();
             dirs.sort_by_key(|e| e.file_name());
             for e in dirs {
                 let name = e.file_name().to_string_lossy().to_string();
@@ -777,12 +1622,15 @@ impl Host {
                     g.state.remove(&id);
                 }
             }
+            if readable {
+                self.sweep_data(|id| {
+                    g.plugins.contains_key(id) || pending_restore.contains(id) || self.dir().join(format!("{id}.old")).exists()
+                });
+            }
             self.save(&g);
             self.sync_wake_training(&g);
         }
-        for id in to_start {
-            self.start(&id).await;
-        }
+        to_start
     }
 
     pub async fn start(self: &Arc<Self>, id: &str) {
@@ -797,15 +1645,21 @@ impl Host {
             let settings = g.settings_of(id);
             (m, dir, settings)
         };
+        let mut initial = None;
         let res: Result<Runtime, String> = match m.kind.as_str() {
             "rust" if modules::built_in(&m.id) => {
                 if self.official(id) {
-                    official::Official::start(m.clone(), &dir, Arc::downgrade(self)).await.map(Runtime::Official)
+                    official::Official::start(m.clone(), &dir, Arc::downgrade(self), settings).await.map(Runtime::Official)
                 } else {
                     Err("Это имя зарезервировано для официального плагина".into())
                 }
             }
-            "rust" => process::Process::start(&m, &dir, Arc::downgrade(self), (self.hooks.info)(), settings).await.map(Runtime::Process),
+            "rust" => {
+                if m.api == process::RPC_API as i64 {
+                    initial = Some(settings.clone());
+                }
+                process::Process::start(&m, &dir, Arc::downgrade(self), (self.hooks.info)(), settings).await.map(Runtime::Process)
+            }
             "module" => {
                 #[cfg(feature = "native-plugins")]
                 let custom = native_addon::entries().find(|(manifest, _)| manifest.id == id).map(|(_, entry)| entry);
@@ -813,10 +1667,10 @@ impl Host {
                 if let Some(entry) = custom {
                     native_addon::Native::start(entry, &m, self, id, dir, settings).map(|n| Runtime::Native(Arc::new(n)))
                 } else {
-                    Err("?????????? ????? ?? ???????????? ????????".into())
+                    Err("Эта сборка не включает встроенный модуль".into())
                 }
                 #[cfg(not(feature = "native-plugins"))]
-                Err("?????????? ????? ?? ???????????? ????????".into())
+                Err("Эта сборка не включает встроенный модуль".into())
             },
             #[cfg(feature = "lua")]
             "lua" if modules::official_lua_service(&m.id) && !self.official(id) => {
@@ -829,6 +1683,16 @@ impl Host {
             k => Err(format!("неизвестный вид плагина {k}")),
         };
         let mut g = self.inner.lock().unwrap();
+        // Settings can change during init, including a start deferred until the
+        // network is ready. Queue configure before publishing the RPC peer.
+        if let (Ok(Runtime::Process(process)), Some(initial)) = (&res, initial)
+            && g.plugins.contains_key(id)
+        {
+            let current = g.settings_of(id);
+            if current != initial {
+                process.configure(current);
+            }
+        }
         let Some(p) = g.plugins.get_mut(id) else { return };
         match res {
             Ok(rt) => {
@@ -844,28 +1708,70 @@ impl Host {
             }
         }
         self.sync_wake_training(&g);
+        if m.provides("vpn") {
+            self.vpn_changed.notify_one();
+        }
+    }
+
+    /// Ночное обслуживание: поднять включённые, но не работающие плагины и убрать недокачанные архивы.
+    /// Возвращает поднятые и так и не поднявшиеся.
+    pub async fn night_care(self: &Arc<Self>) -> (Vec<String>, Vec<String>) {
+        let _operation = self.install_lock.lock().await;
+        for entry in std::fs::read_dir(self.dir()).into_iter().flatten().flatten() {
+            if entry.file_name().to_string_lossy().ends_with(".dl.zip") {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+        let (mut revived, mut dead) = (Vec::new(), Vec::new());
+        for id in self.fallen() {
+            self.stop(&id).await;
+            self.start(&id).await;
+            if self.fallen().contains(&id) { dead.push(id) } else { revived.push(id) }
+        }
+        (revived, dead)
+    }
+
+    /// Включённые плагины, которые должны работать, но не работают.
+    fn fallen(&self) -> Vec<String> {
+        let g = self.inner.lock().unwrap();
+        g.plugins
+            .iter()
+            .filter(|(id, p)| {
+                g.state.get(*id).is_some_and(|s| s.enabled)
+                    && !p.manifest.needs_newer_core()
+                    && !p.err.starts_with("плагин повреждён")
+                    && !p.rt.as_ref().is_some_and(Runtime::running)
+            })
+            .map(|(id, _)| id.clone())
+            .collect()
     }
 
     pub async fn stop(&self, id: &str) {
-        let (rt, music_manifest) = {
+        let (rt, music_manifest, vpn) = {
             let mut g = self.inner.lock().unwrap();
+            let vpn = g.plugins.get(id).is_some_and(|p| p.manifest.provides("vpn"));
             let (rt, music_manifest) = match g.plugins.get_mut(id) {
                 Some(p) => {
                     let rt = p.rt.take();
-                    let mm = (p.manifest.provides("music") || p.manifest.provides("youtube"))
+                    let mm = (p.manifest.provides("music") || p.manifest.provides("youtube") || (p.manifest.id == "spotify" && p.manifest.provides("spotify")))
                         .then(|| p.manifest.clone());
                     (rt, mm)
                 }
                 None => (None, None),
             };
             self.sync_wake_training(&g);
-            (rt, music_manifest)
+            (rt, music_manifest, vpn)
         };
         if let Some(rt) = rt {
             rt.stop().await;
             if let Some(manifest) = music_manifest {
                 (self.hooks.event)(&manifest, "exit", Value::Null);
             }
+        }
+        self.tts_clients.lock().unwrap().remove(id);
+        self.tts_stream_plugins.lock().unwrap().remove(id);
+        if vpn {
+            self.vpn_changed.notify_one();
         }
     }
 
@@ -889,11 +1795,36 @@ impl Host {
         for rt in builtins {
             rt.stop().await;
         }
+        self.tts_clients.lock().unwrap().clear();
+        self.tts_stream_plugins.lock().unwrap().clear();
     }
 
     /// Запущенные плагины по алфавиту id (при одинаковых именах инструментов побеждает первый).
     pub fn running(&self) -> Vec<Runtime> {
         self.inner.lock().unwrap().plugins.values().filter_map(|p| p.rt.clone()).collect()
+    }
+
+    // Scenarios must never fall through to a different plugin or the assistant.
+    fn scenario_target(p: &Plugin) -> Option<&Runtime> {
+        let commands = p.manifest.provides("commands")
+            || p.manifest.permissions.iter().any(|perm| perm == "commands");
+        p.rt.as_ref().filter(|rt| commands && rt.running())
+    }
+
+    pub fn scenario_targets(&self) -> Vec<Value> {
+        self.inner.lock().unwrap().plugins.iter()
+            .filter(|(_, p)| Self::scenario_target(p).is_some())
+            .map(|(id, p)| json!({"id": id, "name": p.manifest.name})).collect()
+    }
+
+    pub async fn scenario_command(&self, id: &str, text: &str) -> Result<Option<Value>, String> {
+        let rt = self.inner.lock().unwrap().plugins.get(id)
+            .and_then(Self::scenario_target).cloned()
+            .ok_or_else(|| format!("Плагин {id} выключен или не поддерживает команды"))?;
+        match rt.command_outcome_state(text).await {
+            (CommandOutcome::Handled(_), state) => Ok(state),
+            _ => Err(format!("Плагин {id} не принял команду")),
+        }
     }
 
     pub fn wake_training(&self) -> bool {
@@ -918,16 +1849,97 @@ impl Host {
             .is_some_and(Runtime::supports_tts)
     }
 
-    pub fn text_plugins(&self) -> Vec<Value> {
+    /// Своя SVG-иконка установленного плагина, если она есть и безопасна.
+    pub fn icon_svg(&self, id: &str) -> Option<Vec<u8>> {
+        let (dir, icon) = {
+            let g = self.inner.lock().unwrap();
+            let p = g.plugins.get(id)?;
+            (p.dir.clone(), p.manifest.icon.clone())
+        };
+        if !icon_file(&icon) {
+            return None;
+        }
+        let path = dir.join(&icon);
+        let meta = std::fs::symlink_metadata(&path).ok()?;
+        if !meta.is_file() || meta.len() > ICON_MAX as u64 {
+            return None;
+        }
+        let bytes = std::fs::read(&path).ok()?;
+        safe_svg(&bytes).then_some(bytes)
+    }
+
+    /// Запущенный плагин-провайдер Realtime (#137).
+    pub fn realtime_provider(&self, id: &str) -> Result<Runtime, String> {
+        let g = self.inner.lock().unwrap();
+        let p = g.plugins.get(id).ok_or_else(|| format!("Плагин «{id}» не установлен"))?;
+        if !p.manifest.provides("realtime") {
+            return Err(format!("Плагин «{}» не умеет Realtime", p.manifest.name));
+        }
+        p.rt.clone()
+            .filter(Runtime::running)
+            .ok_or_else(|| format!("Включите плагин «{}» в «Плагинах»", p.manifest.name))
+    }
+
+    pub fn supports_realtime(&self, id: &str) -> bool {
+        self.realtime_provider(id).is_ok()
+    }
+
+    /// Установленные Realtime-провайдеры для выбора движка (и выключенные: профиль их помнит).
+    pub fn realtime_plugins(&self) -> Vec<Value> {
         let installed = self.inner.lock().unwrap();
-        installed.plugins.values().filter(|plugin| plugin.rt.as_ref().is_some_and(Runtime::supports_chat))
-            .map(|plugin| json!({"id": plugin.manifest.id, "name": plugin.manifest.name})).collect()
+        installed.plugins.values().filter(|plugin| plugin.manifest.provides("realtime"))
+            .map(|plugin| json!({
+                "id": plugin.manifest.id,
+                "name": plugin.manifest.name,
+                "running": plugin.rt.as_ref().is_some_and(Runtime::running),
+                "catalogue": installed.state.get(&plugin.manifest.id).and_then(|st| plugin.manifest.catalogue(&st.settings)),
+            }))
+            .collect()
+    }
+
+    pub fn text_plugins(&self) -> Vec<Value> {
+        self.provider_plugins(Runtime::supports_chat, "model")
     }
 
     pub fn stt_plugins(&self) -> Vec<Value> {
-        let installed = self.inner.lock().unwrap();
-        installed.plugins.values().filter(|plugin| plugin.rt.as_ref().is_some_and(Runtime::supports_stt))
-            .map(|plugin| json!({"id": plugin.manifest.id, "name": plugin.manifest.name})).collect()
+        self.provider_plugins(Runtime::supports_stt, "stt_model")
+    }
+
+    /// Плагины-провайдеры для выпадающих списков в профиле. Если в манифесте есть select-настройка
+    /// с ключом `model_key` (`model` для LLM, `stt_model` для STT), её варианты отдаются панели
+    /// как `models` и `default` (сохранённое значение, иначе из манифеста) — панель рисует список.
+    fn provider_plugins(&self, supports: fn(&Runtime) -> bool, model_key: &str) -> Vec<Value> {
+        let mut inner = self.inner.lock().unwrap();
+        let rows: Vec<(String, String)> = inner
+            .plugins
+            .values()
+            .filter(|plugin| plugin.rt.as_ref().is_some_and(supports))
+            .map(|plugin| (plugin.manifest.id.clone(), plugin.manifest.name.clone()))
+            .collect();
+        let mut out = Vec::with_capacity(rows.len());
+        for (id, name) in rows {
+            let mut item = json!({"id": id, "name": name});
+            let field = inner
+                .plugins
+                .get(&id)
+                .and_then(|p| p.manifest.settings.iter().find(|s| {
+                    s.key == model_key && s.kind == "select" && !s.options.is_empty()
+                }))
+                .cloned();
+            if let Some(field) = field {
+                let saved = inner.settings_of(&id).get(model_key).and_then(Value::as_str).map(str::to_owned);
+                let default = saved
+                    .filter(|v| field.options.iter().any(|o| o == v))
+                    .or_else(|| field.default.as_ref().and_then(Value::as_str)
+                        .filter(|v| field.options.iter().any(|o| o == v))
+                        .map(str::to_owned))
+                    .unwrap_or_else(|| field.options[0].clone());
+                item["models"] = json!(field.options);
+                item["default"] = json!(default);
+            }
+            out.push(item);
+        }
+        out
     }
 
     pub fn tts_plugins(&self) -> Vec<Value> {
@@ -947,11 +1959,20 @@ impl Host {
                 if !runtime.supports_music(&plugin.manifest) {
                     return None;
                 }
+                let saved = installed.state.get(&plugin.manifest.id).map(|s| &s.settings);
+                let ready = plugin.manifest.settings.iter().filter(|s| s.required).all(|s| {
+                    saved.and_then(|v| v.get(&s.key)).or(s.default.as_ref()).is_some_and(|v| match v {
+                        Value::Null => false,
+                        Value::String(text) => !text.trim().is_empty(),
+                        _ => true,
+                    })
+                });
                 Some(MusicProvider {
                     id: plugin.manifest.id.clone(),
                     name: plugin.manifest.name.clone(),
                     runtime: runtime.clone(),
                     pushes_state: runtime.pushes_music_state(),
+                    ready,
                 })
             })
             .collect();
@@ -989,6 +2010,24 @@ impl Host {
         result.map_err(|error| clip(&error, 300))
     }
 
+    pub(crate) fn supports_streaming_stt(&self, id: &str) -> bool {
+        self.inner.lock().is_ok_and(|installed| {
+            installed.plugins.get(id).is_some_and(|plugin| plugin.manifest.supports_streaming_stt())
+        })
+    }
+
+    pub(crate) fn stt_stream_peer(&self, id: &str) -> Option<process::Connection> {
+        let installed = self.inner.lock().ok()?;
+        let plugin = installed.plugins.get(id)?;
+        if !plugin.manifest.supports_streaming_stt() {
+            return None;
+        }
+        match plugin.rt.as_ref()? {
+            Runtime::Process(process) if process.supports_stt() => process.stream_connection(),
+            _ => None,
+        }
+    }
+
     pub async fn plugin_stt(&self, id: &str, request: Value) -> Result<Value, String> {
         let runtime = {
             let installed = self.inner.lock().unwrap();
@@ -1023,6 +2062,203 @@ impl Host {
             _ => return Err("Плагин не поддерживает озвучку".into()),
         };
         result.map_err(|error| clip(&error, 300))
+    }
+
+    /// Подтвердил ли загруженный TTS-плагин поддержку потокового контракта `stream`.
+    pub fn plugin_supports_tts_stream(&self, id: &str) -> bool {
+        self.tts_stream_plugins.lock().unwrap().contains(id)
+    }
+
+    /// Запомнить, что TTS-плагин `id` поддерживает потоковый контракт `stream` (сбрасывается при перезапуске/удалении плагина).
+    pub fn mark_plugin_tts_stream(&self, id: &str) {
+        self.tts_stream_plugins.lock().unwrap().insert(id.to_owned());
+    }
+
+    /// Открывает потоковый HTTP-запрос TTS по дескриптору `{ url, method?, headers?, body? | body_base64?, rate?, format?, timeout_ms? }`,
+    /// который вернул TTS-плагин. Строго проверяет права `network`, `network_allow`, редиректы и маршрут VPN.
+    pub async fn open_plugin_tts_stream(&self, id: &str, spec: &Value) -> Result<PluginTtsStream, PluginTtsOpenError> {
+        let (allowed, tls_roots) = {
+            let installed = self.inner.lock().unwrap();
+            let plugin = installed
+                .plugins
+                .get(id)
+                .ok_or_else(|| PluginTtsOpenError::Other(format!("Плагин озвучки «{id}» не найден")))?;
+            if !plugin.manifest.permissions.iter().any(|p| p == "network") {
+                return Err(PluginTtsOpenError::Other("У плагина нет права network для потокового TTS".into()));
+            }
+            (plugin.manifest.network_allow.clone(), plugin.manifest.tls_roots.clone())
+        };
+        let url_str = spec["url"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| PluginTtsOpenError::Other("Потоковый TTS: не указан url".into()))?;
+        let mut url = reqwest::Url::parse(url_str)
+            .map_err(|_| PluginTtsOpenError::Other("Потоковый TTS: неверный url".into()))?;
+        let url_ok = |u: &reqwest::Url| -> bool {
+            matches!(u.scheme(), "http" | "https")
+                && u.username().is_empty()
+                && u.password().is_none()
+                && u.host_str().is_some_and(|h| permitted_host(h, &u.origin().ascii_serialization(), &allowed))
+        };
+        if !url_ok(&url) {
+            return Err(PluginTtsOpenError::Other("Потоковый TTS: домен не разрешён в network_allow".into()));
+        }
+        let method_str = spec["method"].as_str().unwrap_or("POST");
+        let method = reqwest::Method::from_bytes(method_str.as_bytes())
+            .map_err(|_| PluginTtsOpenError::Other("Потоковый TTS: неверный HTTP метод".into()))?;
+        if !matches!(method, reqwest::Method::POST | reqwest::Method::GET) {
+            return Err(PluginTtsOpenError::Other("Потоковый TTS поддерживает только GET и POST".into()));
+        }
+        let rate = spec["rate"].as_u64().unwrap_or(24000) as usize;
+        if !matches!(rate, 16000 | 24000 | 48000) {
+            return Err(PluginTtsOpenError::Other("Потоковый TTS: неверная частота rate".into()));
+        }
+        let format = crate::tts_stream::PcmFormat::parse(spec["format"].as_str())
+            .map_err(PluginTtsOpenError::Other)?;
+        let req_timeout = Duration::from_millis(
+            spec["timeout_ms"].as_u64().unwrap_or(20_000).clamp(1_000, 30_000),
+        );
+        let raw_body: Vec<u8> = if let Some(b) = spec.get("body").filter(|v| !v.is_null()) {
+            let s = b
+                .as_str()
+                .ok_or_else(|| PluginTtsOpenError::Other("Потоковый TTS: body должен быть строкой".into()))?;
+            if s.len() > 1024 * 1024 {
+                return Err(PluginTtsOpenError::Other("Потоковый TTS: body больше 1 МБ".into()));
+            }
+            s.as_bytes().to_vec()
+        } else if let Some(b) = spec.get("body_base64").filter(|v| !v.is_null()) {
+            use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
+            let s = b
+                .as_str()
+                .ok_or_else(|| PluginTtsOpenError::Other("Потоковый TTS: body_base64 должен быть строкой".into()))?;
+            let bytes = B64
+                .decode(s)
+                .map_err(|_| PluginTtsOpenError::Other("Потоковый TTS: неверный body_base64".into()))?;
+            if bytes.len() > 1024 * 1024 {
+                return Err(PluginTtsOpenError::Other("Потоковый TTS: body_base64 больше 1 МБ".into()));
+            }
+            bytes
+        } else {
+            Vec::new()
+        };
+        let headers: BTreeMap<String, String> = spec
+            .get("headers")
+            .filter(|v| !v.is_null())
+            .map(|v| serde_json::from_value(v.clone()))
+            .transpose()
+            .map_err(|_| PluginTtsOpenError::Other("Потоковый TTS: неверные headers".into()))?
+            .unwrap_or_default();
+
+        let route = (self.hooks.network)(id);
+        if let Some(error) = route["error"].as_str().filter(|s| !s.is_empty()) {
+            return Err(PluginTtsOpenError::Other(error.to_owned()));
+        }
+        let client = self
+            .plugin_tts_http_client(id, &route, &tls_roots)
+            .map_err(PluginTtsOpenError::Other)?;
+
+        for _ in 0..4 {
+            let mut req = client.request(method.clone(), url.clone());
+            for (k, v) in &headers {
+                if k.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0)
+                    || v.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0)
+                {
+                    return Err(PluginTtsOpenError::Other("Потоковый TTS: недопустимый символ в заголовке".into()));
+                }
+                req = req.header(k.as_str(), v.as_str());
+            }
+            if !raw_body.is_empty() {
+                req = req.body(raw_body.clone());
+            }
+            let response = match tokio::time::timeout(req_timeout, req.send()).await {
+                Ok(Ok(r)) => r,
+                Ok(Err(e)) => {
+                    self.tts_clients.lock().unwrap().remove(id);
+                    return Err(PluginTtsOpenError::Other(format!(
+                        "Потоковый TTS ({id}): {}",
+                        crate::net::short(&e)
+                    )));
+                }
+                Err(_) => {
+                    self.tts_clients.lock().unwrap().remove(id);
+                    return Err(PluginTtsOpenError::Other(format!(
+                        "Потоковый TTS ({id}): сервис не ответил вовремя"
+                    )));
+                }
+            };
+            if response.status().is_redirection()
+                && let Some(loc) = response.headers().get(reqwest::header::LOCATION).and_then(|v| v.to_str().ok())
+            {
+                let next = url
+                    .join(loc)
+                    .map_err(|_| PluginTtsOpenError::Other("Потоковый TTS: неверный redirect".into()))?;
+                if !url_ok(&next) {
+                    return Err(PluginTtsOpenError::Other("Потоковый TTS: redirect вне network_allow".into()));
+                }
+                if url.scheme() == "https" && next.scheme() != "https" {
+                    return Err(PluginTtsOpenError::Other("Потоковый TTS: небезопасный HTTP redirect".into()));
+                }
+                if next.origin() != url.origin() && !headers.is_empty() {
+                    return Err(PluginTtsOpenError::Other("Потоковый TTS: redirect с заголовками на другой домен".into()));
+                }
+                url = next;
+                continue;
+            }
+            let status = response.status();
+            if !status.is_success() {
+                return Err(PluginTtsOpenError::HttpStatus {
+                    status: status.as_u16(),
+                    message: format!("Потоковый TTS ({id}): HTTP {}", status.as_u16()),
+                });
+            }
+            return Ok(PluginTtsStream { response, rate, format });
+        }
+        Err(PluginTtsOpenError::Other("Потоковый TTS: слишком много redirect".into()))
+    }
+
+    fn plugin_tts_http_client(&self, id: &str, route: &Value, tls_roots: &[String]) -> Result<reqwest::Client, String> {
+        let mut g = self.tts_clients.lock().unwrap();
+        if let Some((prev, client)) = g.get(id)
+            && prev == route
+        {
+            return Ok(client.clone());
+        }
+        let mut builder = reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(Duration::from_secs(8))
+            .pool_idle_timeout(Duration::from_secs(90))
+            .pool_max_idle_per_host(2)
+            .tcp_keepalive(Duration::from_secs(20))
+            .http2_keep_alive_interval(Some(Duration::from_secs(15)))
+            .http2_keep_alive_timeout(Duration::from_secs(8))
+            .http2_keep_alive_while_idle(true);
+        for name in tls_roots {
+            match name.as_str() {
+                "russian_trusted" => {
+                    const RUSSIAN_TRUSTED_ROOT: &[u8] = include_bytes!("../../certs/russian_trusted_root_ca.pem");
+                    let cert = reqwest::Certificate::from_pem(RUSSIAN_TRUSTED_ROOT).map_err(|e| e.to_string())?;
+                    builder = builder.add_root_certificate(cert);
+                }
+                other => return Err(format!("неизвестный корень сертификатов «{other}»")),
+            }
+        }
+        if let Some(socks) = route["socks"].as_str() {
+            let address: std::net::SocketAddr = socks.parse().map_err(|_| "неверный SOCKS VPN".to_string())?;
+            let user = route["user"].as_str().unwrap_or("");
+            let pass = route["pass"].as_str().unwrap_or("");
+            if !address.ip().is_loopback() || address.port() == 0 {
+                return Err("неверный SOCKS VPN".into());
+            }
+            builder = builder.proxy(
+                reqwest::Proxy::all(format!("socks5h://{socks}"))
+                    .map_err(|e| e.to_string())?
+                    .basic_auth(user, pass),
+            );
+        }
+        let client = builder.build().map_err(|e| e.to_string())?;
+        g.insert(id.to_owned(), (route.clone(), client.clone()));
+        Ok(client)
     }
 
     pub async fn plugin_tts_voices(&self, id: &str) -> Result<Value, String> {
@@ -1070,7 +2306,8 @@ impl Host {
         let mut seen = std::collections::HashSet::new();
         let mut out = vec![];
         for rt in running {
-            for t in rt.tools() {
+            for mut t in rt.tools() {
+                tidy_schema(&mut t["parameters"]);
                 let name = t.get("name").and_then(Value::as_str).unwrap_or("").to_string();
                 if !name.is_empty() && seen.insert(name) {
                     out.push(t);
@@ -1081,8 +2318,16 @@ impl Host {
     }
 
     pub async fn call_tool(&self, name: &str, args: &str) -> Option<String> {
+        self.call_tool_by(name, args, None, None).await
+    }
+
+    /// `speaker` — кто попросил, если голос узнан. `turn` — реплика, из-за которой модель позвала инструмент.
+    pub async fn call_tool_by(
+        &self, name: &str, args: &str,
+        speaker: Option<&crate::bio::SpeakerMatch>, turn: Option<&crate::session::UserTurnSnapshot>,
+    ) -> Option<String> {
         for rt in self.running() {
-            if let Some(r) = rt.call_tool(name, args).await {
+            if let Some(r) = rt.call_tool(name, args, speaker, turn).await {
                 return Some(r);
             }
         }
@@ -1108,6 +2353,15 @@ impl Host {
         text: &str,
         skip_id: Option<&str>,
     ) -> (CommandOutcome, Option<(String, Option<Value>)>) {
+        self.command_outcome_detail_with_speaker(text, skip_id, None).await
+    }
+
+    pub async fn command_outcome_detail_with_speaker(
+        &self,
+        text: &str,
+        skip_id: Option<&str>,
+        speaker: Option<&crate::bio::SpeakerMatch>,
+    ) -> (CommandOutcome, Option<(String, Option<Value>)>) {
         let running: Vec<(String, Runtime)> = {
             let g = self.inner.lock().unwrap();
             g.plugins
@@ -1117,8 +2371,16 @@ impl Host {
         };
         let mut passthrough = false;
         for (id, rt) in running {
-            match rt.command_outcome_state(text).await {
-                (CommandOutcome::Handled(a), state) => return (CommandOutcome::Handled(a), Some((id, state))),
+            let request = if id == "weather" {
+                crate::fastcmd::home_weather(text).unwrap_or(text)
+            } else { text };
+            match rt.command_outcome_state_with_speaker(request, speaker).await {
+                (CommandOutcome::Handled(a), state) => {
+                    if id == "weather" {
+                        crate::led::show_weather_text(&a);
+                    }
+                    return (CommandOutcome::Handled(a), Some((id, state)));
+                }
                 (CommandOutcome::Passthrough, _) => passthrough = true,
                 (CommandOutcome::None, _) => {}
             }
@@ -1128,6 +2390,15 @@ impl Host {
         } else {
             (CommandOutcome::None, None)
         }
+    }
+
+    pub(crate) fn dialog_recipient(&self, source: &str) -> Option<Runtime> {
+        let id = source.strip_prefix("plugin:")?;
+        if !self.dialog_listen_allowed(id) { return None; }
+        let inner = self.inner.lock().unwrap();
+        let p = inner.plugins.get(id)?;
+        if !p.manifest.provides("dialog_answer") { return None; }
+        Self::scenario_target(p).filter(|rt| matches!(rt, Runtime::Process(_))).cloned()
     }
 
     /// Разослать событие жизненного цикла диалога всем запущенным подписчикам без блокировки.
@@ -1196,6 +2467,9 @@ impl Host {
             let st = g.state_mut(id);
             let was = st.enabled;
             st.enabled = on;
+            if on {
+                st.access_note.clear(); // владелец посмотрел и решил
+            }
             self.save(&g);
             self.sync_wake_training(&g);
             was
@@ -1220,32 +2494,89 @@ impl Host {
             let mut g = self.inner.lock().unwrap();
             let Some(p) = g.plugins.get(id) else { return Err("нет такого плагина".into()) };
             let defs = p.manifest.settings.clone();
-            let st = g.state_mut(id);
+            let catalogue = p.manifest.realtime.clone();
+            if catalogue.as_ref().is_some_and(|c| input.keys().any(|key| c.owns(key))) {
+                return Err("Настройки разговора находятся в профиле ассистента".into());
+            }
+            let conditional = defs.iter().any(|s| !s.visible_if.is_empty() || !s.required_if.is_empty());
+            let mut updates = Vec::new();
             for s in &defs {
                 let Some(v) = input.get(&s.key) else { continue };
                 if s.kind == "password" {
+                    if conditional && !v.is_null() && v.as_str().is_none_or(|x| x.len()>MAX_TEXT_SETTING_BYTES) {
+                        return Err("Неверный тип или размер пароля".into());
+                    }
                     if v.is_null() {
-                        st.settings.remove(&s.key);
+                        updates.push((s.key.clone(), None));
                         continue;
                     }
                     if let Some(text) = v.as_str() {
                         let trimmed = text.trim();
-                        if trimmed.is_empty() {
-                            continue;
+                        if !trimmed.is_empty() {
+                            updates.push((s.key.clone(), Some(Value::String(trimmed.to_string()))));
                         }
-                        st.settings.insert(s.key.clone(), Value::String(trimmed.to_string()));
-                        continue;
                     }
+                    continue;
+                }
+                if s.kind == "text" && s.options_source == "time" && v.as_str().and_then(crate::settings::hhmm).is_none() {
+                    return Err(format!("«{}»: укажите время в формате ЧЧ:ММ", setting_title(s)));
+                }
+                if s.kind == "text" && s.options_source == "wake_profiles" {
+                    let phrase = v.as_str().ok_or("Ожидается фраза активации")?;
+                    if !phrase.is_empty() && !crate::wake_profiles::list(&self.data_dir)
+                        .iter().any(|p| !p.id.is_empty() && p.phrase == phrase)
+                    {
+                        return Err(format!("«{}»: нет такого обученного слова", setting_title(s)));
+                    }
+                }
+                if conditional || is_collection_kind(&s.kind) {
+                    updates.push((s.key.clone(), Some(validate_setting_value(s, v, 0)?)));
+                    continue;
+                }
+                if s.kind == "range" {
+                    updates.push((s.key.clone(), Some(validate_setting_value(s, v, 0)?)));
                     continue;
                 }
                 if s.kind == "select" && !s.options.is_empty() && !s.options.iter().any(|o| Some(o.as_str()) == v.as_str()) {
                     return Err(format!("«{}»: нет такого варианта", s.label));
                 }
-                st.settings.insert(s.key.clone(), v.clone());
+                updates.push((s.key.clone(), Some(v.clone())));
+            }
+            if conditional {
+                let mut candidate = g.settings_of(id);
+                for (k, val) in &updates {
+                    if let Some(v)=val { candidate.insert(k.clone(), v.clone()); }
+                    else { candidate.remove(k); }
+                }
+                for s in &defs {
+                    if input.contains_key(&s.key) && !matches_all(&s.visible_if, &candidate) {
+                        return Err(format!("Поле «{}» сейчас скрыто", setting_title(s)));
+                    }
+                }
+                // The connection must not require fields owned by the profile.
+                for field in &defs {
+                    if !catalogue.as_ref().is_some_and(|c| c.owns(&field.key)) {
+                        validate_candidate(std::slice::from_ref(field), &candidate)?;
+                    }
+                }
+            }
+            let st = g.state_mut(id);
+            for (k, val) in updates {
+                match val {
+                    Some(v) => { st.settings.insert(k, v); }
+                    None => { st.settings.remove(&k); }
+                }
             }
             self.save(&g);
             let rt = g.plugins.get(id).and_then(|p| p.rt.clone());
-            (g.settings_of(id), rt)
+            let settings = g.settings_of(id);
+            // Enqueue in the same order as the writes. Process::configure
+            // never waits for the peer while holding the registry lock.
+            if let Some(Runtime::Process(process)) = &rt {
+                process.configure(settings);
+                return Ok(());
+            }
+            (settings, rt)
         };
         if let Some(rt) = rt {
             rt.configure(settings);
@@ -1255,13 +2586,20 @@ impl Host {
 
     pub async fn uninstall(&self, id: &str) -> Result<(), String> {
         let _operation = self.install_lock.lock().await;
-        let dir = self.inner.lock().unwrap().plugins.get(id).map(|p| p.dir.clone()).ok_or("нет такого плагина")?;
+        let (dir, rt, api) = self.inner.lock().unwrap().plugins.get(id)
+            .map(|p| (p.dir.clone(), p.rt.clone(), p.manifest.api)).ok_or("нет такого плагина")?;
+        if let Some(rt) = rt
+            && let Err(error) = rt.uninstall(api).await
+        {
+            log::info!("плагин {id}: уборка перед удалением: {}", clip(&error, 200));
+        }
         self.stop(id).await;
         for path in [dir, self.dir().join(format!("{id}.old")), self.dir().join(format!("{id}.tmp"))] {
             std::fs::remove_dir_all(path).or_else(|error| {
                 if error.kind() == std::io::ErrorKind::NotFound { Ok(()) } else { Err(error) }
             }).map_err(|error| error.to_string())?;
         }
+        self.forget_data(id).map_err(|error| error.to_string())?;
         let mut g = self.inner.lock().unwrap();
         g.plugins.remove(id);
         for state in g.state.values_mut() {
@@ -1298,6 +2636,7 @@ impl Host {
                     official: st.is_some_and(|s| s.official),
                     version: p.manifest.version.clone(),
                     enabled: st.is_some_and(|s| s.enabled),
+                    access: st.is_some_and(|s| !s.official).then(|| access::of_dir(&p.manifest, &p.dir).keys()),
                 }
             })
             .collect()
@@ -1334,10 +2673,9 @@ impl Host {
                 let req = install::InstallRequest {
                     id: p.id.clone(),
                     repo: p.source.clone(),
-                    expected_version: String::new(),
-                    update: false,
+                    ..Default::default()
                 };
-                self.install_repo(&req, || true).await.map(|_| ())
+                self.restore_repo(&req, p.access.as_deref()).await.map(|_| ())
             } else {
                 Err("нет репозитория источника".into())
             };
@@ -1385,7 +2723,12 @@ impl Host {
                         vals.insert(s.key.clone(), format!("•••{tail}").into());
                     }
                 }
-                rows.push((p.manifest.clone(), st, p.rt.clone(), p.err.clone(), p.dir.clone(), vals));
+                let mut manifest = p.manifest.clone();
+                if let Some(c) = manifest.realtime.take() {
+                    manifest.settings.retain(|f| !c.owns(&f.key));
+                    vals.retain(|k,_| !c.owns(k));
+                }
+                rows.push((manifest, st, p.rt.clone(), p.err.clone(), p.dir.clone(), vals));
             }
         }
         let mut out: Vec<Value> = rows
@@ -1393,8 +2736,18 @@ impl Host {
             .map(|(m, st, rt, err, dir, vals)| {
                 let mut v = serde_json::to_value(&m).unwrap_or(json!({}));
                 let o = v.as_object_mut().unwrap();
+                o.insert("types".into(), json!(m.plugin_types()));
                 o.insert("enabled".into(), st.enabled.into());
+                o.insert("dialog_start_allowed".into(), st.dialog_start_allowed.into());
+                o.insert("dialog_prompt_allowed".into(), st.dialog_prompt_allowed.into());
                 o.insert("running".into(), rt.as_ref().is_some_and(Runtime::running).into());
+                o.insert("auto_update".into(), st.auto_update.into());
+                if !st.access_note.is_empty() {
+                    o.insert("access_note".into(), st.access_note.into());
+                }
+                if !st.verified.is_empty() {
+                    o.insert("verified".into(), st.verified.into());
+                }
                 o.insert("official".into(), st.official.into());
                 o.insert("source".into(), st.source.into());
                 if !err.is_empty() {
@@ -1418,6 +2771,23 @@ impl Host {
         let inst: Vec<&String> = g.plugins.keys().collect();
         let on: Vec<&String> = g.plugins.keys().filter(|id| g.state.get(*id).is_some_and(|s| s.enabled)).collect();
         json!({"installed": inst, "enabled": on, "builtin": modules::EMBEDDED_VOICE_IDS})
+    }
+
+    /// Сторонние плагины с правом `network` (для индивидуальных переключателей VPN).
+    pub fn network_plugins(&self) -> Vec<(String, String)> {
+        let g = self.inner.lock().unwrap();
+        let mut out: Vec<(String, String)> = g
+            .plugins
+            .values()
+            .filter(|p| {
+                !modules::official_lua_service(&p.manifest.id)
+                    && !matches!(p.manifest.id.as_str(), "youtube" | "chatgpt" | "openai" | "gemini" | "grok" | "elevenlabs" | "homeassistant" | "xiaomi" | "smartlife" | "yandexhome")
+                    && p.manifest.permissions.iter().any(|perm| perm == "network")
+            })
+            .map(|p| (p.manifest.id.clone(), p.manifest.name.clone()))
+            .collect();
+        out.sort_by(|a, b| a.1.to_lowercase().cmp(&b.1.to_lowercase()).then_with(|| a.0.cmp(&b.0)));
+        out
     }
 
 
@@ -1452,6 +2822,43 @@ pub const SHUTDOWN_WAIT: Duration = Duration::from_secs(2);
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn empty_lua_lists_do_not_break_tool_schemas() {
+        let mut schema = json!({"type":"object","required":{},"properties":{
+            "required":{"type":"string","enum":{}},
+            "kind":{"type":"string","enum":["a","b"]},
+            "list":{"type":"array","items":{"type":"object","properties":[],"required":{}}}
+        },"anyOf":[]});
+        tidy_schema(&mut schema);
+        assert_eq!(schema, json!({"type":"object","properties":{
+            "required":{"type":"string"},
+            "kind":{"type":"string","enum":["a","b"]},
+            "list":{"type":"array","items":{"type":"object","properties":{}}}
+        }}));
+        let good = json!({"type":"object","properties":{"q":{"type":"string"}},"required":["q"],"additionalProperties":false});
+        let mut same = good.clone();
+        tidy_schema(&mut same);
+        assert_eq!(same, good);
+    }
+
+    #[test]
+    fn plugin_svg_icons_are_names_in_root_and_inert() {
+        assert!(icon_file("icon.svg") && icon_file("tree-lights_2.svg"));
+        assert!(!icon_file("../icon.svg") && !icon_file("Icon.svg") && !icon_file(".svg") && !icon_file("bolt"));
+        let ok = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 2l3 7h-6z"/></svg>"#;
+        assert!(safe_svg(ok));
+        assert!(safe_svg(b"<?xml version=\"1.0\"?>\n<svg viewBox=\"0 0 24 24\"><circle cx=\"12\" cy=\"12\" r=\"4\" fill=\"none\" stroke-width=\"1.5\"/></svg>"));
+        for bad in [
+            &b"<svg><script>alert(1)</script></svg>"[..],
+            b"<svg onload=\"alert(1)\"></svg>",
+            b"<svg><a href=\"javascript:alert(1)\">x</a></svg>",
+            b"<svg><image href=\"https://evil.example/x.png\"/></svg>",
+            b"<svg><foreignObject><div/></foreignObject></svg>",
+            b"<html><svg/></html>",
+        ] {
+            assert!(!safe_svg(bad), "{}", String::from_utf8_lossy(bad));
+        }
+    }
     use super::*;
 
     #[test]
@@ -1470,6 +2877,56 @@ mod tests {
         assert!(m.validate().unwrap_err().contains("tls_roots"));
         let parsed: Manifest = serde_json::from_value(json!({"id":"x1","tls_roots":["russian_trusted"]})).unwrap();
         assert_eq!(parsed.tls_roots, ["russian_trusted"]);
+    }
+
+    #[test]
+    fn network_allow_normalizes_ports_and_checks_extreme_prefixes() {
+        let permit = |host, rule: &str| permitted_host(host, "https://example.org", &[rule.into()]);
+        assert!(permit("example.org", "https://example.org:443"));
+        assert!(!permit("example.org", "http://example.org:80"));
+        assert!(permit("192.0.2.4", "0.0.0.0/0"));
+        assert!(!permit("example.org", "0.0.0.0/0"));
+        assert!(!permit("192.0.2.5", "192.0.2.4/32"));
+        assert!(permit("[2001:db8::4]", "::/0"));
+        assert!(permit("[2001:db8::4]", "2001:db8::4/128"));
+        assert!(!permit("[2001:db8::5]", "2001:db8::4/128"));
+        for bad in ["not*a.host", "example.org:443", "https://me@example.org",
+                    "https://example.org/../", "*.example..org", "https://*.example.org"] {
+            assert!(network_rule(bad).is_none(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn network_allow_accepts_hosts_origins_wildcards_and_cidr() {
+        let manifest = |rules: Vec<&str>| Manifest {
+            id: "demo".into(),
+            name: "Demo".into(),
+            kind: "lua".into(),
+            main: "main.lua".into(),
+            category: "fun".into(),
+            network_allow: rules.into_iter().map(Into::into).collect(),
+            ..Default::default()
+        };
+        let ok = manifest(vec![
+            "api.example.com",
+            "*.example.com",
+            "https://api.example.com:8443",
+            "10.0.0.0/8",
+            "192.168.0.0/16",
+            "fd00::/8",
+            "::1/128",
+        ]);
+        assert_eq!(ok.validate(), Ok(()));
+        for rule in ["192.168.0.0/33", "1.2.3.4/", "/24", "2001:db8::/129", "10.0.0.0/x",
+                     "*", "*.", "https://", "https://api.example.com/v1"] {
+            assert!(
+                manifest(vec![rule]).validate().unwrap_err().contains("network_allow"),
+                "{rule}"
+            );
+        }
+        assert_eq!(manifest(Vec::new()).validate(), Ok(()));
+        let parsed: Manifest = serde_json::from_value(json!({"id":"x1","network_allow":["192.168.0.0/16"]})).unwrap();
+        assert_eq!(parsed.network_allow, ["192.168.0.0/16"]);
     }
 
     #[test]
@@ -1514,7 +2971,7 @@ mod tests {
             ("plugin.json", r#"{"id":"chatgpt","name":"Old","version":"0.2.5","kind":"rust","category":"assistant","main":"plugin","api":1,"provides":["chatgpt"]}"#),
             ("plugin", "stub"),
         ]);
-        match host.install(&fake_zip, crate::DEFAULT_REPO, true).await {
+        match host.install(&fake_zip, crate::PLUGINS_REPO, true).await {
             Err(err) => assert!(err.contains("встроен"), "{err}"),
             Ok(_) => panic!("embedded provider zip must be rejected"),
         }
@@ -1577,17 +3034,254 @@ mod tests {
                 .unwrap()
                 .to_string()
         };
-        assert_eq!(src_of("yandexhome"), crate::DEFAULT_REPO);
-        assert_eq!(src_of("weather"), crate::DEFAULT_REPO);
+        assert_eq!(src_of("yandexhome"), crate::PLUGINS_REPO);
+        assert_eq!(src_of("weather"), crate::PLUGINS_REPO);
         assert_eq!(src_of("custom"), "other/repo");
 
         let saved: BTreeMap<String, PluginState> =
             serde_json::from_slice(&std::fs::read(dir.join("plugins.json")).unwrap()).unwrap();
-        assert_eq!(saved["yandexhome"].source, crate::DEFAULT_REPO);
-        assert_eq!(saved["weather"].source, crate::DEFAULT_REPO);
+        assert_eq!(saved["yandexhome"].source, crate::PLUGINS_REPO);
+        assert_eq!(saved["weather"].source, crate::PLUGINS_REPO);
         assert_eq!(saved["custom"].source, "other/repo");
 
         host.stop_all().await;
         std::fs::remove_dir_all(dir).unwrap();
     }
+
+    #[test]
+    fn table_repeater_and_sequence_manifest_validation() {
+        let mut m = Manifest {
+            id: "android-tv".into(),
+            name: "Android TV".into(),
+            kind: "lua".into(),
+            main: "main.lua".into(),
+            category: "home".into(),
+            settings: serde_json::from_value(json!([{
+                "key": "commands",
+                "label": "Команды",
+                "type": "table",
+                "reorder": true,
+                "max_items": 50,
+                "columns": [
+                    {"key": "phrase", "label": "Фраза"},
+                    {"key": "reply", "label": "Ответ"}
+                ],
+                "fields": [
+                    {"key": "phrase", "label": "Голосовая команда", "type": "text", "section": "Распознавание"},
+                    {"key": "reply", "label": "Ответ", "type": "text", "section": "Ответ"},
+                    {
+                        "key": "steps",
+                        "label": "Последовательность шагов",
+                        "type": "sequence",
+                        "section": "Действия",
+                        "reorder": true,
+                        "fields": [
+                            {"key": "kind", "label": "Тип", "type": "select", "options": ["key", "launch", "sleep"]},
+                            {"key": "arg", "label": "Параметр", "type": "text"}
+                        ]
+                    }
+                ]
+            }])).unwrap(),
+            ..Default::default()
+        };
+        assert_eq!(m.validate(), Ok(()));
+
+        // Missing fields on table is rejected.
+        let mut bad = m.clone();
+        bad.settings[0].fields.clear();
+        assert!(bad.validate().unwrap_err().contains("fields"));
+
+        // Password inside collection is rejected.
+        let mut bad_pw = m.clone();
+        bad_pw.settings[0].fields.push(Setting {
+            key: "secret".into(),
+            label: "Secret".into(),
+            kind: "password".into(),
+            ..Default::default()
+        });
+        assert!(bad_pw.validate().unwrap_err().contains("password"));
+
+        // Unknown column key is rejected.
+        let mut bad_col = m.clone();
+        bad_col.settings[0].columns.push(SettingColumn { key: "missing".into(), label: "X".into() });
+        assert!(bad_col.validate().unwrap_err().contains("колонка"));
+
+        // Exceeding nesting depth (4 levels of collections) is rejected.
+        m.settings[0].fields[2].fields.push(serde_json::from_value(json!({
+            "key": "deep1",
+            "type": "repeater",
+            "fields": [{
+                "key": "deep2",
+                "type": "repeater",
+                "fields": [{"key": "x", "type": "text"}]
+            }]
+        })).unwrap());
+        assert!(m.validate().unwrap_err().contains("глубина"));
+    }
+
+    #[tokio::test]
+    async fn table_and_sequence_settings_persist_edit_reorder_delete_with_20_rows() {
+        let dir = std::env::temp_dir().join(format!("jarvis-sdk-table-{}", crate::settings::rand_hex(6)));
+        let pdir = dir.join("plugins").join("android-tv");
+        std::fs::create_dir_all(&pdir).unwrap();
+        std::fs::write(
+            pdir.join("plugin.json"),
+            json!({
+                "id": "android-tv",
+                "name": "Android TV",
+                "version": "1.0.0",
+                "kind": "lua",
+                "main": "main.lua",
+                "category": "home",
+                "settings": [{
+                    "key": "commands",
+                    "label": "Команды",
+                    "type": "table",
+                    "reorder": true,
+                    "columns": [
+                        {"key": "phrase", "label": "Команда"},
+                        {"key": "reply", "label": "Ответ"}
+                    ],
+                    "fields": [
+                        {"key": "phrase", "label": "Фраза", "type": "text", "section": "Распознавание"},
+                        {"key": "reply", "label": "Ответ", "type": "text", "section": "Ответ"},
+                        {
+                            "key": "steps",
+                            "label": "Шаги",
+                            "type": "sequence",
+                            "section": "Действия",
+                            "reorder": true,
+                            "fields": [
+                                {"key": "kind", "label": "Тип", "type": "select", "options": ["key", "launch", "sleep"]},
+                                {"key": "arg", "label": "Аргумент", "type": "text"}
+                            ]
+                        }
+                    ]
+                }]
+            }).to_string(),
+        ).unwrap();
+        std::fs::write(pdir.join("main.lua"), "return {}").unwrap();
+
+        let host = Host::new(dir.clone(), Hooks::default());
+        host.load().await;
+
+        let mut rows: Vec<Value> = (1..=20)
+            .map(|i| json!({
+                "id": format!("cmd-{i}"),
+                "phrase": format!("Команда {i}"),
+                "reply": format!("Готово {i}"),
+                "steps": [
+                    {"kind": "key", "arg": "HOME"},
+                    {"kind": "launch", "arg": "youtube"}
+                ]
+            }))
+            .collect();
+
+        let mut input = Map::new();
+        input.insert("commands".into(), Value::Array(rows.clone()));
+        host.set_settings("android-tv", &input).unwrap();
+
+        // Edit one section of row 5, reorder its sequence steps, delete 2 rows.
+        rows[4]["reply"] = json!("Включаю YouTube");
+        rows[4]["steps"] = json!([
+            {"kind": "launch", "arg": "youtube"},
+            {"kind": "key", "arg": "HOME"}
+        ]);
+        rows.remove(18);
+        rows.remove(0);
+
+        let mut updated = Map::new();
+        updated.insert("commands".into(), Value::Array(rows));
+        host.set_settings("android-tv", &updated).unwrap();
+
+        // Invalid select option inside sequence is rejected without corrupting saved state.
+        let mut invalid = Map::new();
+        invalid.insert("commands".into(), json!([{"phrase": "x", "steps": [{"kind": "bad"}]}]));
+        assert!(host.set_settings("android-tv", &invalid).is_err());
+
+        host.stop_all().await;
+
+        let reloaded = Host::new(dir.clone(), Hooks::default());
+        reloaded.load().await;
+        let saved = reloaded.settings("android-tv");
+        let saved_rows = saved["commands"].as_array().unwrap();
+        assert_eq!(saved_rows.len(), 18);
+        // Original row 5 moved to index 3 after removing row 0; untouched fields & metadata stay intact.
+        assert_eq!(saved_rows[3]["id"], "cmd-5");
+        assert_eq!(saved_rows[3]["phrase"], "Команда 5");
+        assert_eq!(saved_rows[3]["reply"], "Включаю YouTube");
+        assert_eq!(saved_rows[3]["steps"][0]["kind"], "launch");
+        assert_eq!(saved_rows[3]["steps"][1]["kind"], "key");
+
+        reloaded.stop_all().await;
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[test]
+fn conditional_settings_are_bounded_and_typed() {
+    let val=json!([{"key":"model","type":"select","options":["A","B"],"default":"A"},
+        {"key":"workspace","type":"text","required_if":[{"key":"model","one_of":["B"]}]}]);
+    let fields: Vec<Setting>=serde_json::from_value(val.clone()).unwrap();
+    validate_settings(&fields,0).unwrap();
+    for (m,ok) in [("A",true),("B",false)] {
+        assert_eq!(validate_candidate(&fields,json!({"model":m}).as_object().unwrap()).is_ok(),ok);
+    }
+    assert!(validate_candidate(&fields,json!({"model":"B","workspace":"x"}).as_object().unwrap()).is_ok());
+    for r in [json!({"key":"unknown","one_of":["A"]}), json!({"key":"model","one_of":["X"]}),
+        json!({"key":"model","one_of":[]}), json!({"key":"workspace","one_of":["A"]})] {
+        let mut v=val.clone();
+        v[1]["visible_if"]=json!([r]);
+        let fields:Vec<Setting>=serde_json::from_value(v).unwrap();
+        assert!(validate_settings(&fields,0).is_err());
+    }
+    assert!(serde_json::from_value::<Condition>(json!({"key":"model","one_of":["A"],"eval":"x"})).is_err());
+    // Короткая запись: поле видно, пока включён переключатель выше.
+    let hours = json!([{"key":"quiet","type":"bool"},{"key":"from","type":"text","options_source":"time","visible_if":"quiet"}]);
+    let switch: Vec<Setting> = serde_json::from_value(hours.clone()).unwrap();
+    assert!(validate_settings(&switch, 0).is_ok());
+    let seen = |values: Value| matches_all(&switch[1].visible_if, values.as_object().unwrap());
+    assert!(seen(json!({"quiet": true})));
+    assert!(!seen(json!({"quiet": false})) && !seen(json!({})));
+    let mut lost = hours;
+    lost[1]["visible_if"] = json!("nothing");
+    let lost: Vec<Setting> = serde_json::from_value(lost).unwrap();
+    assert!(validate_settings(&lost, 0).is_err());
+    assert!(validate_setting_value(&fields[1], &json!({}),0).is_err());
+}
+
+#[tokio::test]
+async fn conditional_section_is_atomic_and_retains_password_and_collection() {
+    let dir = std::env::temp_dir().join(format!("jarvis-section-{}", crate::settings::rand_hex(6)));
+    let path = dir.join("plugins/fixture");
+    std::fs::create_dir_all(&path).unwrap();
+    let m = json!({"id":"fixture","name":"Demo","version":"1.0.0","kind":"lua","main":"main.lua",
+        "category":"home","settings":[
+        {"key":"mode","type":"select","default":"A","options":["A","B"]},
+        {"key":"secret","type":"password","section":"Advanced",
+            "visible_if":[{"key":"mode","one_of":["B"]}],"required_if":[{"key":"mode","one_of":["B"]}]},
+        {"key":"items","type":"repeater","section":"Advanced","required":true,
+            "visible_if":[{"key":"mode","one_of":["B"]}],"fields":[{"key":"title","type":"text","section":"Text"}]}
+    ]});
+    std::fs::write(path.join("plugin.json"),m.to_string()).unwrap();
+    std::fs::write(path.join("main.lua"),"return {}").unwrap();
+    let h = Host::new(dir.clone(), Hooks::default());
+    h.load().await;
+    let save = |v: Value| h.set_settings("fixture", v.as_object().unwrap());
+    assert!(save(json!({"mode":"B","items":[]})).is_err());
+    assert_eq!(h.settings("fixture")["mode"],"A");
+    save(json!({"mode":"B","items":[{"title":"one"}],"secret":"synthetic-only"})).unwrap();
+    assert!(!json!(h.list()).to_string().contains("synthetic-only"));
+    save(json!({"secret":""})).unwrap();
+    assert!(save(json!({"secret":null})).is_err());
+    assert!(save(json!({"items":[]})).is_err());
+    save(json!({"mode":"A"})).unwrap();
+    assert!(save(json!({"items":[]})).is_err());
+    assert!(save(json!({"secret":null})).is_err());
+    save(json!({"mode":"B"})).unwrap();
+    let saved = h.settings("fixture");
+    assert_eq!(saved["items"][0]["title"],"one");
+    assert_eq!(saved["secret"],"synthetic-only");
+    h.stop_all().await;
+    std::fs::remove_dir_all(dir).unwrap();
 }

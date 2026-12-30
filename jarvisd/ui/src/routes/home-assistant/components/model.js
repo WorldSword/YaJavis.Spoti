@@ -1,5 +1,7 @@
 // Как страница «Умный дом» раскладывает сущности Home Assistant по разделам и рисует их.
 
+import { packShape } from "#helpers/core.js";
+
 export const domain = (e) => e.entity_id.split(".")[0];
 
 /** Домены, у которых пользователь выбирает тип: основной свет, свет или не свет. */
@@ -74,6 +76,28 @@ const BINARY = {
   connectivity: ["На связи", "Нет связи"], plug: ["Вставлено", "Свободно"], problem: ["Проблема", "Норма"],
 };
 
+export function isNumericSensor(e) {
+  if (!e || domain(e) !== "sensor") return false;
+  if (!String(e.state ?? "").trim()) return false;
+  return Number.isFinite(Number(e.state));
+}
+
+export function canRoundSensor(e) {
+  // Сохранённое округление всегда можно выключить, даже если датчик недоступен.
+  return e?.round ? domain(e) === "sensor" : isNumericSensor(e) && e.display_precision !== 0;
+}
+
+export function formatNumber(raw, round = false) {
+  if (!String(raw ?? "").trim()) return "—";
+  const n = Number(raw);
+  if (!Number.isFinite(n)) return raw;
+  if (round) {
+    const r = Math.sign(n) * Math.round(Math.abs(n));
+    return String(r === 0 ? 0 : r);
+  }
+  return Number.isInteger(n) ? String(n) : n.toFixed(1).replace(/\.0$/, "");
+}
+
 export function stateText(e) {
   const a = e.attributes || {};
   const d = domain(e);
@@ -82,10 +106,14 @@ export function stateText(e) {
     if (e.state === "on") return yes;
     if (e.state === "off") return no;
   }
+  if (d === "sensor" && !String(e.state ?? "").trim()) return "—";
+  const round = d === "sensor" && (e.round || e.display_precision === 0);
   if (a.unit_of_measurement && !["unavailable", "unknown"].includes(e.state)) {
-    const n = Number(e.state);
-    const v = Number.isFinite(n) && !Number.isInteger(n) ? n.toFixed(1).replace(/\.0$/, "") : e.state;
+    const v = formatNumber(e.state, round);
     return `${v} ${a.unit_of_measurement}`;
+  }
+  if (round && isNumericSensor(e)) {
+    return formatNumber(e.state, true);
   }
   return STATES[e.state] || e.state;
 }
@@ -141,8 +169,10 @@ export const hasColorTemp = (e) =>
     || e.attributes?.color_mode === "color_temp"
     || colorModes(e).includes("color_temp"));
 
-export const hasEffects = (e) =>
-  domain(e) === "light" && Array.isArray(e.attributes?.effect_list) && e.attributes.effect_list.length > 0;
+/** Эффекты лампы без повторов: WLED отдаёт одинаковые названия, а список на странице повторов не терпит. */
+export const effectsOf = (e) => [...new Set(Array.isArray(e?.attributes?.effect_list) ? e.attributes.effect_list.filter(Boolean) : [])];
+
+export const hasEffects = (e) => domain(e) === "light" && effectsOf(e).length > 0;
 
 export const LIGHT_PRESETS = [
   { name: "Тёплый", rgb: [255, 197, 143] },
@@ -199,7 +229,7 @@ export function lightBubbleStyle(e) {
   return `background: rgb(${r} ${g} ${b}); color: ${fg}; box-shadow: 0 0 20px rgb(${r} ${g} ${b} / .45);`;
 }
 
-const P = {
+export const SHAPES = {
   bulb: '<path d="M9 18h6M10 22h4"/><path d="M12 2a7 7 0 0 0-4 12.7c.6.5 1 1.2 1 2V17h6v-.3c0-.8.4-1.5 1-2A7 7 0 0 0 12 2Z"/>',
   main: '<path d="M12 2v5"/><path d="M4.5 14a7.5 7.5 0 0 1 15 0Z"/><path d="M9.5 17.5a2.5 2.5 0 0 0 5 0"/>',
   thermo: '<path d="M14 4v10.54a4 4 0 1 1-4 0V4a2 2 0 0 1 4 0Z"/>',
@@ -215,8 +245,17 @@ const P = {
   door: '<path d="M13 4h3a2 2 0 0 1 2 2v14M2 20h3M13 20h9M10 12v.01"/><path d="M13 4.56v16.01a.5.5 0 0 1-.6.48L5 19.4V5.56a2 2 0 0 1 1.5-1.94l4-1A2 2 0 0 1 13 4.56Z"/>',
   motion: '<circle cx="13" cy="4" r="2"/><path d="m7 21 3-6 3 3v5M7 12l3-3 4 2 3 3M10 9l1 6"/>',
   sun: '<circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M6.3 17.7l-1.4 1.4M19.1 4.9l-1.4 1.4"/>',
+  coffee: '<path d="M3 9h14v8a4 4 0 0 1-4 4H7a4 4 0 0 1-4-4ZM17 10h2a3 3 0 0 1 0 6h-2M6 3v2m4-2v2m4-2v2"/>',
+  washer: '<rect x="4" y="2" width="16" height="20" rx="2"/><circle cx="12" cy="14" r="5"/><path d="M7 6h.01M10 6h.01M7 14q2.5-2 5 0t5 0"/>',
+  paw: '<ellipse cx="4.5" cy="10" rx="1.7" ry="2.2"/><ellipse cx="9" cy="5.5" rx="1.7" ry="2.3"/><ellipse cx="15" cy="5.5" rx="1.7" ry="2.3"/><ellipse cx="19.5" cy="10" rx="1.7" ry="2.2"/><path d="M6 16l3-4a3.7 3.7 0 0 1 6 0l3 4a3 3 0 0 1-3.2 4.7 10 10 0 0 0-5.6 0A3 3 0 0 1 6 16Z"/>',
+  plant: '<path d="M12 21v-6c0-6-4-8-10-8 0 6 4 9 10 9m0-4c0-6 4-9 10-9 0 6-4 9-10 9M6 21h12"/>',
+  monitor: '<rect x="2" y="3" width="20" height="14" rx="2"/><path d="M12 17v4M8 21h8"/>',
+  wifi: '<path d="M5 12.5a10 10 0 0 1 14 0M8.5 16a5 5 0 0 1 7 0M12 19.5h.01M1.5 9a15 15 0 0 1 21 0"/>',
+  battery: '<rect x="2" y="6" width="17" height="12" rx="2"/><path d="M22 10v4M6 10v4m4-4v4"/>',
+  folder: '<path d="M3 6a2 2 0 0 1 2-2h5l3 3h6a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z"/>',
   dots: '<circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/><circle cx="5" cy="12" r="1"/>',
   play: '<polygon points="6 3 20 12 6 21 6 3"/>',
+  gear: '<path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"/><circle cx="12" cy="12" r="3"/>',
   bolt: '<path d="M13 2 3 14h9l-1 8 10-12h-9l1-8z"/>',
   search: '<circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/>',
   refresh: '<path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16"/><path d="M16 16h5v5"/>',
@@ -242,7 +281,7 @@ const P = {
 };
 
 export const svg = (name, cls = "i") =>
-  `<svg class="${cls}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${P[name] || P.dots}</svg>`;
+  `<svg class="${cls}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${packShape(name) ?? SHAPES[name] ?? SHAPES.dots}</svg>`;
 
 export function iconOf(e) {
   const d = domain(e);
@@ -267,7 +306,7 @@ export function iconOf(e) {
 const CONTROL = ["light", "switch", "fan", "input_boolean", "humidifier", "media_player", "climate", "water_heater",
   "cover", "valve", "vacuum", "lawn_mower", "lock", "siren"];
 /** Больше стольких выходов — это шлюз или хаб: показываем выходы отдельными карточками. */
-const HUB_CONTROLS = 4;
+export const HUB_CONTROLS = 4;
 
 export const isControl = (e) => CONTROL.includes(domain(e)) && !e.sub;
 
@@ -278,7 +317,7 @@ const byImportance = (a, b) =>
 export function shortName(e, deviceName) {
   const n = e.name || e.entity_id;
   if (deviceName && n.toLowerCase().startsWith(deviceName.toLowerCase())) {
-    const rest = n.slice(deviceName.length).trim();
+    const rest = n.slice(deviceName.length).replace(/^[\s_\-–—:·]+/, "").trim();
     if (rest) return rest;
   }
   return n;
@@ -302,8 +341,8 @@ function unit(key, members, dev) {
   };
 }
 
-/** Карточки устройств из видимых сущностей. devices — реестр HA из /panel. */
-export function buildUnits(list, devices = {}) {
+/** Карточки устройств из видимых сущностей. devices — реестр HA из /panel, splitDevices — Set<device_id> для разделения. */
+export function buildUnits(list, devices = {}, splitDevices = null) {
   const groups = new Map();
   for (const e of list) {
     const k = e.device_id || "e:" + e.entity_id;
@@ -314,13 +353,28 @@ export function buildUnits(list, devices = {}) {
   const out = [];
   for (const [key, members] of groups) {
     const dev = devices[key];
-    if (!key.startsWith("e:") && members.filter(isControl).length > HUB_CONTROLS) {
-      for (const m of members) out.push(unit("e:" + m.entity_id, [m], null));
+    const forceSplit = !key.startsWith("e:") && (
+      members.filter(isControl).length > HUB_CONTROLS
+      || Boolean(splitDevices?.has(key))
+    );
+    if (forceSplit) {
+      for (const m of members) out.push(unit("e:" + m.entity_id, [m], dev));
       continue;
     }
     out.push(unit(key, members, dev));
   }
   return out;
+}
+
+/** Управляемые каналы одного прибора (например, клавиши выключателя) для переключения в шторке. */
+export function deviceControls(allEntities, entity) {
+  if (!entity?.device_id) return [];
+  const list = allEntities
+    .filter((x) => x.device_id === entity.device_id && isControl(x) && !isService(x))
+    .sort(byImportance);
+  if (list.length < 2 || list.length > HUB_CONTROLS) return [];
+  if (!list.some((x) => x.entity_id === entity.entity_id)) return [];
+  return list;
 }
 
 // ——— Конструктор «ЕСЛИ → ТО» и человекопонятные подписи ———

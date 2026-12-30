@@ -25,6 +25,7 @@ use std::{
 
 mod adb;
 mod discovery;
+mod fetch;
 
 include!(concat!(env!("OUT_DIR"), "/ui_files.rs"));
 
@@ -32,6 +33,9 @@ const REPO: &str = match option_env!("JARVIS_REPO") {
     Some(s) => s,
     None => "newfpv/YaJarvis",
 };
+/// Организация автора: оттуда берём пакет, если основной репозиторий пропал. Форкам она не запасная.
+const MAIN_REPO: &str = "newfpv/YaJarvis";
+const SPARE_REPO: &str = "YaJarvis/YaJarvis";
 const VERSION: &str = match option_env!("JARVIS_VERSION") {
     Some(s) => s,
     None => "dev",
@@ -271,12 +275,59 @@ impl Drop for Scratch {
     }
 }
 
+pub const VERSION_STR: &str = VERSION;
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum CliMode {
+    Help,
+    Version,
+    Check(String),
+    Serve { skip_panel_check: bool },
+}
+
+fn parse_adb_address_str(input: &str) -> Result<SocketAddrV4, String> {
+    let input = input.trim();
+    if let Ok(ip) = input.parse::<Ipv4Addr>() {
+        return Ok(SocketAddrV4::new(ip, DEFAULT_ADB_PORT));
+    }
+    input
+        .parse::<SocketAddrV4>()
+        .ok()
+        .filter(|address| address.port() != 0)
+        .ok_or_else(|| INVALID_ADB_ADDRESS.to_string())
+}
+
+pub async fn run_check_cli(raw_addr: &str) -> Result<(), Box<dyn std::error::Error>> {
+    let adb_address = parse_adb_address_str(raw_addr)?;
+    let app = Arc::new(Setup {
+        token: token()?,
+        address: SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+        skip_panel_check: true,
+        job: Mutex::default(),
+        staged_backup: Mutex::default(),
+        adb: tokio::sync::OnceCell::new(),
+        scanning: tokio::sync::Mutex::new(()),
+    });
+    let speaker = app.inspect(adb_address).await?;
+    println!("{}", serde_json::to_string_pretty(&speaker)?);
+    Ok(())
+}
+
 pub async fn run(skip_panel_check: bool) -> Result<(), Box<dyn std::error::Error>> {
     let port = std::env::var("JARVIS_SETUP_PORT")
         .ok()
         .and_then(|s| s.parse::<u16>().ok())
         .unwrap_or(0);
-    let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, port)).await?;
+    let listener = match tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, port)).await {
+        Ok(l) => l,
+        Err(e) if e.kind() == ErrorKind::PermissionDenied => {
+            return Err(format!(
+                "Не удалось открыть локальный порт на 127.0.0.1 ({e}). Возможно, запуск идёт в ограниченной среде или песочнице. Запустите JarvisSetup вне ограничений или используйте --check <ip> для диагностики колонки без веб-сервера."
+            )
+            .into());
+        }
+        Err(e) => return Err(e.into()),
+    };
     let address = listener.local_addr()?;
     let app = Arc::new(Setup {
         token: token()?,
@@ -555,16 +606,21 @@ fi"#).await?;
         if known.id != "unknown" {
             sp.model = known.name.into();
         }
-        let profile = self
-            .shell(target, "cat /system/vendor/quasar/launch.json 2>/dev/null")
+        let launch_info = self
+            .shell(
+                target,
+                "if [ -f /data/opt/jarvisd/no-alice ] && grep -q ' /system/vendor/quasar/launch.json ' /proc/mounts 2>/dev/null; then echo 1; else echo 0; fi; cat /system/vendor/quasar/launch.json 2>/dev/null",
+            )
             .await
             .unwrap_or_default();
+        let (no_alice_flag, profile) = launch_info.split_once('\n').unwrap_or(("0", &launch_info));
+        let no_alice_mounted = no_alice_flag.trim() == "1";
         if !root {
             sp.problems
                 .push("На выбранной колонке нужны разрешённый ADB и root".into());
         }
         sp.problems
-            .extend(detect_compat_problems(field(1), arch, userland, field(6), &profile));
+            .extend(detect_compat_problems_with(field(1), arch, userland, field(6), profile, no_alice_mounted));
         if field(12) != "aplay" && !sp.mini1_pcm {
             sp.problems.push("На колонке не найден проигрыватель aplay".into());
         }
@@ -609,11 +665,31 @@ fi"#).await?;
         self.job.lock().unwrap().lines.push(text.into());
     }
     async fn push(&self, target: SocketAddrV4, path: &Path, remote_path: &str) -> Result<(), String> {
+        let size = std::fs::metadata(path).map_or(0, |m| m.len());
         let path = path.to_str().ok_or("Недопустимый путь к файлу")?;
-        self.adb(&["-s", &target.to_string(), "push", path, remote_path], 120)
+        self.adb(&["-s", &target.to_string(), "push", path, remote_path], push_seconds(size))
             .await?;
         Ok(())
     }
+
+    async fn pull(&self, target: SocketAddrV4, remote_path: &str, path: &Path) -> Result<(), String> {
+        let path = path.to_str().ok_or("Недопустимый путь к файлу")?;
+        self.adb(&["-s", &target.to_string(), "pull", remote_path, path], 60)
+            .await?;
+        Ok(())
+    }
+}
+
+/// Первая Мини принимает файл со скоростью около 50 КБ/с, и ядро копируется почти четыре минуты.
+fn push_seconds(size: u64) -> u64 {
+    (size / 20_000).max(120)
+}
+
+#[test]
+fn a_slow_station_has_time_to_receive_the_core() {
+    assert_eq!(push_seconds(1500), 120);
+    let core = 14_000_000;
+    assert!(push_seconds(core) >= 2 * core / 50_000);
 }
 
 fn adb_device_targets(devices: &str) -> (BTreeSet<Ipv4Addr>, Vec<SocketAddrV4>) {
@@ -696,13 +772,65 @@ async fn uninstall(State(app): State<App>, Json(input): Json<Address>) -> Respon
         if !speaker.root || speaker.installed.is_empty() {
             return Err("Джарвис на колонке не найден".into());
         }
-        work.shell(
-            input.adb_address,
-            "start-stop-daemon -S -b -x /bin/sh -- /data/opt/jarvisd/jarvisd.sh uninstall",
-        )
-        .await?;
-        Ok(String::new())
+        let before = work.shell(input.adb_address, UNINSTALL_PROBE).await?;
+        work.shell(input.adb_address, UNINSTALL_RUN).await?;
+        // Раньше «удалено» показывалось сразу после запуска, даже если удаление не началось.
+        for _ in 0..25 {
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            let _ = work.adb(&["connect", &input.adb_address.to_string()], 5).await;
+            let probe = work.adb(&["-s", &input.adb_address.to_string(), "shell", UNINSTALL_PROBE], 8).await;
+            match uninstall_step(&before, probe.as_deref().ok()) {
+                Uninstall::Wait => {}
+                Uninstall::Done => return Ok(String::new()),
+                Uninstall::Failed => return Err("Колонка перезагрузилась, но Джарвис остался. Попробуйте ещё раз".into()),
+            }
+        }
+        // Сетевой ADB после удаления может не подняться: файлы стираются до перезагрузки, поэтому
+        // пропавшая связь — ожидаемый конец, а ответ «всё на месте» — нет.
+        match work.adb(&["-s", &input.adb_address.to_string(), "shell", UNINSTALL_PROBE], 8).await {
+            Ok(_) => Err("Удаление не завершилось: Джарвис всё ещё на колонке. Перезагрузите её и попробуйте ещё раз".into()),
+            Err(_) => {
+                work.log("Колонка ушла в перезагрузку и пока не отвечает по ADB. Проверить удаление не удалось.");
+                Ok(String::new())
+            }
+        }
     })
+}
+
+/// С `-p` busybox проверяет только свой pid-файл. Без него запуск отказывает, если на колонке уже
+/// работает любой другой скрипт `/bin/sh`, и удаление не начинается.
+const UNINSTALL_RUN: &str = "rm -f /tmp/jarvisd-uninstall.pid; start-stop-daemon -S -b -m -p /tmp/jarvisd-uninstall.pid -x /bin/sh -- /data/opt/jarvisd/jarvisd.sh uninstall";
+const UNINSTALL_PROBE: &str = "cat /proc/sys/kernel/random/boot_id; if [ -e /data/opt/jarvisd/jarvisd ] || [ -e /data/opt/jarvisd/jarvisd.sh ]; then echo present; else echo gone; fi";
+
+#[derive(Debug, PartialEq)]
+enum Uninstall {
+    Wait,
+    Done,
+    Failed,
+}
+
+fn uninstall_step(before: &str, now: Option<&str>) -> Uninstall {
+    let parse = |s: &str| {
+        let mut lines = s.lines().map(|l| l.trim().to_owned()).filter(|l| !l.is_empty());
+        Some((lines.next()?, lines.next()?))
+    };
+    match (parse(before), now.and_then(parse)) {
+        (_, Some((_, state))) if state == "gone" => Uninstall::Done,
+        (Some((old, _)), Some((boot, state))) if state == "present" && boot != old => Uninstall::Failed,
+        _ => Uninstall::Wait,
+    }
+}
+
+#[test]
+fn uninstall_is_reported_only_after_files_are_gone() {
+    let before = "boot-a\npresent";
+    assert_eq!(uninstall_step(before, None), Uninstall::Wait);
+    assert_eq!(uninstall_step(before, Some("boot-a\r\npresent")), Uninstall::Wait);
+    assert_eq!(uninstall_step(before, Some("boot-a\ngone")), Uninstall::Done);
+    assert_eq!(uninstall_step(before, Some("boot-b\ngone")), Uninstall::Done);
+    assert_eq!(uninstall_step(before, Some("boot-b\npresent")), Uninstall::Failed);
+    assert_eq!(uninstall_step(before, Some("")), Uninstall::Wait);
+    assert!(UNINSTALL_RUN.contains(" -p "));
 }
 
 async fn inspect_backup(State(app): State<App>, body: Bytes) -> Response {
@@ -726,6 +854,7 @@ async fn inspect_backup(State(app): State<App>, body: Bytes) -> Response {
         "model": manifest.model,
         "files": files.len(),
         "plugins": manifest.plugins.len(),
+        "secrets_included": manifest.secrets_included,
     });
     *app.staged_backup.lock().unwrap() = Some(StagedBackup {
         id,
@@ -963,6 +1092,11 @@ fn local_payload(dir: &Path, name: &str, require_checksum: bool) -> Result<Optio
     match std::fs::read_to_string(dir.join("SHA256SUMS")) {
         Ok(sums) => verify_payload(&bytes, &sums, name)?,
         Err(error) if !require_checksum && error.kind() == ErrorKind::NotFound => {}
+        Err(error) if error.kind() == ErrorKind::NotFound => {
+            return Err(format!(
+                "Рядом с установщиком лежит {name}, но нет файла SHA256SUMS. Скачайте его из того же релиза на GitHub и положите рядом или уберите {name}: установщик скачает пакет сам"
+            ));
+        }
         Err(error) => return Err(format!("Не удалось прочитать SHA256SUMS рядом с {name}: {error}")),
     }
     Ok(Some(bytes))
@@ -976,6 +1110,19 @@ fn payload_dir() -> (Option<PathBuf>, bool) {
             false,
         ),
     }
+}
+
+fn release_url(repo: &str) -> String {
+    if VERSION == "dev" {
+        format!("https://github.com/{repo}/releases/latest/download")
+    } else {
+        format!("https://github.com/{repo}/releases/download/v{VERSION}")
+    }
+}
+
+/// Откуда брать пакет, если основной репозиторий удалён, перенесён или закрыт.
+fn spare_release(url: &str, code: u16) -> Option<String> {
+    (matches!(code, 404 | 410 | 451) && url == release_url(MAIN_REPO)).then(|| release_url(SPARE_REPO))
 }
 
 async fn payload(app: &Setup, arch: &str) -> Result<Vec<u8>, String> {
@@ -995,47 +1142,51 @@ async fn payload(app: &Setup, arch: &str) -> Result<Vec<u8>, String> {
         }
     }
     app.log("Скачиваю прошивку с GitHub…");
-    let url = if let Some(url) = option_env!("JARVIS_SETUP_ASSETS") {
-        url.to_owned()
-    } else if VERSION == "dev" {
-        format!("https://github.com/{REPO}/releases/latest/download")
-    } else {
-        format!("https://github.com/{REPO}/releases/download/v{VERSION}")
-    };
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(100))
-        .build()
-        .map_err(|e| e.to_string())?;
-    let mut response = client
-        .get(format!("{url}/{name}"))
-        .send()
-        .await
-        .map_err(|e| format!("Не удалось скачать {name}: {e}"))?
-        .error_for_status()
-        .map_err(|_| "Пакет для вашей колонки недоступен")?;
-    let mut bytes = Vec::new();
-    while let Some(chunk) = response
-        .chunk()
-        .await
-        .map_err(|e| format!("Скачивание {name} с GitHub оборвалось: {e}"))?
+    let mut url = option_env!("JARVIS_SETUP_ASSETS").map_or_else(|| release_url(REPO), str::to_owned);
+    let client = fetch::client(reqwest::redirect::Policy::default())?;
+    let mut answer = fetch_package(app, &client, &url, &name).await;
+    if let Err(fetch::Failure::Refused(status)) = &answer
+        && let Some(spare) = spare_release(&url, status.as_u16())
+        && let Ok(bytes) = fetch_package(app, &client, &spare, &name).await
     {
-        if bytes.len() + chunk.len() > MAX_PAYLOAD {
-            return Err("Пакет больше допустимого размера".into());
-        }
-        bytes.extend_from_slice(&chunk);
+        app.log("Основной адрес на GitHub недоступен, прошивка взята у организации YaJarvis");
+        (answer, url) = (Ok(bytes), spare);
     }
-    let sums = client
-        .get(format!("{url}/SHA256SUMS"))
-        .send()
+    let bytes = answer.map_err(|failure| package_failure(&name, failure))?;
+    let sums = fetch::download(&client, &format!("{url}/SHA256SUMS"), 64 << 10, RETRY_PAUSE, |_, _| {})
         .await
-        .map_err(|e| e.to_string())?
-        .error_for_status()
-        .map_err(|_| "Контрольные суммы пакета недоступны")?
-        .text()
-        .await
-        .map_err(|e| e.to_string())?;
-    verify_payload(&bytes, &sums, &name)?;
+        .map_err(|_| "Контрольные суммы пакета недоступны. Повторите установку")?;
+    verify_payload(&bytes, &String::from_utf8_lossy(&sums), &name)?;
     Ok(bytes)
+}
+
+/// Перед новой попыткой даём связи прийти в себя.
+const RETRY_PAUSE: Duration = Duration::from_secs(3);
+
+async fn fetch_package(app: &Setup, client: &reqwest::Client, url: &str, name: &str) -> Result<Vec<u8>, fetch::Failure> {
+    fetch::download(client, &format!("{url}/{name}"), MAX_PAYLOAD, RETRY_PAUSE, |have, whole| {
+        app.log(&broken_link(have, whole));
+    })
+    .await
+}
+
+fn broken_link(have: usize, whole: Option<usize>) -> String {
+    let mb = |bytes: usize| format!("{:.1}", bytes as f64 / 1048576.0).replace('.', ",");
+    match whole {
+        Some(whole) if have > 0 => format!("Связь с GitHub оборвалась, продолжаю с {} из {} МБ…", mb(have), mb(whole)),
+        _ => "Связи с GitHub нет, пробую ещё раз…".into(),
+    }
+}
+
+fn package_failure(name: &str, failure: fetch::Failure) -> String {
+    match failure {
+        fetch::Failure::Refused(_) => "Пакет для вашей колонки недоступен".into(),
+        fetch::Failure::TooBig => "Пакет больше допустимого размера".into(),
+        fetch::Failure::Broken(error) => format!(
+            "Скачать {name} с GitHub не получилось, связь обрывается: {error}. Повторите установку. Не поможет: \
+             скачайте {name} и SHA256SUMS со страницы релиза на GitHub (можно через VPN) и положите рядом с установщиком"
+        ),
+    }
 }
 
 #[cfg(test)]
@@ -1056,6 +1207,28 @@ mod address_tests {
             assert_eq!(address.adb_address, expected);
             assert_eq!(install.adb_address, expected);
         }
+    }
+
+    #[test]
+    fn a_broken_download_says_what_to_do() {
+        assert_eq!(super::broken_link(3 << 20, Some(9 << 20)), "Связь с GitHub оборвалась, продолжаю с 3,0 из 9,0 МБ…");
+        assert_eq!(super::broken_link(0, None), "Связи с GitHub нет, пробую ещё раз…");
+        let text = super::package_failure("station-arm64.zip", super::fetch::Failure::Broken("нет ответа".into()));
+        assert!(text.contains("VPN") && text.contains("SHA256SUMS") && text.contains("рядом с установщиком"), "{text}");
+    }
+
+    #[test]
+    fn package_comes_from_the_organisation_only_when_the_repository_is_gone() {
+        let main = super::release_url("newfpv/YaJarvis");
+        for code in [404, 410, 451] {
+            assert_eq!(super::spare_release(&main, code), Some(super::release_url("YaJarvis/YaJarvis")));
+        }
+        for code in [200, 302, 403, 429, 500] {
+            assert_eq!(super::spare_release(&main, code), None, "{code}");
+        }
+        // Форк и свой адрес пакетов при проверках не подменяем.
+        assert_eq!(super::spare_release(&super::release_url("author/YaJarvis"), 404), None);
+        assert_eq!(super::spare_release("http://127.0.0.1:8000", 404), None);
     }
 
     #[test]
@@ -1148,7 +1321,8 @@ mod payload_tests {
         assert!(local_payload(dir, name, true).unwrap().is_none());
         let bytes = b"test payload";
         std::fs::write(dir.join(name), bytes).unwrap();
-        assert!(local_payload(dir, name, true).is_err());
+        let error = local_payload(dir, name, true).unwrap_err();
+        assert!(error.contains("нет файла SHA256SUMS") && error.contains(&format!("уберите {name}")), "{error}");
         assert_eq!(local_payload(dir, name, false).unwrap().unwrap(), bytes);
         let digest = format!("{:x}", Sha256::digest(bytes));
         std::fs::write(dir.join("SHA256SUMS"), format!("{digest}  {name}\n")).unwrap();
@@ -1351,6 +1525,7 @@ async fn stage_backup_files(
         backup.manifest.app_version
     ));
     let local_root = temp.join("backup");
+    let old_root = temp.join("backup-old");
     std::fs::create_dir_all(&local_root).map_err(|e| e.to_string())?;
     let mut dirs = BTreeSet::new();
     let mut files_to_push: Vec<(String, PathBuf)> = Vec::with_capacity(backup.files.len() + 1);
@@ -1359,7 +1534,17 @@ async fn stage_backup_files(
         if let Some(parent) = local.parent() {
             std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         }
-        std::fs::write(&local, data).map_err(|e| e.to_string())?;
+        let data = prepare_restore_bytes(
+            app,
+            target,
+            rel,
+            data,
+            backup.manifest.secrets_included,
+            &old_root,
+        )
+        .await;
+        let Some(data) = data else { continue };
+        std::fs::write(&local, &data).map_err(|e| e.to_string())?;
         if let Some((parent_rel, _)) = rel.rsplit_once('/') {
             dirs.insert(format!("{stage}/backup/{parent_rel}"));
         }
@@ -1404,6 +1589,65 @@ async fn restore_on(
     let result = stage_restore(app, target, &stage, &temp.0, &backup).await;
     let _ = app.shell(target, &format!("rm -rf {stage}")).await;
     result
+}
+
+fn is_sensitive_restore_json(rel: &str) -> bool {
+    matches!(rel, "settings.json" | "plugins.json" | "chatgpt-chat.json")
+        || (rel.starts_with("plugins-data/") && rel.ends_with(".json"))
+        || (rel.starts_with("plugins/") && rel.ends_with(".json"))
+}
+
+async fn prepare_restore_bytes(
+    app: &Setup,
+    target: SocketAddrV4,
+    rel: &str,
+    data: &[u8],
+    secrets_included: bool,
+    old_root: &Path,
+) -> Option<Vec<u8>> {
+    let manifest = rel.starts_with("plugins/") && rel.split('/').count() == 3 && rel.ends_with("/plugin.json");
+    if !rel.ends_with(".json") || manifest {
+        return Some(data.to_vec());
+    }
+    let mut incoming: Value = match serde_json::from_slice(data) {
+        Ok(value) => value,
+        Err(_) if is_sensitive_restore_json(rel) => {
+            app.log(&format!("Бэкап: {rel} пропущен: не JSON"));
+            return None;
+        }
+        Err(_) => return Some(data.to_vec()),
+    };
+    let old_local = old_root.join(rel);
+    if let Some(parent) = old_local.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let local = if app
+        .pull(target, &format!("/data/opt/jarvisd/{rel}"), &old_local)
+        .await
+        .is_ok()
+    {
+        std::fs::read(&old_local)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+            .unwrap_or(Value::Null)
+    } else {
+        Value::Null
+    };
+    if secrets_included {
+        jarvis_station::secrets::keep_local_when_secrets_empty(&local, &mut incoming);
+    } else {
+        jarvis_station::secrets::preserve_secrets(&local, &mut incoming);
+    }
+    if rel == "settings.json" {
+        jarvis_station::secrets::keep_local_backup_setting(&local, &mut incoming);
+    }
+    match serde_json::to_vec_pretty(&incoming) {
+        Ok(bytes) => Some(bytes),
+        Err(error) => {
+            app.log(&format!("Бэкап: {rel} пропущен: {error}"));
+            None
+        }
+    }
 }
 
 async fn stage_restore(
@@ -1713,7 +1957,11 @@ async fn probe_panel_port(
 }
 
 async fn voice_daemon_vqe_state(app: &Setup, target: SocketAddrV4) -> String {
-    let script = r#"for p in /proc/[0-9]*; do
+    let script = r#"if [ -f /data/opt/jarvisd/no-alice ] && grep -q ' /system/vendor/quasar/launch.json ' /proc/mounts 2>/dev/null && ! pidof maind >/dev/null 2>&1; then
+    echo no-alice
+    exit 0
+fi
+for p in /proc/[0-9]*; do
     [ -r "$p/cmdline" ] || continue
     if tr '\0' '\n' <"$p/cmdline" 2>/dev/null | awk -F/ '
         NR == 1 { maind = ($NF == "maind"); next }
@@ -1734,6 +1982,10 @@ fn reboot_reason_for_mic(
     vqe_state: &str,
     mic_online: Option<bool>,
 ) -> Option<&'static str> {
+    if vqe_state == "no-alice" {
+        return (mic_online == Some(false))
+            .then_some("Звук с микрофона в режиме без Алисы пока не поступает — перезагрузите колонку.");
+    }
     if tap_changed || vqe_state == "deleted" {
         return Some("Библиотека микрофона обновилась, но Алиса (maind) держит старую версию до перезагрузки колонки.");
     }
@@ -1836,6 +2088,9 @@ if [ "$manual" = 1 ]; then
     cp "$s/S98jarvisd" "$d/S98jarvisd"
     chmod 755 "$d/S98jarvisd"
 fi
+if [ -x "$d/jarvisd" ] && "$d/jarvisd" core-info 2>/dev/null | grep -q '"dns_filter":true'; then
+    "$d/jarvisd" dns-restore-hook "$d" || true
+fi
 {STOP_OLD_JARVIS_SH}
 for manifest in "$s"/module-*.json; do
     if [ -f "$manifest" ]; then
@@ -1860,6 +2115,9 @@ if [ -f "$d/vqe_tap.so.new" ]; then
     tap_changed=1
 fi
 {restore_block}
+if [ -x "$d/jarvisd" ] && "$d/jarvisd" core-info 2>/dev/null | grep -q '"secrets_open":true'; then
+    "$d/jarvisd" secrets-open "$d" || true
+fi
 cp "$s/seed.json" "$d/seed.json"
 chmod 600 "$d/seed.json"
 rm -f "$s/seed.json" "$d/disabled" "$d/update-rust.error"
@@ -1911,6 +2169,17 @@ fn detect_compat_problems(
     sys_check: &str,
     profile: &str,
 ) -> Vec<String> {
+    detect_compat_problems_with(arch_raw, arch, userland, sys_check, profile, false)
+}
+
+fn detect_compat_problems_with(
+    arch_raw: &str,
+    arch: &str,
+    userland: &str,
+    sys_check: &str,
+    profile: &str,
+    no_alice_mounted: bool,
+) -> Vec<String> {
     let mut problems = Vec::new();
     if arch.is_empty() {
         if arch_raw.is_empty() {
@@ -1938,6 +2207,9 @@ fn detect_compat_problems(
     }
     match serde_json::from_str::<Value>(profile) {
         Err(_) => problems.push("Не удалось прочитать профиль запуска Алисы /system/vendor/quasar/launch.json".into()),
+        Ok(profile)
+            if no_alice_mounted
+                && profile.as_object().is_some_and(|obj| obj.is_empty()) => {}
         Ok(profile) if !profile.is_object() || !jarvis_station::quasar::has_voice_task(&profile) => {
             problems.push("В /system/vendor/quasar/launch.json не найден поддерживаемый голосовой процесс maind".into());
         }
@@ -1952,6 +2224,15 @@ mod mic_and_script_tests {
 
     const PLATFORMD_PROFILE: &str =
         r#"{"tasks":[{"path":"/system/vendor/quasar/maind","arg":["--platformd"]}]}"#;
+
+    #[test]
+    fn no_alice_empty_launch_passes_preflight_and_skips_reboot_warning() {
+        assert!(detect_compat_problems_with("aarch64", "arm64", "arm64", "ready", "{}", true).is_empty());
+        assert_eq!(detect_compat_problems_with("aarch64", "arm64", "arm64", "ready", "{}", false).len(), 1);
+        assert!(reboot_reason_for_mic(true, "no-alice", Some(true)).is_none());
+        assert!(reboot_reason_for_mic(false, "no-alice", None).is_none());
+        assert!(reboot_reason_for_mic(false, "no-alice", Some(false)).is_some());
+    }
 
     #[test]
     fn midi_factory_profile_passes_preflight() {
@@ -1976,6 +2257,12 @@ mod mic_and_script_tests {
         assert!(plain.contains("jarvis-vqe-arm64"));
         assert!(plain.contains("jarvis-bio-arm64"));
         assert!(!plain.contains("$s/backup"));
+        let hook_cleanup = plain.find("\"$d/jarvisd\" dns-restore-hook \"$d\"").unwrap();
+        assert!(hook_cleanup < plain.find("if [ -x \"$d/jarvisd.sh\" ]").unwrap());
+        // Ключи открываем, когда старое ядро уже остановлено и копия на месте, но новое ещё не запущено.
+        let opened = plain.find("\"$d/jarvisd\" secrets-open \"$d\" || true").unwrap();
+        assert!(opened > plain.find("if [ -x \"$d/jarvisd.sh\" ]").unwrap());
+        assert!(opened < plain.find("\"$d/jarvisd.sh\" boot").unwrap());
 
         let with_backup = install_script("/tmp/s", "arm64", &hex, "0.10.16", true).unwrap();
         assert!(with_backup.contains("cp -rf \"$s/backup/.\" \"$d/\""));

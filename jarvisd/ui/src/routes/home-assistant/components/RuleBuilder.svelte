@@ -1,6 +1,9 @@
 <script>
+  import SettingSelect from "#components/SettingSelect.svelte";
   import { onMount, untrack } from "svelte";
+  import { ask } from "#helpers/ask.js";
   import { api, toast, upload } from "#helpers/core.js";
+  import { askLeave, trackDraft } from "#helpers/drafts.js";
   import {
     ACTION_DEVICE_DOMAINS,
     LIGHT_PRESETS,
@@ -8,6 +11,7 @@
     WEEKDAY_LABELS,
     deviceActionsFor,
     domain,
+    effectsOf,
     formatConditionRu,
     formatStepRu,
     formatTriggerRu,
@@ -131,7 +135,7 @@
         kind: "service",
         service: st.service || "",
         entity_id: st.entity_id || "",
-        data: st.data ? structuredClone(st.data) : null,
+        data: st.data ? $state.snapshot(st.data) : null,
       };
     });
 
@@ -196,6 +200,17 @@
   }
 
   let steps = $state(init.steps);
+
+  const fields = () => JSON.stringify([name, trigType, phrases, phraseDraft, trigTime, trigSun, trigSunOffset, trigEntityId,
+    trigTo, trigFor, weekdays, useTimeWindow, afterTime, beforeTime, deviceConditions, mode, description, steps]);
+  let origin = fields();
+  const edited = () => fields() !== origin;
+  onMount(() => trackDraft(edited, (url) => url.pathname === "/home-assistant"));
+
+  /** Можно ли закрыть конструктор: спрашивает, если есть правки. */
+  export async function canClose() {
+    return !edited() || await askLeave();
+  }
 
   let stepCounts = $derived.by(() => {
     const counts = new Map();
@@ -301,7 +316,12 @@
         }
         return st;
       });
-      if (changed) steps = next;
+      if (changed) {
+        // Подстановка записанных фраз — не правка пользователя.
+        const untouched = fields() === origin;
+        steps = next;
+        if (untouched) origin = fields();
+      }
     } catch {
       // Игнорируем ошибку, если мост ещё не инициализирован
     }
@@ -489,7 +509,7 @@
         kind: "service",
         service: "script.turn_on",
         entity_id: r.entity,
-        data: hasData ? { variables: structuredClone(r.service_data) } : null,
+        data: hasData ? { variables: $state.snapshot(r.service_data) } : null,
       };
     } else if (d === "notify") {
       step = {
@@ -594,7 +614,7 @@
   function patchStepData(idx, updater) {
     const cur = steps[idx];
     if (!cur) return;
-    const next = cur.data ? structuredClone(cur.data) : {};
+    const next = cur.data ? $state.snapshot(cur.data) : {};
     updater(next);
     for (const k of Object.keys(next)) {
       if (next[k] === undefined || next[k] === null || next[k] === "") {
@@ -693,7 +713,7 @@
   function toggleEffect(idx, enabled, ent) {
     patchStepData(idx, (next) => {
       if (enabled) {
-        next.effect = ent?.attributes?.effect || ent?.attributes?.effect_list?.[0] || "colorloop";
+        next.effect = ent?.attributes?.effect || effectsOf(ent)[0] || "colorloop";
       } else {
         delete next.effect;
       }
@@ -924,7 +944,7 @@
       <h2>{init.id ? "Редактировать сценарий" : "Новый сценарий «ЕСЛИ → ТО»"}</h2>
       <p>Выберите, когда сценарий должен запускаться и что сделать по порядку.</p>
     </div>
-    <button type="button" class="btn ghost sm" onclick={onclose} aria-label="Закрыть конструктор">
+    <button type="button" class="btn ghost sm" onclick={async () => { if (await canClose()) onclose(); }} aria-label="Закрыть конструктор">
       {@html svg("x", "ti")} Закрыть
     </button>
   </header>
@@ -939,23 +959,11 @@
       </div>
     </div>
 
-    <div class="trig-cards" role="radiogroup" aria-label="Когда запускать">
-      {#each TRIG_TYPES as tt (tt.id)}
-        <button
-          type="button"
-          class="tcard"
-          class:on={trigType === tt.id}
-          role="radio"
-          aria-checked={trigType === tt.id}
-          onclick={() => { trigType = tt.id; }}
-        >
-          <span class="tc-ic">{@html svg(tt.icon)}</span>
-          <span class="tc-txt">
-            <b>{tt.title}</b>
-            <small>{tt.hint}</small>
-          </span>
-        </button>
-      {/each}
+    <div class="f">
+      <label for="rule-when">Когда запускать</label>
+      <SettingSelect id="rule-when" label="Когда запускать" value={trigType}
+        options={TRIG_TYPES.map(tt => [tt.id, tt.title])} onchange={(id) => trigType = id} />
+      <small class="hint">{TRIG_TYPES.find(tt => tt.id === trigType)?.hint}</small>
     </div>
 
     <div class="trig-cfg">
@@ -1019,10 +1027,8 @@
 
       {:else if trigType === "sun"}
         <div class="row">
-          <div class="seg" role="group" aria-label="Событие солнца">
-            <button type="button" class:on={trigSun === "sunset"} onclick={() => trigSun = "sunset"}>На закате</button>
-            <button type="button" class:on={trigSun === "sunrise"} onclick={() => trigSun = "sunrise"}>На рассвете</button>
-          </div>
+          <SettingSelect label="Событие солнца" value={trigSun} options={[["sunset", "На закате"], ["sunrise", "На рассвете"]]}
+            onchange={(next) => trigSun = next} />
           <select aria-label="Смещение по времени" bind:value={trigSunOffset}>
             {#each sunOffsetsList as [val, label] (val)}
               <option value={val}>{label}</option>
@@ -1145,8 +1151,8 @@
     </div>
   </section>
 
-  <details class="step-box">
-    <summary>Описание и поведение при повторном запуске</summary>
+  <section class="step-box">
+    <h3 class="pref-title">Описание и поведение при повторном запуске</h3>
     <div class="f">
       <label for="rb-description">Описание сценария</label>
       <textarea id="rb-description" maxlength="400" bind:value={description}></textarea>
@@ -1160,7 +1166,7 @@
         <option value="parallel">Запустить параллельно</option>
       </select>
     </div>
-  </details>
+  </section>
 
   <div class="flow-sep" aria-hidden="true">
     <span>{@html svg("arrowDown", "ti")} ТОГДА ВЫПОЛНИТЬ ПО ПОРЯДКУ</span>
@@ -1228,8 +1234,8 @@
                     <button class="btn sm" type="button" disabled={soundBusy || !st.sound} onclick={() => playSound(st)}>Прослушать</button>
                     {#if sounds.find(cue => cue.id === st.sound)?.custom}
                       <button class="btn sm" type="button" disabled={soundBusy}
-                        onclick={() => {
-                          if (confirm("Удалить этот звук с колонки? Сценарии, которые его используют, нужно обновить.")) {
+                        onclick={async () => {
+                          if (await ask("Удалить этот звук с колонки? Сценарии, которые его используют, нужно обновить.")) {
                             void soundAction(async () => {
                               await api("DELETE", "/api/home-assistant/sounds/" + encodeURIComponent(st.sound));
                               st.sound = "";
@@ -1248,12 +1254,12 @@
                       <input type="range" min="5" max="100" step="5" bind:value={st.volume}>
                     </label>
                   {/if}
-                  <details>
-                    <summary>Загрузить свой сигнал</summary>
+                  <section class="pref-group">
+                    <h3 class="pref-title">Загрузить свой сигнал</h3>
                     <p class="note">Ogg Opus (.opus или .ogg), до 5 секунд и 128 КиБ.</p>
                     <label class="say-prof">Название <input type="text" maxlength="80" bind:value={soundName} placeholder="Имя из файла"></label>
                     <input type="file" aria-label="Загрузить звуковой сигнал" accept=".opus,.ogg,audio/ogg" disabled={soundBusy} onchange={event => uploadSound(event, st)}>
-                  </details>
+                  </section>
                   {#if soundError}<p class="note" role="alert">{soundError}</p>{/if}
                 </div>
               {:else if st.kind === "say"}
@@ -1558,7 +1564,7 @@
                     {/if}
 
                     {#if st.data?.effect}
-                      {@const effectList = Array.isArray(ent?.attributes?.effect_list) ? ent.attributes.effect_list : []}
+                      {@const effectList = effectsOf(ent)}
                       <div class="le-row">
                         <span class="le-lbl">Эффект</span>
                         <select
@@ -1642,12 +1648,8 @@
           <button type="button" class="btn ghost sm" onclick={() => picker = null}>Готово</button>
         </div>
         {#if pickerRooms.length > 0}
-          <div class="pk-rooms">
-            <button type="button" class="pchip" class:on={pickerRoom === "all"} onclick={() => pickerRoom = "all"}>Все</button>
-            {#each pickerRooms as r (r)}
-              <button type="button" class="pchip" class:on={pickerRoom === r} onclick={() => pickerRoom = r}>{r}</button>
-            {/each}
-          </div>
+          <SettingSelect label="Комната" value={pickerRoom} options={[["all", "Все комнаты"], ...pickerRooms.map(r => [r, r])]}
+            onchange={(room) => pickerRoom = room} />
         {/if}
         {#if actionDevices.length === 0}
           <p class="hint">Ничего не найдено — попробуйте сбросить поиск или комнату.</p>
@@ -1752,7 +1754,7 @@
         >
       </div>
       <div class="save-btns">
-        <button type="button" class="btn ghost" onclick={onclose} disabled={busy}>Отмена</button>
+        <button type="button" class="btn ghost" onclick={async () => { if (await canClose()) onclose(); }} disabled={busy}>Отмена</button>
         <button type="submit" class="btn primary save" disabled={!canSave}>
           {busy ? "Сохраняю…" : init.id ? "Сохранить изменения" : "Сохранить сценарий"}
         </button>
@@ -1777,19 +1779,6 @@
   .sb-head small { display: block; color: var(--fg3); font-size: 12px; }
   .badge-num { display: grid; place-items: center; flex: none; width: 28px; height: 28px; border-radius: 50%; background: var(--acc); color: var(--on-acc); font-weight: 700; font-size: 14px; }
 
-  .trig-cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 8px; }
-  .tcard { display: flex; align-items: flex-start; gap: 10px; min-width: 0; padding: 11px 12px; text-align: left; border-radius: 12px;
-    border: 1px solid var(--line2); background: var(--card); color: var(--fg); cursor: pointer;
-    transition: border-color .14s var(--ease), background-color .14s var(--ease); }
-  .tcard:hover { border-color: var(--line3); }
-  .tcard.on { border-color: var(--acc); background: var(--acc-soft); }
-  .tc-ic { display: grid; place-items: center; width: 32px; height: 32px; border-radius: 9px; background: var(--raise); color: var(--fg2); flex: none; }
-  .tcard.on .tc-ic { background: var(--acc); color: var(--on-acc); }
-  .tc-ic :global(.i) { width: 17px; height: 17px; }
-  .tc-txt { display: grid; gap: 2px; min-width: 0; }
-  .tc-txt b { font-size: 13.5px; }
-  .tc-txt small { font-size: 11.5px; color: var(--fg3); line-height: 15px; }
-  .tcard.on .tc-txt small { color: var(--acc-ink); }
 
   .trig-cfg { display: grid; gap: 12px; min-width: 0; }
   .hint { margin: 0; font-size: 12px; color: var(--fg3); line-height: 1.45; }
@@ -1799,7 +1788,7 @@
     background: var(--acc-soft); color: var(--acc-ink); border: 1px solid color-mix(in srgb, var(--acc) 35%, transparent); font-size: 13px; }
   .ph-chip button { display: grid; place-items: center; width: 20px; height: 20px; padding: 0; border: 0; border-radius: 50%;
     background: none; color: inherit; cursor: pointer; }
-  .ph-chip button:hover { background: rgb(255 255 255 / .12); }
+  .ph-chip button:hover { background: color-mix(in srgb,var(--fg) 12%,transparent); }
 
   .time-row { display: flex; flex-wrap: wrap; gap: 14px; align-items: flex-start; }
   .days { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
@@ -1847,10 +1836,10 @@
   .color-pick { position: relative; display: inline-flex; align-items: center; gap: 7px; padding: 3px 9px 3px 5px;
     border-radius: 999px; border: 1px solid var(--line2); background: var(--raise); cursor: pointer; }
   .color-pick input[type="color"] { position: absolute; inset: 0; width: 100%; height: 100%; opacity: 0; cursor: pointer; }
-  .swatch-cur { width: 16px; height: 16px; border-radius: 50%; border: 1px solid rgb(255 255 255 / .22); flex: none; }
+  .swatch-cur { width: 16px; height: 16px; border-radius: 50%; border: 1px solid color-mix(in srgb,var(--fg) 24%,transparent); flex: none; }
   .color-pick code { font-size: 11px; color: var(--fg2); }
   .swatches { display: flex; flex-wrap: wrap; gap: 6px; }
-  .swatch { width: 22px; height: 22px; padding: 0; border-radius: 50%; background: var(--sw); border: 2px solid rgb(255 255 255 / .16);
+  .swatch { width: 22px; height: 22px; padding: 0; border-radius: 50%; background: var(--sw); border: 2px solid color-mix(in srgb,var(--fg) 18%,transparent);
     cursor: pointer; transition: transform .12s var(--ease), border-color .12s var(--ease); }
   .swatch:hover { transform: scale(1.12); border-color: var(--fg); }
   .swatch.on { border-color: var(--fg); box-shadow: 0 0 0 2px var(--bg), 0 0 0 4px var(--fg); }
@@ -1883,9 +1872,6 @@
   .picker { display: grid; gap: 10px; min-width: 0; padding: 12px; border-radius: 12px; background: var(--card); border: 1px solid var(--line2); }
   .pk-head { display: flex; align-items: center; gap: 8px; justify-content: space-between; }
   .pk-head input { flex: 1; min-width: 0; height: 34px; }
-  .pk-rooms { display: flex; flex-wrap: wrap; gap: 6px; }
-  .pchip { height: 26px; padding: 0 10px; border-radius: 999px; border: 1px solid var(--line2); background: var(--raise); color: var(--fg2); font-size: 12px; cursor: pointer; }
-  .pchip.on { background: var(--acc-soft); border-color: var(--acc); color: var(--acc-ink); }
   .pk-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(210px, 1fr)); gap: 6px; max-height: 250px; overflow-y: auto; padding-right: 2px; }
   .pk-item { display: flex; align-items: center; gap: 9px; padding: 8px 10px; border-radius: 10px; border: 1px solid var(--line); background: var(--bg);
     text-align: left; cursor: pointer; transition: border-color .14s var(--ease), background-color .14s var(--ease); }

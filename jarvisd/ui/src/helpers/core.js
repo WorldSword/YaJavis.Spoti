@@ -1,4 +1,5 @@
 // Общее: помощники, иконки, запросы к колонке, сообщения, пружины, ползунки, плашка переключателей.
+import { createSubscriber } from "svelte/reactivity";
 import { S, refreshRoute, reload, showGate } from "#state/panelState.js";
 // Веб-настройки Джарвиса на колонке. CSP запрещает inline-стили и обработчики.
 
@@ -8,7 +9,7 @@ export const $ = (s, el = document) => el.querySelector(s);
 export const $$ = (s, el = document) => [...el.querySelectorAll(s)];
 export const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 export const plural = (n, one, few, many) => { const a = Math.abs(n) % 100, b = a % 10; return a > 10 && a < 20 ? many : b === 1 ? one : b >= 2 && b <= 4 ? few : many; };
-export const tip = (t) => `<span class="tip" tabindex="0" data-tip="${esc(t)}">?</span>`;
+export const tip = (t) => `<span class="tip" role="button" aria-label="Подсказка" aria-expanded="false" tabindex="0" data-tip="${esc(t)}">?</span>`;
 
 // Иконки (lucide, 16px, линия 1.5) и кольцо — знак Джарвиса: повторяет световое кольцо колонки.
 export const ICONS = {
@@ -21,6 +22,8 @@ export const ICONS = {
   speaker: `<path d="M11 4.702a.705.705 0 0 0-1.203-.498L6.413 7.587A1.4 1.4 0 0 1 5.416 8H3a1 1 0 0 0-1 1v6a1 1 0 0 0 1 1h2.416a1.4 1.4 0 0 1 .997.413l3.383 3.384A.705.705 0 0 0 11 19.298z"/><path d="M16 9a5 5 0 0 1 0 6"/>`,
   x: `<path d="M18 6 6 18M6 6l12 12"/>`,
   right: `<path d="m9 18 6-6-6-6"/>`,
+  up: `<path d="m18 15-6-6-6 6"/>`,
+  down: `<path d="m6 9 6 6 6-6"/>`,
   done: `<circle cx="12" cy="12" r="10"/><path d="m9 12 2 2 4-4"/>`,
   todo: `<circle cx="12" cy="12" r="10"/>`,
   mic: `<path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2M12 19v3"/>`,
@@ -45,10 +48,13 @@ export const ICONS = {
   wifi: `<path d="M5 12.5a10 10 0 0 1 14 0M8.5 16a5 5 0 0 1 7 0M12 19.5h.01M1.5 9a15 15 0 0 1 21 0"/>`,
   search: `<circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/>`,
   cloud: `<path d="M17.5 19H9a7 7 0 1 1 6.71-9h1.79a4.5 4.5 0 1 1 0 9Z"/>`,
+  clock: `<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/>`,
+  sun: `<circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1 1m12 12 1 1M5 19l1-1M18 6l1-1"/>`,
   moon: `<path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/>`,
   puzzle: `<path d="M15.39 4.39a1 1 0 0 0 1.68-.474 2.5 2.5 0 1 1 3.014 3.015 1 1 0 0 0-.474 1.68l1.683 1.682a2.414 2.414 0 0 1 0 3.414L19.61 15.39a1 1 0 0 1-1.68-.474 2.5 2.5 0 1 0-3.014 3.015 1 1 0 0 1 .474 1.68l-1.683 1.682a2.414 2.414 0 0 1-3.414 0L8.61 19.61a1 1 0 0 0-1.68.474 2.5 2.5 0 1 1-3.014-3.015 1 1 0 0 0 .474-1.68l-1.683-1.682a2.414 2.414 0 0 1 0-3.414L4.39 8.61a1 1 0 0 1 1.68.474 2.5 2.5 0 1 0 3.014-3.015 1 1 0 0 1-.474-1.68l1.683-1.682a2.414 2.414 0 0 1 3.414 0z"/>`,
   upload: `<path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4M17 8l-5-5-5 5M12 3v12"/>`,
   download: `<path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4M7 10l5 5 5-5M12 15V3"/>`,
+  grid: `<path d="M3 3h7v7H3zM14 3h7v7h-7zM14 14h7v7h-7zM3 14h7v7H3z"/>`,
   home: `<path d="M3 10.5 12 3l9 7.5V20a1 1 0 0 1-1 1h-5v-6h-6v6H4a1 1 0 0 1-1-1z"/>`,
   bolt: `<path d="M13 2 3 14h9l-1 8 10-12h-9l1-8z"/>`,
   heart: `<path d="M19 14c1.49-1.46 3-3.21 3-5.5A5.5 5.5 0 0 0 16.5 3c-1.76 0-3 .5-4.5 2-1.5-1.5-2.74-2-4.5-2A5.5 5.5 0 0 0 2 8.5c0 2.3 1.5 4.05 3 5.5l7 7Z"/>`,
@@ -58,8 +64,22 @@ export const ICONS = {
   list: `<path d="M12 12H3"/><path d="M16 6H3"/><path d="M12 18H3"/><path d="M21 12v6"/><path d="m18 15 3-3 3 3"/>`,
   mute: `<path d="M11 4.702a.705.705 0 0 0-1.203-.498L6.413 7.587A1.4 1.4 0 0 1 5.416 8H3a1 1 0 0 0-1 1v6a1 1 0 0 0 1 1h2.416a1.4 1.4 0 0 1 .997.413l3.383 3.384A.705.705 0 0 0 11 19.298z"/><path d="m22 9-6 6M16 9l6 6"/>`,
   telegram: `<path d="M14.536 21.686a.5.5 0 0 0 .937-.024l6.5-19a.496.496 0 0 0-.635-.635l-19 6.5a.5.5 0 0 0-.024.937l7.93 3.18a2 2 0 0 1 1.112 1.11z"/><path d="m21.854 2.147-10.94 10.939"/>`,
+  terminal: `<polyline points="4 17 10 11 4 5"/><line x1="12" x2="20" y1="19" y2="19"/>`,
+  logout: `<path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4M16 17l5-5-5-5M21 12H9"/>`,
+  pin: `<path d="m16 3 5 5-3 1-4 5-.5 4-8-8 4-.5 5-4Z M9.5 14.5 3 21"/>`,
+  eye: `<path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12Z"/><circle cx="12" cy="12" r="3"/>`,
+  eyeOff: `<path d="M10.7 5.1A10 10 0 0 1 12 5c6.5 0 10 7 10 7a17 17 0 0 1-2.2 3.1M6.6 6.6A16 16 0 0 0 2 12s3.5 7 10 7a9.7 9.7 0 0 0 5.4-1.6M9.9 9.9a3 3 0 0 0 4.2 4.2M2 2l20 20"/>`,
+  palette: `<path d="M12 22a10 10 0 1 1 10-10c0 2.8-2 4-4 4h-2.2a1.8 1.8 0 0 0-1.4 3c.8 1 .2 3-2.4 3Z"/><circle cx="7.5" cy="11.5" r=".6"/><circle cx="11" cy="7.5" r=".6"/><circle cx="16" cy="9.5" r=".6"/>`,
+  users: `<path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/>`,
+  grip: `<path d="M9 5h.01M9 12h.01M9 19h.01M15 5h.01M15 12h.01M15 19h.01"/>`,
 };
-export const icon = (name, cls = "") => `<svg class="ic${cls ? " " + cls : ""}" viewBox="0 0 24 24" aria-hidden="true">${ICONS[name]}</svg>`;
+// Свой набор иконок (state/iconPack.js). Разметка, где есть icon(), сама перерисуется, когда его сменят.
+let pack = {};
+let redraw;
+const watchPack = createSubscriber((update) => { redraw = update; return () => { redraw = undefined; }; });
+export function setIconPack(icons) { pack = icons || {}; redraw?.(); }
+export const packShape = (name) => { watchPack(); return Object.hasOwn(pack, name) ? pack[name] : undefined; };
+export const icon = (name, cls = "") => `<svg class="ic${cls ? " " + cls : ""}" viewBox="0 0 24 24" aria-hidden="true">${packShape(name) ?? ICONS[name]}</svg>`;
 export const ring = (state, cls = "") => `<svg class="ring ${state}${cls ? " " + cls : ""}" viewBox="0 0 48 48" aria-hidden="true"><circle class="track" cx="24" cy="24" r="20"/><circle class="arc" cx="24" cy="24" r="20"/></svg>`;
 // Раздел настроек: слева название и пояснение, справа сами поля.
 export const sec = (title, desc, body, id = "", after = "") => `<section class="sec"><div class="sec-h"><h2${id ? ` id="${id}"` : ""}>${title}</h2>${desc ? `<p>${desc}</p>` : ""}${after}</div><div class="sec-b">${body}</div></section>`;
@@ -67,13 +87,20 @@ export let dirty = false;     // несохранённые правки на с
 export function setDirty(v) { dirty = v; }
 
 export async function api(method, url, body, { signal } = {}) {
-  const r = await fetch(url, {
-    method,
-    headers: { "Content-Type": "application/json", "X-Jarvis": "1" },
-    body: body === undefined ? undefined : JSON.stringify(body),
-    credentials: "same-origin",
-    signal,
-  });
+  let r;
+  try {
+    r = await fetch(url, {
+      method,
+      headers: { "Content-Type": "application/json", "X-Jarvis": "1" },
+      body: body === undefined ? undefined : JSON.stringify(body),
+      credentials: "same-origin",
+      signal,
+    });
+  } catch (error) {
+    signal?.throwIfAborted();
+    // Браузер сообщает о разрыве по-английски («Failed to fetch»).
+    throw Object.assign(new Error("Нет связи с колонкой"), { offline: true, cause: error });
+  }
   let d = {};
   try { d = await r.json(); } catch { /* пусто */ }
   signal?.throwIfAborted();
@@ -82,7 +109,148 @@ export async function api(method, url, body, { signal } = {}) {
   return d;
 }
 
+// Render hints outside scroll containers and clipped cover backgrounds.
+if (typeof document !== "undefined") {
+  let hint, anchor, pinned, openedAt = 0, openScrollY = 0;
+  function hideHint() {
+    if (anchor?.classList.contains("tip")) {
+      anchor.setAttribute("aria-expanded", "false");
+      anchor.removeAttribute("aria-describedby");
+    }
+    hint?.remove();
+    anchor = null;
+    pinned = false;
+  }
+  function showHint(event) {
+    const target = event.target.closest?.("[data-tip]");
+    if (!target || !target.dataset.tip || target.disabled || event.pointerType === "touch"
+        || event.buttons || (event.type === "focusin" && !target.matches(":focus-visible"))) return;
+    if (anchor === target) return;
+    hideHint();
+    anchor = target;
+    openedAt = Date.now();
+    openScrollY = window.scrollY;
+    hint ??= document.createElement("div");
+    hint.className = "panel-tip";
+    hint.id = "panel-hint";
+    hint.role = "tooltip";
+    if (target.classList.contains("tip")) {
+      target.setAttribute("aria-expanded", "true");
+      target.setAttribute("aria-describedby", hint.id);
+    }
+    hint.setAttribute("popover", "manual");
+    hint.textContent = target.dataset.tip;
+    (target.closest("dialog[open]") || document.body).append(hint);
+    hint.showPopover?.();
+    const vv = window.visualViewport;
+    const vx = vv?.offsetLeft || 0;
+    const vy = vv?.offsetTop || 0;
+    const vw = vv?.width || innerWidth;
+    const vh = vv?.height || innerHeight;
+    const r = target.getBoundingClientRect();
+    const w = hint.offsetWidth, h = hint.offsetHeight;
+    hint.style.left = Math.max(vx + 8, Math.min(vx + vw - w - 8, (r.left + r.right - w) / 2)) + "px";
+    hint.style.top = Math.max(vy + 8, r.top >= vy + h + 16 ? r.top - h - 8 : Math.min(vy + vh - h - 8, r.bottom + 8)) + "px";
+  }
+  for (const type of ["pointerover", "focusin"]) document.addEventListener(type, showHint);
+  for (const type of ["pointerout", "focusout"]) document.addEventListener(type, event => {
+    if (!pinned && anchor?.contains(event.target) && !anchor.contains(event.relatedTarget)) hideHint();
+  });
+  document.addEventListener("pointerdown", event => {
+    if (event.target.closest?.(".tip[data-tip]")) {
+      event.preventDefault();
+      event.stopPropagation();
+      return;
+    }
+    if (!anchor?.contains(event.target) || !anchor.classList.contains("tip")) hideHint();
+  }, true);
+  function toggleHint(event) {
+    const target = event.target.closest?.(".tip[data-tip]");
+    if (!target) return;
+    // A question mark often lives inside a label for another setting.
+    event.preventDefault();
+    event.stopPropagation();
+    if (pinned && anchor === target) return hideHint();
+    showHint({target});
+    pinned = true;
+  }
+  document.addEventListener("click", toggleHint, true);
+  document.addEventListener("keydown", event => {
+    if ((event.key === "Enter" || event.key === " ") && !event.repeat) toggleHint(event);
+    if (event.key === "Tab") hideHint();
+  }, true);
+  document.addEventListener("keydown", event => { if (event.key === "Escape") hideHint(); });
+  document.addEventListener("scroll", () => {
+    if (pinned && Date.now() - openedAt < 250 && Math.abs(window.scrollY - openScrollY) < 12) return;
+    hideHint();
+  }, true);
+  window.addEventListener("resize", hideHint);
+  window.addEventListener("blur", hideHint);
+}
+
 let toastSequence = 0;
+let releaseToast;
+
+// Keep the notification inside the visible viewport, including when a phone
+// keyboard is open. Prefer an empty edge and avoid the current control.
+function positionToast(element) {
+  const view = window.visualViewport;
+  const left = (view?.offsetLeft || 0) + 12;
+  const top = (view?.offsetTop || 0) + 12;
+  const width = (view?.width || innerWidth) - 24;
+  const height = (view?.height || innerHeight) - 24;
+  element.style.maxWidth = Math.min(440, width) + "px";
+  const {width: w, height: h} = element.getBoundingClientRect();
+  const controls = [...document.querySelectorAll(
+    "button, input, textarea, select, a, [role=switch], [contenteditable], .phone-dock, .savebar, .chat-input, dialog[open]"
+  )].filter(el => el.checkVisibility?.({visibilityProperty:true}) ?? true)
+    .map(el => ({rect:el.getBoundingClientRect(), weight:el === document.activeElement ? 100 : el.matches(".phone-dock,.savebar") ? 10 : 1}))
+    .filter(({rect:r}) => r.width && r.height && r.bottom > top && r.top < top+height);
+  const xRoom = Math.max(0, width - w);
+  const yRoom = Math.max(0, height - h);
+  let best;
+  for (const dy of [yRoom, 0, yRoom-72, 72, yRoom/2]) {
+    if (dy < 0 || dy > yRoom) continue;
+    for (const dx of [xRoom, 0, xRoom/2]) {
+      const x = left + dx, y = top + dy;
+      let cost = 0;
+      for (const {rect:r, weight} of controls) {
+        const overlapX = Math.max(0, Math.min(x+w, r.right+6) - Math.max(x, r.left-6));
+        const overlapY = Math.max(0, Math.min(y+h, r.bottom+6) - Math.max(y, r.top-6));
+        cost += overlapX * overlapY * weight;
+      }
+      if (!best || cost < best.cost) best = { x, y, cost };
+    }
+  }
+  element.style.left = best.x + "px";
+  element.style.top = best.y + "px";
+}
+
+function trackToast(element) {
+  releaseToast?.();
+  element.showPopover?.();
+  positionToast(element);
+  const controller = new AbortController();
+  const {signal} = controller;
+  let frame;
+  const move = () => {
+    if (!frame) frame = requestAnimationFrame(() => { frame = 0; positionToast(element); });
+  };
+  const observer = new ResizeObserver(move);
+  observer.observe(element);
+  window.addEventListener("scroll", move, {capture:true, passive:true, signal});
+  window.addEventListener("resize", move, {signal});
+  window.visualViewport?.addEventListener("resize", move, {signal});
+  window.visualViewport?.addEventListener("scroll", move, {signal});
+  document.addEventListener("focusin", move, {signal});
+  releaseToast = () => {
+    controller.abort();
+    observer.disconnect();
+    cancelAnimationFrame(frame);
+    element.hidePopover?.();
+    releaseToast = null;
+  };
+}
 
 function displayToast(message, bad, duration) {
   const element = $("#toast");
@@ -90,10 +258,14 @@ function displayToast(message, bad, duration) {
   const sequence = ++toastSequence;
   element.textContent = message;
   element.className = "toast show" + (bad ? " bad" : "");
+  trackToast(element);
   clearTimeout(toast.t);
   if (duration > 0) {
     toast.t = setTimeout(() => {
-      if (sequence === toastSequence) element.className = "toast";
+      if (sequence === toastSequence) {
+        releaseToast?.();
+        element.className = "toast";
+      }
     }, duration);
   }
   return { element, sequence };
@@ -120,6 +292,7 @@ export function toastProgress(message) {
       if (!ownsToast()) return;
       ++toastSequence;
       clearTimeout(toast.t);
+      releaseToast?.();
       current.element.className = "toast";
     },
   };
@@ -159,10 +332,16 @@ globalThis.document?.addEventListener("click", (e) => {
 // скопировать текст: на http (адрес колонки в сети) navigator.clipboard недоступен — запасной способ
 export async function copyText(text) {
   try { await navigator.clipboard.writeText(text); return; } catch { /* ниже */ }
+  const prev = document.activeElement;
   const t = document.createElement("textarea");
   t.value = text; t.setAttribute("readonly", ""); t.style.position = "fixed"; t.style.opacity = "0";
   document.body.appendChild(t); t.select();
-  try { document.execCommand("copy"); } finally { t.remove(); }
+  try {
+    if (!document.execCommand("copy")) throw new Error("copy failed");
+  } finally {
+    t.remove();
+    if (prev instanceof HTMLElement && prev.isConnected) prev.focus({ preventScroll: true });
+  }
 }
 
 // ---------------------------------------------------------------- пружины (как в designbookmark motion: stiffness/damping)
@@ -208,13 +387,18 @@ export function jelly(root, o) {
   const X = Motion.S(toX(o.value ?? min), 900, 50), DX = Motion.S(X.x, 260, 18), DY = Motion.S(CY, 420, 22), DS = Motion.S(REST, 420, 22), PS = Motion.S(1, 520, 16);
   const tune = (s, k, c) => { s.k = k; s.c = Motion.reduce ? 2 * Math.sqrt(k) : c; };
   const rubber = (x, a, b, d = 18) => x < a ? a - (1 - 1 / ((a - x) * 0.55 / d + 1)) * d : x > b ? b + (1 - 1 / ((x - b) * 0.55 / d + 1)) * d : x;
-  const localX = (e) => e.clientX - root.getBoundingClientRect().left;
+  const localX = (e) => {
+    const rect = root.getBoundingClientRect();
+    W = root.clientWidth || W;
+    return (e.clientX - rect.left) * W / (rect.width || W || 1);
+  };
   let dragging = false, hover = false, lifted = false, lastSent = null;
   const sync = () => { const up = dragging || lifted; DY.t = up ? CY + RISE : CY; DS.t = up ? 1 : REST; PS.t = dragging ? 1.18 : hover ? 1.1 : 1; Motion.add(anim); };
   const value = () => snap(toV(Motion.clamp(X.t, R, W - R)));
 
   root.addEventListener("pointerdown", (e) => {
-    if (o.disabled?.()) return;
+    if (o.disabled?.() || !e.isPrimary || e.button !== 0 || !root.clientWidth) return;
+    lastSent = null;
     dragging = true; try { root.setPointerCapture(e.pointerId); } catch { /* */ }
     tune(X, 900, 50); X.t = rubber(localX(e), R, W - R); sync();
   });
@@ -223,11 +407,16 @@ export function jelly(root, o) {
     X.t = rubber(localX(e), R, W - R);
     const v = value(); if (v !== lastSent) { lastSent = v; o.onInput?.(v); }
   });
-  const end = () => {
-    if (!dragging) return;
-    dragging = false; tune(X, 300, 14); X.t = Motion.clamp(X.t, R, W - R);
-    if (o.step) X.t = toX(value());
-    sync(); o.onChange?.(value());
+  const end = (e) => {
+    if (!dragging || !e.isPrimary) return;
+    // A playback tick can replace X.t as soon as the handle is released.
+    const v = e.type === "pointercancel" ? value() : snap(toV(localX(e)));
+    dragging = false;
+    tune(X, 300, 14);
+    X.t = toX(v);
+    if (e.type === "pointercancel") o.onCancel?.();
+    else o.onChange?.(v);
+    sync();
   };
   root.addEventListener("pointerup", end); root.addEventListener("pointercancel", end);
   root.addEventListener("pointerenter", (e) => { if (e.pointerType === "mouse") { hover = true; sync(); } });

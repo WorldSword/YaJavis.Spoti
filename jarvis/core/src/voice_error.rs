@@ -39,6 +39,7 @@ pub enum FailureKind {
     ChatGptVoiceLimit,
     BillingRequired,
     ModelUnavailable,
+    ProviderBusy,
     VpnBlocked,
     RtcConnect,
     NetworkError,
@@ -59,6 +60,7 @@ impl FailureKind {
             FailureKind::QuotaUnknown => "quota_exceeded",
             FailureKind::ChatGptVoiceLimit => "chatgpt_voice_limit",
             FailureKind::BillingRequired => "billing_required",
+            FailureKind::ProviderBusy => "provider_busy",
             FailureKind::ModelUnavailable => "model_unavailable",
             FailureKind::VpnBlocked => "vpn_blocked",
             FailureKind::RtcConnect => "rtc_connect",
@@ -203,6 +205,7 @@ impl VoiceFailure {
                     format!("У {svc_gen} недостаточно оплаченных кредитов или не включён биллинг{model_ctx}.")
                 }
             }
+            FailureKind::ProviderBusy => format!("{svc} сейчас перегружен. Попробуйте ещё раз чуть позже."),
             FailureKind::ModelUnavailable => {
                 format!("Выбранная голосовая модель {svc_gen} недоступна. Проверьте настройки ассистента.")
             }
@@ -520,6 +523,8 @@ fn contains_http(lower: &str, code: &str) -> bool {
         || lower.ends_with(&format!(" {code}"))
 }
 
+pub const GOOGLE_SUSPENDED: &str = "Google заблокировал проект этого ключа. Создайте ключ в другом проекте AI Studio или обжалуйте блокировку.";
+
 /// Классифицировать текстовую/протокольную ошибку провайдера в структурированный `VoiceFailure`.
 pub fn classify(
     provider: &str,
@@ -548,6 +553,9 @@ pub fn classify(
         expected: false,
     };
 
+    if provider == "gemini" && (lower.contains("experiencing high demand") || lower.contains("model is overloaded")) {
+        return mk(stage, FailureKind::ProviderBusy, retry_after_s, "Gemini временно перегружен. Повторите запрос чуть позже.", true);
+    }
     if stage == Stage::Audio {
         return mk(stage, FailureKind::AudioError, None, "Проверьте динамик колонки и повторите попытку.", true);
     }
@@ -580,6 +588,17 @@ pub fn classify(
         || lower.contains("billing") && (lower.contains("enable") || lower.contains("not enabled") || lower.contains("account is not active") || lower.contains("paid"))
     {
         return mk(Stage::Auth, FailureKind::BillingRequired, None, "Проверьте биллинг и баланс сервиса или добавьте другой ключ.", false);
+    }
+
+    // Google закрыл проект или его служебный аккаунт. В живом разговоре это приходит с тем же кодом
+    // 1008, что и «нет такой модели», поэтому смотрим на текст (#396).
+    if provider == "gemini"
+        && (lower.contains("consumer_suspended")
+            || lower.contains("account_state_invalid")
+            || lower.contains("service account is deleted or disabled")
+            || lower.contains("has been suspended"))
+    {
+        return mk(Stage::Auth, FailureKind::AuthInvalid, None, GOOGLE_SUSPENDED, false);
     }
 
     // 401 / невалидный ключ / истёкший токен
@@ -689,6 +708,7 @@ pub fn classify(
         || lower.contains("permission_denied")
         || lower.contains("region")
         || lower.contains("access denied")
+        || lower.contains("аккаунту недоступен")
     {
         return mk(Stage::Auth, FailureKind::AccessDenied, None, "Проверьте права аккаунта, регион и маршрут VPN в «Подключениях».", false);
     }
@@ -794,8 +814,13 @@ mod tests {
         assert!(!region_phrase.contains("лимит"), "{region_phrase}");
         assert!(!region_phrase.contains("отклонены"), "{region_phrase}");
 
+        let busy = classify("gemini", Stage::Connect, "This model is currently experiencing high demand.", None, false);
+        assert_eq!(busy.kind, FailureKind::ProviderBusy);
+        assert!(busy.retryable);
         let perm = classify("gemini", Stage::Connect, "gemini ответил 403: PERMISSION_DENIED", None, false);
         assert_eq!(perm.kind, FailureKind::AccessDenied);
+        let cg_access = classify("chatgpt", Stage::Connect, "Аккаунту недоступен этот сервис ChatGPT", None, false);
+        assert_eq!(cg_access.kind, FailureKind::AccessDenied);
 
         // Обычный таймаут БЕЗ подтверждения от Proxy::route не должен винить VPN!
         let timeout = classify("openai", Stage::Connect, "Провайдер не ответил вовремя", None, false);
@@ -806,6 +831,16 @@ mod tests {
         let vpn = classify("openai", Stage::Connect, "VPN применяет настройки", None, true);
         assert_eq!(vpn.kind, FailureKind::VpnBlocked);
         assert!(vpn.alice_phrase(&tz).contains("через ВПН"));
+
+        for (raw, code) in [
+            ("The bound service account is deleted or disabled.", Some(1008)),
+            ("gemini ответил 403: [reason=CONSUMER_SUSPENDED, PERMISSION_DENIED]", None),
+            ("Consumer 'api_key:x' has been suspended.", Some(1008)),
+        ] {
+            let suspended = classify("gemini", Stage::Connect, raw, code, false);
+            assert_eq!(suspended.kind, FailureKind::AuthInvalid, "{raw}");
+            assert!(suspended.action.contains("заблокировал проект"));
+        }
 
         let model = classify("gemini", Stage::Connect, "gemini: models/bad is not found", Some(1008), false);
         assert_eq!(model.kind, FailureKind::ModelUnavailable);

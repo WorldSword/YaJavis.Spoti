@@ -4,7 +4,7 @@ use super::{App, bad, ok, reply};
 use crate::timers::{
     DEFAULT_ALARM_FADE_IN_S, DEFAULT_ALARM_VOLUME, DismissMode, Item, Kind, MAX_ALARM_FADE_IN_S,
     MAX_ALARM_VOLUME, MIN_ALARM_VOLUME, item_clock_hm, next_clock_fire, next_repeat_fire,
-    parse_hhmm,
+    next_reminder_repeat, parse_hhmm, parse_repeat_days, reminder_schedule,
 };
 use axum::{
     Json,
@@ -13,24 +13,7 @@ use axum::{
     response::Response,
 };
 use serde_json::{Value, json};
-use std::time::{Duration, Instant};
-
-fn parse_repeat_days(v: &Value) -> Result<Vec<u8>, String> {
-    let Some(arr) = v.as_array() else {
-        return Err("Дни повтора должны быть массивом чисел 0..6".into());
-    };
-    let mut days = Vec::with_capacity(arr.len());
-    for entry in arr {
-        let Some(d) = entry.as_u64().and_then(|x| u8::try_from(x).ok()).filter(|x| *x < 7) else {
-            return Err("Некорректный день недели (ожидается 0..6)".into());
-        };
-        if !days.contains(&d) {
-            days.push(d);
-        }
-    }
-    days.sort_unstable();
-    Ok(days)
-}
+use std::time::Duration;
 
 fn parse_alarm_volume(v: &Value) -> Result<u8, &'static str> {
     let Some(n) = v.as_i64() else {
@@ -119,9 +102,15 @@ fn timer_item_json(app: &App, now_z: &jiff::Zoned, item: &Item) -> Value {
         "id": item.id,
         "kind": item.kind,
         "fire_at": item.fire_at,
+        "date": jiff::Timestamp::from_second(item.fire_at).ok()
+            .map(|t| t.to_zoned(now_z.time_zone().clone()).date().to_string()),
         "duration_s": item.duration_s,
         "label": item.label,
         "repeat_days": item.repeat_days,
+        "repeat_seconds": item.reminder_interval.as_ref().map(|r| r.seconds),
+        "repeat_until": item.reminder_interval.as_ref().and_then(|r| r.until_at)
+            .and_then(|at| item_clock_hm(at, now_z.time_zone()))
+            .map(|(h, m)| format!("{h:02}:{m:02}")),
         "enabled": item.enabled,
         "dismiss_mode": item.dismiss_mode,
         "fade_in_s": item.fade_in_s,
@@ -130,7 +119,9 @@ fn timer_item_json(app: &App, now_z: &jiff::Zoned, item: &Item) -> Value {
         "stream_provider": stream_provider,
         "stream_available": stream_available,
         "time": time,
-        "remaining_s": (item.fire_at - now_u).max(0),
+        "remaining_s": item.remaining(now_u),
+        "paused": item.paused_s.is_some(),
+        "snooze_at": item.snooze_at,
         "sound": sound,
     })
 }
@@ -143,6 +134,26 @@ fn all_items_json(app: &App, now_z: &jiff::Zoned) -> Vec<Value> {
         .collect()
 }
 
+/// Отложенные действия для того же списка «Расписание».
+fn delayed_json(now_z: &jiff::Zoned) -> Vec<Value> {
+    let now_u = now_z.timestamp().as_second();
+    let Some(store) = crate::delayed::get() else { return vec![] };
+    store.list().iter().map(|a| {
+        let at = jiff::Timestamp::from_second(a.fire_at).ok().map(|t| t.to_zoned(now_z.time_zone().clone()));
+        json!({
+            "id": a.id, "kind": "action", "label": a.label(), "enabled": true,
+            "time": at.as_ref().map(|z| format!("{:02}:{:02}", z.hour(), z.minute())),
+            "date": at.map(|z| z.date().to_string()),
+            "remaining_s": (a.fire_at - now_u).max(0),
+        })
+    }).collect()
+}
+
+pub async fn stopwatch(State(app): State<App>, Json(action): Json<crate::stopwatch::Action>) -> Response {
+    app.timers.stopwatch.apply(action);
+    ok()
+}
+
 pub async fn timers_list(State(app): State<App>) -> Json<Value> {
     let now_z = app.store.with(|s| s.now());
     let now_u = now_z.timestamp().as_second();
@@ -151,11 +162,15 @@ pub async fn timers_list(State(app): State<App>) -> Json<Value> {
         .ringing_item()
         .map(|item| timer_item_json(&app, &now_z, &item));
     Json(json!({
+        "stopwatch": app.timers.stopwatch.snapshot(),
         "ringing": ringing,
         "items": all_items_json(&app, &now_z),
+        "delayed": delayed_json(&now_z),
         "default_sound": default_alarm_sound_json(&app),
         "stream_providers": stream_providers_json(&app),
         "now": now_u,
+        "today": now_z.date().to_string(),
+        "next_hour": (now_z.clone() + jiff::Span::new().hours(1)).strftime("%Y-%m-%dT%H:%M").to_string(),
     }))
 }
 
@@ -212,7 +227,7 @@ pub async fn timers_add(State(app): State<App>, Json(v): Json<Value>) -> Respons
         let Some(fire_at) = next_clock_fire(&now_z, h, m, &days) else {
             return bad("Не удалось вычислить время будильника");
         };
-        let item = app.timers.add_alarm_with_options(
+        let item = match app.timers.try_add_alarm_with_options(
             fire_at,
             label,
             days,
@@ -221,7 +236,10 @@ pub async fn timers_add(State(app): State<App>, Json(v): Json<Value>) -> Respons
             enabled,
             stream_url,
             volume,
-        );
+        ) {
+            Ok(item) => item,
+            Err(e) => return bad(e),
+        };
         return reply(
             StatusCode::OK,
             json!({
@@ -232,17 +250,15 @@ pub async fn timers_add(State(app): State<App>, Json(v): Json<Value>) -> Respons
     }
 
     if kind_str == "reminder" {
-        let fire_at = if let Some(mins) = v["in_minutes"].as_i64().filter(|m| *m > 0) {
-            now_u + mins * 60
-        } else if let Some((h, m)) = v["time"].as_str().and_then(parse_hhmm) {
-            let Some(ts) = next_clock_fire(&now_z, h, m, &[]) else {
-                return bad("Не удалось вычислить время напоминания");
-            };
-            ts
-        } else {
-            return bad("Укажите time (ЧЧ:ММ) или in_minutes");
+        if label.is_empty() { return bad("О чём напомнить?"); }
+        let schedule = match reminder_schedule(&now_z, &v) {
+            Ok(schedule) => schedule,
+            Err(e) => return bad(e),
         };
-        let item = app.timers.add(Kind::Reminder, fire_at, 0, label, vec![]);
+        let item = match app.timers.try_add_reminder(schedule, label) {
+            Ok(item) => item,
+            Err(e) => return bad(e),
+        };
         return reply(
             StatusCode::OK,
             json!({
@@ -252,13 +268,14 @@ pub async fn timers_add(State(app): State<App>, Json(v): Json<Value>) -> Respons
         );
     }
 
-    let secs = v["seconds"].as_i64().unwrap_or(0)
-        + v["minutes"].as_i64().unwrap_or(0) * 60
-        + v["hours"].as_i64().unwrap_or(0) * 3600;
+    let secs = crate::timers::duration_arg(&v);
     if !(1..=86400).contains(&secs) {
         return bad("Укажите длительность таймера от 1 секунды до 24 часов");
     }
-    let item = app.timers.add(Kind::Timer, now_u + secs, secs, label, vec![]);
+    let item = match app.timers.try_add(Kind::Timer, now_u + secs, secs, label, vec![]) {
+        Ok(item) => item,
+        Err(e) => return bad(e),
+    };
     reply(
         StatusCode::OK,
         json!({
@@ -276,6 +293,15 @@ pub async fn timers_update(
     let now_z = app.store.with(|s| s.now());
     let now_u = now_z.timestamp().as_second();
 
+    if let Some(action) = v["action"].as_str() {
+        return match app.timers.timer_action(&id,action,now_u) {
+            Ok(_) => reply(StatusCode::OK,json!({"items":all_items_json(&app,&now_z)})),
+            Err(e) => bad(e),
+        };
+    }
+    if app.timers.get(&id).is_some_and(|i| i.kind == Kind::Timer) {
+        return bad("Укажите действие таймера.");
+    }
     let new_label = v
         .get("label")
         .and_then(Value::as_str)
@@ -340,6 +366,24 @@ pub async fn timers_update(
         if let Some(l) = &new_label {
             it.label = l.clone();
         }
+        if it.kind == Kind::Reminder {
+            if it.label.is_empty() { return Err("О чём напомнить?".into()); }
+            if ["time", "date", "in_minutes", "minutes", "seconds", "hours", "repeat_days",
+                "repeat_seconds", "repeat_until"].iter().any(|key| !v[*key].is_null()) {
+                reminder_schedule(&now_z, &v)?.apply(it);
+                it.enabled = new_enabled.unwrap_or(true);
+                it.snooze_at = None;
+                return Ok(());
+            }
+            if let Some(enabled) = new_enabled {
+                if enabled && it.fire_at <= now_u && shift_mins.is_none() {
+                    it.fire_at = next_reminder_repeat(it, &now_z)
+                        .ok_or("Укажите новое время напоминания.")?;
+                }
+                it.enabled = enabled;
+            }
+            if shift_mins.is_none() { return Ok(()); }
+        }
         let days_changed = new_days.is_some();
         if let Some(days) = &new_days {
             it.repeat_days = days.clone();
@@ -355,6 +399,7 @@ pub async fn timers_update(
         }
         if let Some(en) = new_enabled {
             it.enabled = en;
+            it.snooze_at = None;
         }
         if let Some(su) = &new_stream_url {
             it.stream_url = su.clone();
@@ -365,6 +410,9 @@ pub async fn timers_update(
             let shifted = base + shift * 60;
             if shifted <= now_u {
                 return Err("Нельзя перенести будильник в прошлое.".into());
+            }
+            if it.reminder_interval.as_ref().and_then(|r| r.until_at).is_some_and(|end| shifted > end) {
+                return Err("Новое время позже окончания повторов.".into());
             }
             it.fire_at = shifted;
             if shift > 0 && new_enabled.is_none() {
@@ -401,11 +449,27 @@ pub async fn timers_update(
 
 pub async fn timers_delete(State(app): State<App>, Path(id): Path<String>) -> Response {
     app.engine.stop_alarm_preview();
-    if app.timers.remove(&id) {
-        let _ = crate::sounds::delete_alarm_sound_for(&app.data_dir, Some(&id));
-        ok()
-    } else {
-        bad("Таймер или будильник не найден")
+    if let Some(store) = crate::delayed::get() {
+        match store.remove(std::slice::from_ref(&id)) {
+            Ok(gone) if !gone.is_empty() => return ok(),
+            Ok(_) => {}
+            Err(e) => return bad(e),
+        }
+    }
+    match app.timers.remove(&id) {
+        Ok(true) => {
+            let _ = crate::sounds::delete_alarm_sound_for(&app.data_dir, Some(&id));
+            ok()
+        }
+        Ok(false) => bad("Запись в расписании не найдена"),
+        Err(e) => bad(e),
+    }
+}
+
+pub async fn timers_snooze(State(app): State<App>) -> Response {
+    match app.engine.snooze_alarm() {
+        Ok(()) => reply(StatusCode::OK,json!({"ok":true})),
+        Err(e) => bad(e),
     }
 }
 
@@ -620,7 +684,8 @@ pub async fn alarm_item_sound_test(
 }
 
 pub async fn bt_get(State(app): State<App>) -> Json<Value> {
-    let st = tokio::task::spawn_blocking(crate::bluetooth::status)
+    let s = app.store.get();
+    let st = tokio::task::spawn_blocking(move || crate::bluetooth::status_for(&s))
         .await
         .unwrap_or_default();
     let mut v = json!(st);
@@ -631,37 +696,296 @@ pub async fn bt_get(State(app): State<App>) -> Json<Value> {
 pub async fn bt_post(State(app): State<App>, Json(v): Json<Value>) -> Response {
     let action = v["action"].as_str().unwrap_or("").to_string();
     let name = v["name"].as_str().map(str::to_string);
-    if action == "name" {
-        let Some(name) = name.as_deref().and_then(crate::bluetooth::clean_name) else {
-            return bad("Имя должно быть от 1 до 32 символов");
-        };
-        if let Err(e) = app.store.update(|s| -> Result<(), std::io::Error> {
-            s.bt_name.clone_from(&name);
-            Ok(())
-        }) {
-            return bad(e.to_string());
-        }
-    }
-    let act_copy = action.clone();
-    let res = tokio::task::spawn_blocking(move || match act_copy.as_str() {
-        "pair" | "on" => crate::bluetooth::enable_pairing(name.as_deref()),
-        "name" => crate::bluetooth::set_alias(name.as_deref().unwrap_or_default()),
-        "off" => crate::bluetooth::disable(),
-        _ => Err("Неизвестное действие Bluetooth".into()),
-    })
-    .await
-    .unwrap_or_else(|e| Err(e.to_string()));
-    match res {
-        Ok(msg) => {
-            if matches!(action.as_str(), "pair" | "on") {
-                app.engine.leds.flash_bluetooth();
+    let mac = v["mac"].as_str().and_then(crate::bluetooth::normalize_mac);
+    let reply_status = |msg: String| {
+        let s = app.store.get();
+        let mut st = crate::bluetooth::status_for(&s);
+        let mut val = json!(st);
+        val["name"] = json!(s.bt_name);
+        let _ = &mut st;
+        reply(StatusCode::OK, json!({"ok": true, "message": msg, "status": val}))
+    };
+
+    match action.as_str() {
+        "name" => {
+            let Some(clean) = name.as_deref().and_then(crate::bluetooth::clean_name) else {
+                return bad("Имя должно быть от 1 до 32 символов");
+            };
+            if let Err(e) = app.store.update(|s| -> Result<(), std::io::Error> {
+                s.bt_name.clone_from(&clean);
+                Ok(())
+            }) {
+                return bad(e.to_string());
             }
-            let st = tokio::task::spawn_blocking(crate::bluetooth::status)
-                .await
-                .unwrap_or_default();
-            reply(StatusCode::OK, json!({"ok": true, "message": msg, "status": st}))
+            let c2 = clean.clone();
+            match tokio::task::spawn_blocking(move || crate::bluetooth::set_alias(&c2)).await {
+                Ok(Ok(msg)) => {
+                    let s = app.store.get();
+                    let st = tokio::task::spawn_blocking(move || crate::bluetooth::status_for(&s)).await.unwrap_or_default();
+                    let mut sv = json!(st);
+                    sv["name"] = json!(clean);
+                    reply(StatusCode::OK, json!({"ok": true, "message": msg, "status": sv}))
+                }
+                Ok(Err(e)) => bad(e),
+                Err(e) => bad(e.to_string()),
+            }
         }
-        Err(e) => bad(e),
+        "pair" | "on" | "off" => {
+            let act_copy = action.clone();
+            let res = tokio::task::spawn_blocking(move || match act_copy.as_str() {
+                "pair" | "on" => crate::bluetooth::enable_pairing(name.as_deref()),
+                _ => crate::bluetooth::disable(),
+            })
+            .await
+            .unwrap_or_else(|e| Err(e.to_string()));
+            match res {
+                Ok(msg) => {
+                    if action != "off" {
+                        app.engine.leds.flash_bluetooth();
+                    }
+                    let s = app.store.get();
+                    let st = tokio::task::spawn_blocking(move || crate::bluetooth::status_for(&s)).await.unwrap_or_default();
+                    let mut sv = json!(st);
+                    sv["name"] = json!(app.store.with(|s| s.bt_name.clone()));
+                    reply(StatusCode::OK, json!({"ok": true, "message": msg, "status": sv}))
+                }
+                Err(e) => bad(e),
+            }
+        }
+        "mode" => {
+            let mode = v["mode"].as_str().unwrap_or("").trim().to_string();
+            if !matches!(mode.as_str(), "sink" | "source") {
+                return bad("Нужно mode: sink или source");
+            }
+            if mode != "source" {
+                app.engine.mic.set_external_override(false);
+            }
+            if let Err(e) = app.store.update(|s| -> Result<(), std::io::Error> {
+                s.bt_mode = mode.clone();
+                crate::bluetooth::sync_settings(s);
+                Ok(())
+            }) {
+                return bad(e.to_string());
+            }
+            let s = app.store.get();
+            let q = s.bt_codec_quality.clone();
+            let with_mic = s.bt_route_mic;
+            let m2 = mode.clone();
+            let res = tokio::task::spawn_blocking(move || crate::bluetooth::ensure_bluealsa_mode(&m2, &q, with_mic))
+                .await
+                .unwrap_or_else(|e| Err(e.to_string()));
+            match res {
+                Ok(_) => {
+                    let s2 = app.store.get();
+                    let st = tokio::task::spawn_blocking(move || crate::bluetooth::status_for(&s2)).await.unwrap_or_default();
+                    let mut sv = json!(st);
+                    sv["name"] = json!(app.store.with(|s| s.bt_name.clone()));
+                    let msg = if mode == "source" {
+                        "Включён режим передачи на Bluetooth-устройство"
+                    } else {
+                        "Включён режим колонки"
+                    };
+                    reply(StatusCode::OK, json!({"ok": true, "message": msg, "status": sv}))
+                }
+                Err(e) => bad(e),
+            }
+        }
+        "routes" => {
+            let mut need_daemon_reload = false;
+            if let Err(e) = app.store.update(|s| -> Result<(), std::io::Error> {
+                if let Some(m) = v["mic"].as_bool() && s.bt_route_mic != m {
+                    s.bt_route_mic = m;
+                    need_daemon_reload = true;
+                }
+                if let Some(val) = v["voice"].as_bool() { s.bt_route_voice = val; }
+                if let Some(val) = v["music"].as_bool() { s.bt_route_music = val; }
+                if let Some(val) = v["sounds"].as_bool() { s.bt_route_sounds = val; }
+                if let Some(val) = v["auto_connect"].as_bool() { s.bt_auto_connect = val; }
+                if let Some(q) = v["codec_quality"].as_str() {
+                    let q = q.trim();
+                    if matches!(q, "auto" | "xq+" | "xq" | "high" | "medium") && s.bt_codec_quality != q {
+                        s.bt_codec_quality = q.to_string();
+                        need_daemon_reload = true;
+                    }
+                }
+                crate::bluetooth::sync_settings(s);
+                Ok(())
+            }) {
+                return bad(e.to_string());
+            }
+            let s = app.store.get();
+            if !s.bt_route_mic {
+                app.engine.mic.set_external_override(false);
+            }
+            if s.bt_mode == "source" && need_daemon_reload {
+                let q = s.bt_codec_quality.clone();
+                let with_mic = s.bt_route_mic;
+                let active_mac = crate::bluetooth::normalize_mac(&s.bt_active_mac);
+                let need_music = s.bt_route_music || !with_mic;
+                if let Err(e) = tokio::task::spawn_blocking(move || {
+                    let res = crate::bluetooth::ensure_bluealsa_mode("source", &q, with_mic)?;
+                    if let Some(mac) = active_mac {
+                        let _ = crate::bluetooth::connect_device(&mac, need_music);
+                    }
+                    Ok::<_, String>(res)
+                })
+                .await
+                .unwrap_or_else(|e| Err(e.to_string()))
+                {
+                    return bad(e);
+                }
+            }
+            let s2 = app.store.get();
+            let st = tokio::task::spawn_blocking(move || crate::bluetooth::status_for(&s2)).await.unwrap_or_default();
+            let mut sv = json!(st);
+            sv["name"] = json!(app.store.with(|s| s.bt_name.clone()));
+            reply(StatusCode::OK, json!({"ok": true, "message": "Настройки Bluetooth сохранены", "status": sv}))
+        }
+        "scan" => {
+            let saved = app.store.with(|s| s.bt_devices.clone());
+            let saved_set: std::collections::HashSet<String> = saved
+                .iter()
+                .filter_map(|d| crate::bluetooth::normalize_mac(&d.mac))
+                .collect();
+            let res = tokio::task::spawn_blocking(move || crate::bluetooth::scan_devices(&saved))
+                .await
+                .unwrap_or_else(|e| Err(e.to_string()));
+            match res {
+                Ok(_) => {
+                    let s2 = app.store.get();
+                    let st = tokio::task::spawn_blocking(move || crate::bluetooth::status_for(&s2)).await.unwrap_or_default();
+                    let nearby_count = st
+                        .devices
+                        .iter()
+                        .filter(|d| !d.connected && !d.paired && !saved_set.contains(&d.mac))
+                        .count();
+                    let msg = if nearby_count > 0 {
+                        format!("Найдено устройств: {nearby_count}")
+                    } else {
+                        "Новых устройств рядом не найдено. Переведите Bluetooth-устройство в режим сопряжения и повторите.".to_string()
+                    };
+                    let mut sv = json!(st);
+                    sv["name"] = json!(app.store.with(|s| s.bt_name.clone()));
+                    reply(StatusCode::OK, json!({"ok": true, "message": msg, "nearby_count": nearby_count, "status": sv}))
+                }
+                Err(e) => bad(e),
+            }
+        }
+        "connect" => {
+            let Some(mac) = mac else {
+                return bad("Укажите корректный MAC-адрес устройства");
+            };
+            let label = name.unwrap_or_default().trim().to_string();
+            let s0 = app.store.get();
+            let (q, with_mic) = (s0.bt_codec_quality.clone(), s0.bt_route_mic);
+            let need_music = s0.bt_route_music || !with_mic;
+            let m2 = mac.clone();
+            let res = tokio::task::spawn_blocking(move || {
+                crate::bluetooth::ensure_bluealsa_mode("source", &q, with_mic)?;
+                let result = crate::bluetooth::connect_device(&m2, need_music);
+                if result.is_err() && s0.bt_mode != "source" {
+                    let _ = crate::bluetooth::ensure_bluealsa_mode("sink", &q, with_mic);
+                }
+                result
+            })
+            .await
+            .unwrap_or_else(|e| Err(e.to_string()));
+            match res {
+                Ok(msg) => {
+                    let _ = app.store.update(|s| -> Result<(), std::io::Error> {
+                        s.bt_mode = "source".into();
+                        s.bt_active_mac = mac.clone();
+                        let devs = crate::bluetooth::list_devices(&s.bt_devices);
+                        let resolved_name = devs
+                            .into_iter()
+                            .find(|d| d.mac == mac)
+                            .map(|d| d.name)
+                            .filter(|n| !n.is_empty() && n != &mac)
+                            .unwrap_or_else(|| if label.is_empty() { mac.clone() } else { label });
+                        if let Some(existing) = s.bt_devices.iter_mut().find(|d| crate::bluetooth::normalize_mac(&d.mac).as_deref() == Some(mac.as_str())) {
+                            if !resolved_name.is_empty() { existing.name = resolved_name; }
+                            existing.mac = mac.clone();
+                        } else {
+                            s.bt_devices.push(crate::settings::BtSavedDevice { mac: mac.clone(), name: resolved_name, auto_connect: true });
+                        }
+                        crate::bluetooth::sync_settings(s);
+                        Ok(())
+                    });
+                    let s2 = app.store.get();
+                    let st = tokio::task::spawn_blocking(move || crate::bluetooth::status_for(&s2)).await.unwrap_or_default();
+                    let mut sv = json!(st);
+                    sv["name"] = json!(app.store.with(|s| s.bt_name.clone()));
+                    reply(StatusCode::OK, json!({"ok": true, "message": msg, "status": sv}))
+                }
+                Err(e) => bad(e),
+            }
+        }
+        "disconnect" => {
+            let Some(mac) = mac else {
+                return bad("Укажите MAC-адрес устройства");
+            };
+            app.engine.mic.set_external_override(false);
+            let m2 = mac.clone();
+            match tokio::task::spawn_blocking(move || crate::bluetooth::disconnect_device(&m2)).await {
+                Ok(Ok(msg)) => {
+                    let s2 = app.store.get();
+                    let st = tokio::task::spawn_blocking(move || crate::bluetooth::status_for(&s2)).await.unwrap_or_default();
+                    let mut sv = json!(st);
+                    sv["name"] = json!(app.store.with(|s| s.bt_name.clone()));
+                    reply(StatusCode::OK, json!({"ok": true, "message": msg, "status": sv}))
+                }
+                Ok(Err(e)) => bad(e),
+                Err(e) => bad(e.to_string()),
+            }
+        }
+        "forget" => {
+            let Some(mac) = mac else {
+                return bad("Укажите MAC-адрес устройства");
+            };
+            app.engine.mic.set_external_override(false);
+            let _ = app.store.update(|s| -> Result<(), std::io::Error> {
+                s.bt_devices.retain(|d| crate::bluetooth::normalize_mac(&d.mac).as_deref() != Some(mac.as_str()));
+                if crate::bluetooth::normalize_mac(&s.bt_active_mac).as_deref() == Some(mac.as_str()) {
+                    s.bt_active_mac.clear();
+                }
+                crate::bluetooth::sync_settings(s);
+                Ok(())
+            });
+            let m2 = mac.clone();
+            let _ = tokio::task::spawn_blocking(move || crate::bluetooth::forget_device(&m2)).await;
+            reply_status("Устройство удалено".into())
+        }
+        "device_auto" => {
+            let Some(mac) = mac else {
+                return bad("Укажите MAC-адрес устройства");
+            };
+            let on = v["auto_connect"].as_bool().unwrap_or(true);
+            let label = v["name"].as_str().unwrap_or("").trim().to_string();
+            if let Err(e) = app.store.update(|s| -> Result<(), std::io::Error> {
+                if let Some(d) = s.bt_devices.iter_mut().find(|d| crate::bluetooth::normalize_mac(&d.mac).as_deref() == Some(mac.as_str())) {
+                    d.auto_connect = on;
+                    if (d.name.is_empty() || d.name == d.mac) && !label.is_empty() {
+                        d.name = label.clone();
+                    }
+                } else {
+                    s.bt_devices.push(crate::settings::BtSavedDevice {
+                        mac: mac.clone(),
+                        name: if label.is_empty() { mac.clone() } else { label.clone() },
+                        auto_connect: on,
+                    });
+                }
+                crate::bluetooth::sync_settings(s);
+                Ok(())
+            }) {
+                return bad(e.to_string());
+            }
+            let s2 = app.store.get();
+            let st = tokio::task::spawn_blocking(move || crate::bluetooth::status_for(&s2)).await.unwrap_or_default();
+            let mut sv = json!(st);
+            sv["name"] = json!(app.store.with(|s| s.bt_name.clone()));
+            reply(StatusCode::OK, json!({"ok": true, "message": if on { "Автоподключение включено" } else { "Автоподключение выключено" }, "status": sv}))
+        }
+        _ => bad("Неизвестное действие Bluetooth"),
     }
 }
 
@@ -743,26 +1067,16 @@ pub async fn bio_list(State(app): State<App>) -> Json<Value> {
 pub async fn bio_enroll(State(app): State<App>, Json(v): Json<Value>) -> Response {
     let name = v["name"].as_str().unwrap_or("").trim().to_string();
     let profile_id = v["profile_id"].as_str().unwrap_or("").trim().to_string();
+    let replace = v["replace"].as_str().map(str::to_owned);
     if name.is_empty() {
         return bad("Введите имя");
     }
-    if !app.bio.available() {
-        return bad("Модуль биометрии jarvis-bio недоступен на этой системе");
+    if let Err(e) = app.bio.can_enroll(&name, replace.as_deref()) {
+        return bad(e);
     }
     let res = tokio::task::spawn_blocking(move || {
-        let (sub_id, rx) = app.engine.mic.subscribe(300);
-        let deadline = Instant::now() + Duration::from_secs(3);
-        let mut pcm: Vec<i16> = Vec::with_capacity(48000);
-        while pcm.len() < 40000 && Instant::now() < deadline {
-            if let Ok(frame) = rx.recv_timeout(Duration::from_millis(200)) {
-                pcm.extend_from_slice(&frame);
-            }
-        }
-        app.engine.mic.unsubscribe(sub_id);
-        let Some(analysis) = app.bio.analyze(&pcm) else {
-            return Err("Не удалось снять голосовой слепок — говорите 2–3 секунды во время записи".into());
-        };
-        app.bio.enroll(&name, &profile_id, analysis.emb)
+        let analysis = app.engine.capture_voice()?;
+        app.bio.enroll(&name, &profile_id, analysis, replace.as_deref())
     })
     .await;
     match res {
@@ -772,11 +1086,66 @@ pub async fn bio_enroll(State(app): State<App>, Json(v): Json<Value>) -> Respons
     }
 }
 
+/// Кого узнаёт колонка с порогом ассистента. Запись не сохраняется.
+pub async fn bio_check(State(app): State<App>, Json(v): Json<Value>) -> Response {
+    let threshold = app.store.with(|s| crate::bio::profile_threshold(s, v["profile_id"].as_str().unwrap_or(&s.active)));
+    if !app.bio.has_prints() {
+        return bad("Сначала запишите образец голоса");
+    }
+    let res = tokio::task::spawn_blocking(move || {
+        let analysis = app.engine.capture_voice()?;
+        app.bio.check(&analysis, threshold)
+    })
+    .await;
+    match res {
+        Ok(Ok(view)) => reply(StatusCode::OK, json!({"ok": true, "result": view})),
+        Ok(Err(e)) => bad(e),
+        Err(e) => bad(e.to_string()),
+    }
+}
+
+/// Привязать голос к ассистенту или отвязать его, не записывая новые образцы.
+pub async fn bio_set_profile(
+    State(app): State<App>,
+    Path(id): Path<String>,
+    Json(v): Json<Value>,
+) -> Response {
+    let profile_id = v["profile_id"].as_str().unwrap_or("").trim().to_string();
+    if !profile_id.is_empty() && !app.store.with(|s| s.profiles.iter().any(|p| p.id == profile_id)) {
+        return bad("Ассистент не найден");
+    }
+    match app.bio.set_profile(&id, &profile_id) {
+        Ok(()) => ok(),
+        Err(e) => bad(e),
+    }
+}
+
+pub async fn bio_rename(State(app): State<App>, Path(id): Path<String>, Json(v): Json<Value>) -> Response {
+    let name = v["name"].as_str().unwrap_or("");
+    match app.bio.rename(&id, name) {
+        Ok(()) => ok(),
+        Err(e) => bad(e),
+    }
+}
+
 pub async fn bio_delete(State(app): State<App>, Path(id): Path<String>) -> Response {
-    if app.bio.remove(&id) {
-        ok()
-    } else {
-        bad("Слепок не найден")
+    match app.bio.remove(&id) {
+        Ok(()) => ok(),
+        Err(e) => bad(e),
+    }
+}
+
+pub async fn bio_sample_delete(State(app): State<App>, Path((id, sample)): Path<(String, String)>) -> Response {
+    match app.bio.remove_sample(&id, &sample) {
+        Ok(()) => ok(),
+        Err(e) => bad(e),
+    }
+}
+
+pub async fn room_eq(State(app):State<App>) -> Response {
+    match crate::music_meter::measure_room(&app.engine).await {
+        Some(eq)=>reply(StatusCode::OK,json!({"eq":eq})),
+        None=>bad("Нужно 9 секунд непрерывной музыки и включённый микрофон Midi."),
     }
 }
 
@@ -801,9 +1170,27 @@ pub async fn no_alice(State(app): State<App>, Json(v): Json<Value>) -> Response 
     let Some(enabled) = v["enabled"].as_bool() else {
         return bad("Нужно enabled: true/false");
     };
+    let (restarting, reboot_required) = match set_no_alice(&app, enabled).await {
+        Ok(res) => res,
+        Err(e) => return bad(e),
+    };
+    reply(
+        StatusCode::OK,
+        json!({
+            "ok": true,
+            "standalone_no_alice": enabled,
+            "restarting": restarting,
+            "reboot_required": reboot_required,
+        }),
+    )
+}
+
+pub(crate) async fn set_no_alice(app: &App, enabled: bool) -> Result<(bool, bool), String> {
     if enabled && let Err(msg) = crate::vqe_ctl::verify_no_alice_ready(&app.data_dir) {
-        return bad(msg);
+        return Err(msg);
     }
+    app.engine.music.stop_all(&app.plugins).await;
+    app.engine.player.stop(true);
     #[cfg(unix)]
     {
         let script = app.data_dir.join("jarvisd.sh");
@@ -817,19 +1204,19 @@ pub async fn no_alice(State(app): State<App>, Json(v): Json<Value>) -> Response 
             {
                 Ok(status) if status.success() => {}
                 Ok(status) => {
-                    return bad(format!("Служба запуска не переключила режим без Алисы ({status})"));
+                    return Err(format!("Служба запуска не переключила режим без Алисы ({status})"));
                 }
                 Err(e) => {
-                    return bad(format!("Не удалось запустить jarvisd.sh: {e}"));
+                    return Err(format!("Не удалось запустить jarvisd.sh: {e}"));
                 }
             }
             let marker = app.data_dir.join("no-alice");
             if enabled && !marker.exists() {
-                return bad("Служба запуска jarvisd.sh не создала флаг no-alice — обновите Джарвиса");
+                return Err("Служба запуска jarvisd.sh не создала флаг no-alice — обновите Джарвиса".into());
             }
             if !enabled && marker.exists() {
                 if let Err(e) = std::fs::remove_file(&marker) {
-                    return bad(format!("Не удалось убрать флаг no-alice: {e}"));
+                    return Err(format!("Не удалось убрать флаг no-alice: {e}"));
                 }
             }
         }
@@ -838,9 +1225,53 @@ pub async fn no_alice(State(app): State<App>, Json(v): Json<Value>) -> Response 
         s.standalone_no_alice = enabled;
         Ok(())
     }) {
-        return bad(e.to_string());
+        return Err(e.to_string());
     }
-    reply(StatusCode::OK, json!({"ok": true, "standalone_no_alice": enabled}))
+    #[cfg(unix)]
+    {
+        let mounts = std::fs::read_to_string("/proc/mounts").unwrap_or_default();
+        let needs_apply = enabled == crate::alice::voice_daemon_running()
+            || (enabled && (!crate::vqe_ctl::is_standalone_vqe() || !mounts.contains("empty-launch.json")));
+        if needs_apply {
+            if !crate::vqe_ctl::script_supports(&app.data_dir, "apply_mode") {
+                log::warn!("no-alice: требуется перезагрузка колонки (jarvisd.sh не поддерживает apply_mode)");
+                return Ok((false, true));
+            } else if !std::path::Path::new("/system/vendor/quasar/run.sh").is_file() {
+                log::warn!("no-alice: требуется перезагрузка колонки (/system/vendor/quasar/run.sh не найден)");
+                return Ok((false, true));
+            } else {
+                if !enabled {
+                    crate::home::stop_station2().await;
+                }
+                // Режим меняется сразу: скрипт в отдельном сеансе перезапускает Алису и Джарвиса.
+                let launched = detached_script(&app.data_dir, &["no-alice", "apply"]);
+                return Ok((launched, !launched));
+            }
+        }
+    }
+    Ok((false, false))
+}
+
+/// Запустить jarvisd.sh в отдельном сеансе: он переживает остановку ядра.
+#[cfg(unix)]
+fn detached_script(data_dir: &std::path::Path, args: &[&str]) -> bool {
+    let script = data_dir.join("jarvisd.sh");
+    if !script.is_file() {
+        return false;
+    }
+    let mut cmd = std::process::Command::new("start-stop-daemon");
+    cmd.args(["-S", "-b", "-x", "/bin/sh", "--"]).arg(&script).args(args);
+    match cmd.status() {
+        Ok(status) if status.success() => true,
+        Ok(status) => {
+            log::warn!("jarvisd.sh {}: {status}", args.join(" "));
+            false
+        }
+        Err(e) => {
+            log::warn!("jarvisd.sh {}: {e}", args.join(" "));
+            false
+        }
+    }
 }
 
 pub async fn reboot() -> Response {
@@ -852,7 +1283,13 @@ pub async fn reboot() -> Response {
         tokio::spawn(async move {
             tokio::time::sleep(Duration::from_secs(1)).await;
             log::info!("веб-настройки: перезагрузка колонки по запросу из панели");
-            let _ = tokio::process::Command::new("/sbin/reboot").status().await;
+            // Скрипт сам дожмёт перезагрузку, если штатная зависнет на остановке служб.
+            let data_dir = std::path::Path::new("/data/opt/jarvisd");
+            if !crate::vqe_ctl::script_supports(data_dir, "reboot)")
+                || !detached_script(data_dir, &["reboot"])
+            {
+                let _ = tokio::process::Command::new("/sbin/reboot").status().await;
+            }
         });
         return reply(StatusCode::OK, json!({"ok": true, "rebooting": true}));
     }

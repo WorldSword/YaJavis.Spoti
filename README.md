@@ -1,36 +1,48 @@
 <p align="center">
   <a href="https://docs.neewfpv.com/yajarvis/">
-    <img src="docs/readme/hero.png" alt="YaJarvis — живой ИИ, музыка без Алисы и умный дом прямо в Яндекс Станции" width="100%">
+    <img src="docs/readme/hero.png" alt="YaJarvis на Яндекс Станции. Главная панель с ассистентами, чатом, плеером и расписанием" width="100%">
   </a>
 </p>
 
 <p align="center">
-  <a href="https://docs.neewfpv.com/yajarvis/"><img src="docs/readme/btn-wiki.png" height="44" alt="Открыть Вики"></a>&nbsp;&nbsp;
   <a href="https://github.com/newfpv/YaJarvis/releases/latest/download/JarvisSetup-windows-amd64.exe"><img src="docs/readme/btn-download.png" height="44" alt="Скачать JarvisSetup.exe"></a>&nbsp;&nbsp;
+  <a href="https://docs.neewfpv.com/yajarvis/"><img src="docs/readme/btn-wiki.png" height="44" alt="Открыть Вики"></a>&nbsp;&nbsp;
   <a href="https://t.me/+xAN2r1SymYY5NTli"><img src="docs/readme/btn-tg-channel.png" height="44" alt="Telegram-канал"></a>&nbsp;&nbsp;
-  <a href="https://t.me/+G8Ob8LbysApmZDdi"><img src="docs/readme/btn-tg-chat.png" height="44" alt="Поддержка 24/7"></a>
-</p>
-
-<p align="center">
-  <a href="https://github.com/newfpv/YaJarvis/releases/latest"><img src="https://img.shields.io/github/v/release/newfpv/YaJarvis?style=flat-square&amp;label=release&amp;color=23232e&amp;labelColor=14141b" alt="Последний релиз"></a>
-  <a href="https://github.com/newfpv/YaJarvis/actions/workflows/release.yml"><img src="https://img.shields.io/github/actions/workflow/status/newfpv/YaJarvis/release.yml?style=flat-square&amp;label=build&amp;color=23232e&amp;labelColor=14141b" alt="Сборка релиза"></a>
-  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-23232e?style=flat-square&amp;labelColor=14141b" alt="Лицензия MIT"></a>
-  <a href="#stats"><img src="https://img.shields.io/endpoint?url=https%3A%2F%2Fraw.githubusercontent.com%2Fnewfpv%2FYaJarvis%2Fstats-data%2Fbadge.json&amp;style=flat-square&amp;color=23232e&amp;labelColor=14141b" alt="Колонок с Джарвисом"></a>
+  <a href="https://t.me/+G8Ob8LbysApmZDdi"><img src="docs/readme/btn-tg-chat.png" height="44" alt="Поддержка 24/7"></a>&nbsp;&nbsp;
+  <a href="https://www.donationalerts.com/r/newfpv"><img src="docs/readme/btn-donate.png" height="44" alt="Поддержать проект"></a>
 </p>
 
 <br>
+
+<p align="center">
+  <a href="https://docs.neewfpv.com/yajarvis/changelog/v0.11.1/">
+    <img src="docs/readme/whats-new.png" alt="Новое в YaJarvis 0.11.1: мультирум и стереопара, Zigbee в Миди без хаба, светомузыка и анимации на часах, перебивание Джарвиса во время ответа" width="100%">
+  </a>
+</p>
+
+<p align="center">
+  <a href="https://docs.neewfpv.com/yajarvis/player/">
+    <img src="docs/readme/showcase.png" alt="Плеер с очередью и историей, колонки дома и редактор анимаций для часов Миди" width="100%">
+  </a>
+</p>
 
 <p align="center">
   <a href="https://docs.neewfpv.com/yajarvis/">
-    <img src="docs/readme/bento.png" alt="Возможности YaJarvis: живой разговор, 0 ₽ старт, режим без Алисы, умный дом за 0.2 с, своё слово активации, точечный VPN и 13+ плагинов" width="100%">
+    <img src="docs/readme/bento.png" alt="Живой разговор с перебиванием, старт без подписок, режим без Алисы, умный дом без облачных задержек, своё слово активации, точечный VPN и плагины" width="100%">
+  </a>
+</p>
+
+<p align="center">
+  <a href="https://t.me/+G8Ob8LbysApmZDdi">
+    <img src="docs/readme/reviews.png" alt="Отзывы пользователей YaJarvis из Telegram-чата" width="100%">
   </a>
 </p>
 
 <br>
 
 <p align="center">
-  <a href="https://github.com/newfpv/YaJarvis/releases/latest/download/JarvisSetup-windows-amd64.exe">
-    <img src="docs/readme/install.png" alt="Установка YaJarvis по Wi-Fi за 5 минут через JarvisSetup.exe" width="100%">
+  <a href="https://docs.neewfpv.com/yajarvis/install/">
+    <img src="docs/readme/install.png" alt="Как установить YaJarvis: проверьте модель, запустите JarvisSetup, откройте панель" width="100%">
   </a>
 </p>
 
@@ -38,11 +50,11 @@
   <a href="https://github.com/newfpv/YaJarvis/releases/latest/download/JarvisSetup-windows-amd64.exe"><img src="docs/readme/btn-install-win.png" height="40" alt="JarvisSetup.exe (Windows)"></a>&nbsp;
   <a href="https://github.com/newfpv/YaJarvis/releases/latest"><img src="docs/readme/btn-install-unix.png" height="40" alt="macOS / Linux"></a>&nbsp;
   <a href="https://hackalice.me/"><img src="docs/readme/btn-install-root.png" height="40" alt="Получить root (hackalice.me)"></a>&nbsp;
-  <a href="https://docs.neewfpv.com/yajarvis/start/quickstart/"><img src="docs/readme/btn-install-guide.png" height="40" alt="Быстрый старт"></a>
+  <a href="https://docs.neewfpv.com/yajarvis/install/"><img src="docs/readme/btn-install-guide.png" height="40" alt="Быстрый старт"></a>
 </p>
 
 <details>
-<summary><sub>Или установить одной командой в терминале (PowerShell / macOS / Linux)</sub></summary>
+<summary><sub>Установить одной командой (PowerShell / macOS / Linux)</sub></summary>
 
 ```powershell
 # Windows (PowerShell)
@@ -59,12 +71,6 @@ curl -fsSL https://github.com/newfpv/YaJarvis/releases/latest/download/install.s
 <br>
 
 <p align="center">
-  <img src="docs/readme/showcase.png" alt="Веб-панель YaJarvis внутри колонки: подключения, ассистенты и живая телеметрия" width="100%">
-</p>
-
-<br>
-
-<p align="center">
   <a id="stats"></a>
   <img src="https://raw.githubusercontent.com/newfpv/YaJarvis/stats-data/stats.svg" alt="Счётчик установок YaJarvis: колонки по моделям и версиям" width="100%">
 </p>
@@ -72,7 +78,7 @@ curl -fsSL https://github.com/newfpv/YaJarvis/releases/latest/download/install.s
 <details>
 <summary><sub>Как работает счётчик и как его отключить</sub></summary>
 
-<sub>При первом запуске и смене версии колонка один раз запрашивает пустой файл из служебного релиза <a href="https://github.com/newfpv/YaJarvis/releases/tag/stats">stats</a>, передавая только модель Станции и версию YaJarvis — без IP-адресов, ключей и идентификаторов. Отключается в панели в один клик: <strong>Безопасность → Счётчик установок</strong>.</sub>
+<sub>При первом запуске и смене версии колонка один раз запрашивает пустой файл из служебного релиза <a href="https://github.com/newfpv/YaJarvis/releases/tag/stats">stats</a>, передавая только модель Станции и версию YaJarvis — без IP-адресов, ключей и идентификаторов. Отключается в панели в один клик: <strong>Настройки → Обновления → Счётчик установок</strong>.</sub>
 
 </details>
 
@@ -80,7 +86,7 @@ curl -fsSL https://github.com/newfpv/YaJarvis/releases/latest/download/install.s
 
 <p align="center">
   <a href="https://docs.neewfpv.com/yajarvis/">
-    <img src="docs/readme/cta.png" alt="Документация и поддержка 24/7 — всё остальное на новой Вики docs.neewfpv.com/yajarvis" width="100%">
+    <img src="docs/readme/cta.png" alt="Всё остальное — на новой Вики: пошаговый старт, выбор ИИ, VPN, Home Assistant и SDK для плагинов" width="100%">
   </a>
 </p>
 
@@ -88,7 +94,8 @@ curl -fsSL https://github.com/newfpv/YaJarvis/releases/latest/download/install.s
   <a href="https://docs.neewfpv.com/yajarvis/"><img src="docs/readme/btn-wiki.png" height="44" alt="Открыть Вики"></a>&nbsp;&nbsp;
   <a href="https://t.me/+xAN2r1SymYY5NTli"><img src="docs/readme/btn-tg-channel.png" height="44" alt="Telegram-канал"></a>&nbsp;&nbsp;
   <a href="https://t.me/+G8Ob8LbysApmZDdi"><img src="docs/readme/btn-tg-chat.png" height="44" alt="Поддержка 24/7"></a>&nbsp;&nbsp;
-  <a href="https://github.com/newfpv/YaJarvis/issues"><img src="docs/readme/btn-issues.png" height="44" alt="GitHub Issues"></a>
+  <a href="https://github.com/newfpv/YaJarvis/issues"><img src="docs/readme/btn-issues.png" height="44" alt="GitHub Issues"></a>&nbsp;&nbsp;
+  <a href="https://www.donationalerts.com/r/newfpv"><img src="docs/readme/btn-donate.png" height="44" alt="Поддержать проект"></a>
 </p>
 
 <br>
@@ -109,7 +116,7 @@ curl -fsSL https://github.com/newfpv/YaJarvis/releases/latest/download/install.s
 
 <p align="center">
   <sub>
-    <a href="CREDITS.md">Авторы и благодарности</a> · <a href="THIRD_PARTY.md">THIRD_PARTY</a> · <a href="LICENSES">LICENSES</a> · <a href="LICENSE">MIT License</a> · <a href="AGENTS.md">AGENTS.md</a> · <a href="https://docs.neewfpv.com/llms.txt">llms.txt</a><br>
+    <a href="CREDITS.md">Авторы и благодарности</a> · <a href="https://www.donationalerts.com/r/newfpv">Поддержать проект</a> · <a href="THIRD_PARTY.md">THIRD_PARTY</a> · <a href="LICENSES">LICENSES</a> · <a href="LICENSE">MIT License</a> · <a href="AGENTS.md">AGENTS.md</a> · <a href="https://docs.neewfpv.com/llms.txt">llms.txt</a><br>
     Независимый open-source проект сообщества · не является официальным продуктом Яндекса и AI-провайдеров
   </sub>
 </p>
