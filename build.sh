@@ -85,7 +85,8 @@ for arch in ${STATION_ARCHES:-arm64 armv7}; do
     export JARVIS_CMAKE_CC="$tools/cc" JARVIS_CMAKE_AR="$tools/ar"
     release="${CARGO_TARGET_DIR:-$PWD/jarvis/target}/$target/release"
     (cd jarvis && cargo build --locked --release --target "$target" -p jarvis &&
-        cargo build --locked --release --target "$target" -p jarvis-station)
+        cargo build --locked --release --target "$target" -p jarvis-station &&
+        cargo build --locked --release --target "$target" -p jarvis-spotify --bin jarvis-spotify)
     stage="$tools/$arch"
     mkdir -p "$stage"
     cp "$release/jarvis" "$stage/jarvisd"

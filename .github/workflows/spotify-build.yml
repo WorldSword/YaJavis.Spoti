@@ -47,14 +47,14 @@ jobs:
       - uses: mlugg/setup-zig@v2
         with:
           version: 0.15.2
-      - name: Core and panel
+      - name: Core, panel and Spotify plugin
         run: sh build.sh
         env:
           VERSION: ${{ env.CORE_VERSION }}
           REPO: ${{ github.repository }}
           STATION_ARCHES: ${{ matrix.arch }}
           JARVIS_SPOTIFY_ASSETS: https://raw.githubusercontent.com/${{ github.repository }}/${{ env.ASSETS_BRANCH }}
-      - name: Spotify plugin
+      - name: Package Spotify plugin
         run: |
           set -eu
           case "$STATION_ARCHES" in
@@ -62,7 +62,6 @@ jobs:
             armv7) target=armv7-unknown-linux-musleabihf ;;
             *) exit 1 ;;
           esac
-          (cd jarvis && cargo build --locked --release --target "$target" -p jarvis-spotify --bin jarvis-spotify)
           python3 scripts/pack-spotify.py build/release "$STATION_ARCHES" "jarvis/target/$target/release/jarvis-spotify"
         env:
           VERSION: ${{ env.CORE_VERSION }}
