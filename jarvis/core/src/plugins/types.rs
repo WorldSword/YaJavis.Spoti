@@ -44,7 +44,7 @@ fn infer(provides: &[String], widgets: bool) -> Vec<String> {
             "llm" => "llm",
             "tts" | "elevenlabs" => "tts",
             "stt" | "local_stt" | "vosk" => "stt",
-            "music" | "youtube" | "yandex-music" => "music",
+            "music" | "youtube" | "yandex-music" | "spotify" => "music",
             "homeassistant" | "xiaomi" | "smartlife" | "yandexhome" => "home",
             "vpn" => "network",
             "training" => "wake",
@@ -126,6 +126,7 @@ mod tests {
     fn older_plugins_get_a_type_from_what_they_do() {
         for (provides, want) in [
             (&["tools", "commands", "music"][..], &["music"][..]),
+            (&["spotify"], &["music"]),
             (&["stt", "tts"], &["stt", "tts"]),
             (&["stt", "local_stt"], &["stt"]),
             (&["llm", "commands"], &["llm"]),
