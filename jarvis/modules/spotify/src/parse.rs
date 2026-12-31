@@ -115,6 +115,8 @@ struct RawQueue {
 #[derive(Deserialize, Default)]
 struct Upcoming {
     #[serde(default)]
+    source: String,
+    #[serde(default)]
     item: Item,
 }
 
@@ -174,8 +176,14 @@ pub fn parse_now(text: &str) -> Result<Now, String> {
 
 /// `soloist ctl queue --json`: поле upcoming — следующие треки; озвучка DJ и незнакомое отбрасываются.
 pub fn parse_queue(text: &str) -> Result<Vec<Track>, String> {
+    parse_queues(text).map(|(queue, _)| queue)
+}
+
+/// В плейлист не должны попасть автоподбор и треки, добавленные вручную в очередь.
+pub(crate) fn parse_queues(text: &str) -> Result<(Vec<Track>, Vec<Track>), String> {
     let raw: RawQueue = serde_json::from_str(json_slice(text)).map_err(|e| e.to_string())?;
-    Ok(raw
+    let mut context = Vec::new();
+    let queue = raw
         .upcoming
         .into_iter()
         .filter(|u| u.item.uri.starts_with("spotify:track:") || u.item.uri.starts_with("spotify:episode:"))
@@ -188,9 +196,14 @@ pub fn parse_queue(text: &str) -> Result<Vec<Track>, String> {
                 .or(covers.first())
                 .map(|c| c.url.clone())
                 .unwrap_or_default();
-            Track { id: u.item.uri, title: d.identity.name, author: artists(&d.creators), art }
+            let track = Track { id: u.item.uri, title: d.identity.name, author: artists(&d.creators), art };
+            if u.source == "context" {
+                context.push(track.clone());
+            }
+            track
         })
-        .collect())
+        .collect();
+    Ok((queue, context))
 }
 
 /// Очередь после текущего трека. Сразу после смены трека очередь ещё прежняя и текущий стоит в ней первым:
@@ -246,6 +259,18 @@ mod tests {
     fn now_skips_log_noise_around_json() {
         let noisy = format!("INFO start\n{NOW}\ntrailing");
         assert_eq!(parse_now(&noisy).unwrap().title, "SWIM");
+    }
+
+    #[test]
+    fn playlist_excludes_autoplay_and_manual_queue_entries() {
+        let (all, context) = parse_queues(r#"{"upcoming":[
+            {"source":"context","item":{"uri":"spotify:track:abc"}},
+            {"source":"autoplay","item":{"uri":"spotify:track:xyz"}},
+            {"source":"queue","item":{"uri":"spotify:track:def"}}
+        ]}"#).unwrap();
+        assert_eq!(all.len(), 3);
+        assert_eq!(context.len(), 1);
+        assert_eq!(context[0].id, "spotify:track:abc");
     }
 
     #[test]

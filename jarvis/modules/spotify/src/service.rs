@@ -1,4 +1,5 @@
-use crate::parse::{Now, Track, parse_now, parse_queue, upcoming_after, valid_uri};
+use crate::library::Library;
+use crate::parse::{Now, Track, parse_now, parse_queues, upcoming_after, valid_uri};
 use jarvis_home_common::{Callback, text};
 use serde_json::{Value, json};
 use std::{
@@ -33,6 +34,9 @@ pub enum Cmd {
 }
 
 pub trait Runner: Send + Sync {
+    fn history_path(&self) -> Option<PathBuf> {
+        None
+    }
     fn installed(&self) -> bool;
     fn run(&self, cmd: Cmd) -> RunFuture<'_>;
 }
@@ -104,6 +108,11 @@ impl Soloist {
 }
 
 impl Runner for Soloist {
+    fn history_path(&self) -> Option<PathBuf> {
+        // Ядро запускает процесс в отдельной папке данных плагина.
+        Some(PathBuf::from("playlists.json"))
+    }
+
     fn installed(&self) -> bool {
         true
     }
@@ -128,6 +137,8 @@ impl Runner for Soloist {
 
 #[derive(Default)]
 struct Inner {
+    library: Library,
+    context: String,
     last: Option<(Now, Instant)>,
     next: Vec<Track>,
     next_for: String,
@@ -161,10 +172,11 @@ pub struct Spotify {
 
 impl Spotify {
     pub fn new(runner: Arc<dyn Runner>, services: Callback) -> Arc<Self> {
+        let library = Library::open(runner.history_path());
         Arc::new(Self {
             runner,
             services,
-            inner: Mutex::default(),
+            inner: Mutex::new(Inner { library, ..Inner::default() }),
             gate: Mutex::default(),
             cmds: AtomicU64::new(0),
             wake: Notify::new(),
@@ -232,8 +244,10 @@ impl Spotify {
                     if !now.context_uri.is_empty() && LIKED_NAMES.contains(&name.as_str()) {
                         inner.liked = now.context_uri.clone();
                     }
-                    if !now.uri.is_empty() && inner.next_for != now.uri {
-                        queue_for = Some(now.uri.clone());
+                    if !now.uri.is_empty() && (inner.next_for != now.uri || inner.context != now.context_uri) {
+                        queue_for = Some((now.uri.clone(), now.context_uri.clone()));
+                        inner.next.clear();
+                        inner.next_for.clear();
                     }
                     inner.last = Some((now, Instant::now()));
                 }
@@ -244,16 +258,21 @@ impl Spotify {
         {
             log::warn!("spotify: громкость {v}% не применилась: {e}");
         }
-        if let Some(uri) = queue_for {
+        if let Some((uri, context)) = queue_for {
             let queue = match self.runner.run(Cmd::Ctl(vec!["queue".into(), "--json".into()])).await {
-                Ok(out) => parse_queue(&out),
+                Ok(out) => parse_queues(&out),
                 Err(e) => Err(e),
             };
             let mut inner = self.inner.lock().unwrap();
-            match queue {
-                Ok(q) => (inner.next, inner.next_for) = (q, uri),
-                Err(_) => inner.next.clear(),
+            let Some((now, _)) = inner.last.clone() else { return };
+            if now.uri != uri || now.context_uri != context {
+                return;
             }
+            let (next, tracks) = queue.unwrap_or_default();
+            inner.library.remember(&now, tracks);
+            inner.context = context;
+            inner.next = next;
+            inner.next_for = uri;
         }
     }
 
@@ -351,6 +370,36 @@ impl Spotify {
             // очередью Spotify управляет сам; панель шлёт это перед включением трека из очереди
             "state" | "unqueue" => Ok(Value::Null),
             "snapshot" => Ok(self.snapshot()),
+            "library" => {
+                if args["refresh"] == true || self.inner.lock().unwrap().last.is_none() {
+                    self.poll().await;
+                }
+                Ok(self.inner.lock().unwrap().library.list())
+            }
+            "playlist_items" => {
+                let id = text(&args["id"]);
+                if args["refresh"] == true {
+                    {
+                        let mut inner = self.inner.lock().unwrap();
+                        if inner.context == id {
+                            inner.next_for.clear();
+                        }
+                    }
+                    self.poll().await;
+                }
+                self.inner.lock().unwrap().library.items(&id)
+            }
+            "play_playlist" => {
+                let id = text(&args["id"]);
+                if !self.inner.lock().unwrap().library.contains(&id) {
+                    return Err("Сначала откройте этот плейлист в Spotify на Станции".into());
+                }
+                self.play_uri(&id).await?;
+                if args["shuffle"] == true {
+                    self.ctl(&["shuffle", "on"]).await?;
+                }
+                Ok(Value::Null)
+            }
             "play" => {
                 let query = text(&args["query"]);
                 let query = query.trim();
@@ -575,6 +624,28 @@ mod tests {
     }
     async fn op(sp: &Arc<Spotify>, name: &str, args: Value) -> Value {
         sp.music(json!({"op":name,"args":args})).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn panel_can_browse_and_replay_a_playlist_without_interrupting_playback() {
+        let w = World::new(true);
+        let sp = service(&w);
+        sp.poll().await;
+        let before = w.log();
+        let library = op(&sp, "library", json!({})).await;
+        let list = &library["value"]["playlists"];
+        assert_eq!(list[0]["ID"], DJ_URI);
+        assert_eq!(list[0]["Title"], "DJ");
+        let args = json!({"id": DJ_URI});
+        let items = op(&sp, "playlist_items", args.clone()).await;
+        assert_eq!(items["value"]["tracks"][0]["Title"], "SWIM");
+        assert_eq!(w.log(), before);
+        let invalid = op(&sp, "play_playlist", json!({"id":"spotify:track:abc"})).await;
+        assert!(invalid["error"].is_string());
+        assert_eq!(w.log(), before);
+        let played = op(&sp, "play_playlist", args).await;
+        assert!(played.get("error").is_none());
+        assert_eq!(w.count(&format!("ctl play {DJ_URI}")), 1);
     }
 
     #[tokio::test]

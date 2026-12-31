@@ -1,3 +1,4 @@
+mod library;
 mod parse;
 mod service;
 
